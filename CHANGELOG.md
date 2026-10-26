@@ -2,6 +2,21 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [Unreleased]
+
+### KIP draft synchronization
+
+- Sync the vendored specification, syntax card, companions and Profile with KIP
+  `c4f3c17`, including the context-precedence clarification: specificity must
+  decide the entire conflict set, while succession remains scoped per actor and
+  context. The existing projection algorithm is unchanged.
+- Refresh projection, cognitive-record, request and package validation schemas,
+  the standard memory policy and the bundled packages. The memory package keeps
+  `kip://profiles/cognitive-memory@2.0.0`; its current content digest is
+  `sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c`.
+- Refresh the shared engine-suite provenance and generated TypeScript contracts,
+  profiles and fixtures. Cargo and npm release versions are unchanged.
+
 ## [anda_kip 0.14.2] — 2026-10-09
 
 ### Fixes

@@ -34,7 +34,7 @@ after a release, so pin each crate by reading its own `Cargo.toml`:
 | `cf-tokenizer` (standalone service, own versioning)                      | 1.0.0   |
 
 - Rust 1.95 or newer is required (edition 2024).
-- The KIP protocol version is `2.0`, following KIP `11a82ec`, with the
+- The KIP protocol version is `2.0`, following KIP `c4f3c17`, with the
   bundled `kip://profiles/cognitive-memory@2.0.0` draft Schema Package. KIP
   protocol versions are independent of package versions.
 - Upgrading from 0.13 is breaking for KIP clients and for Spaces activated

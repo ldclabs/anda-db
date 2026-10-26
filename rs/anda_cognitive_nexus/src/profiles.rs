@@ -41,7 +41,7 @@ pub const COGNITIVE_MEMORY_REF: &str = cognitive_memory!();
 
 /// The content digest of the bundled [`COGNITIVE_MEMORY`] revision.
 pub const COGNITIVE_MEMORY_DIGEST: &str =
-    "sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3";
+    "sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c";
 
 /// The minimal general domain package, `kip://domains/general@1.0.0`: places,
 /// organizations, topics and everyday relations. Optional; a host installs it

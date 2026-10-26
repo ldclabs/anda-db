@@ -116,7 +116,7 @@ version or dependency changes.
 ## KIP and Brain boundaries
 
 KIP protocol versions are distinct from Cargo package versions. The repository
-implements KIP 2.0 (KIP `11a82ec`) with the vendored `cognitive-memory@2.0.0`
+implements KIP 2.0 (KIP `c4f3c17`) with the vendored `cognitive-memory@2.0.0`
 draft package; use the
 [vendored specification](rs/anda_kip/SPECIFICATION.md) and
 [syntax reference](rs/anda_kip/KIPSyntax.md).
