@@ -89,7 +89,7 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 
 [[package]]
 name = "anda_cognitive_nexus"
-version = "0.14.4"
+version = "0.14.5"
 dependencies = [
  "anda_db",
  "anda_db_schema",
@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "anda_kip"
-version = "0.14.2"
+version = "0.14.5"
 dependencies = [
  "async-trait",
  "chrono",

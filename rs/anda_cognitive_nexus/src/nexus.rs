@@ -102,6 +102,7 @@ impl CognitiveNexus {
             store.recover_commits().await?;
             store.sweep_pending().await?;
             store.install_core_package().await?;
+            store.upgrade_bundled_packages().await?;
             store
                 .governance
                 .ensure_principal(PrincipalDraft {

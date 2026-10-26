@@ -8,7 +8,7 @@ import { normalizeRecordRefs } from '../schema/contracts.js'
  *
  * ```text
  * Assertion    EpistemicRevisionRequired    a new Assertion + SUPERSEDE
- * Evidence     EvidenceCorrectionRequired   CORRECT ... BY
+ * Evidence     EvidenceCorrectionRequired   TRANSITION :old TO "corrected" BY :new
  * Activity     InvalidLifecycleTransition   TRANSITION … TO an Activity state
  * Proposition  ImmutableField               the tuple is its identity
  * ```
@@ -87,8 +87,8 @@ function immutableTarget(element: Element, what: string) {
     case 'Evidence':
       return errors.evidenceCorrectionRequired(
         `${what} would rewrite what ${named} observed; wrong Evidence is ` +
-          `corrected with CORRECT ... BY, never edited — the original ` +
-          `observation happened`,
+          `corrected with TRANSITION :old TO "corrected" BY :new, never ` +
+          `edited — the original observation happened`,
       )
     case 'Activity':
       return errors.invalidLifecycleTransition(

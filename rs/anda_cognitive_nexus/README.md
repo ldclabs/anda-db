@@ -363,6 +363,11 @@ observations. Ordinary sessions still reject future cutoffs.
   `store::rows` types need the new optional fields or `..Default::default()`,
   and a custom `IndexHooks` that derives a B-Tree key from other columns must
   override `btree_index_depends_on`.
+- **From 0.14.4 or earlier.** The first open by 0.14.5 replaces the
+  `cognitive-memory@2.0.0` and `general@1.0.0` revisions earlier releases
+  bundled with the current ones (the draft revised them in place). Do not
+  reopen the store with 0.14.4 or earlier, and upgrade `anda_kip` to 0.14.5
+  with it.
 - **From KIP 1.x.** Migration is automatic on first open after host Schema
   activation. Stop the old writer, back up and rehearse on a copy first;
   collection replacement is one-way. Stores migrated by 0.14.2 or earlier are

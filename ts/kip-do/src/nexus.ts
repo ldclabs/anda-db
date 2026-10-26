@@ -184,6 +184,22 @@ const BUNDLED_BY_REF = new Map<string, SchemaPackage>(
   ]),
 )
 
+/**
+ * Declared digests of the earlier revisions of each bundled package that a
+ * released engine bundled.
+ *
+ * The draft revises these packages without a version bump, so an object an
+ * earlier release bootstrapped holds the old bytes and would refuse the
+ * current ones as a same-version replacement (§20.11). Connecting replaces
+ * exactly these revisions with the bundled one; any other mismatch stays an
+ * integrity failure.
+ */
+const SUPERSEDED_BUNDLED = new Map<string, readonly string[]>([
+  // 0.14.0 (KIP 11a82ec)
+  ['kip://profiles/cognitive-memory@2.0.0', ['sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3']],
+  ['kip://domains/general@1.0.0', ['sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87']],
+])
+
 /** Content digests of the bundled artifacts, each checked once per isolate. */
 const bundledDigests = new Map<SchemaPackage, string>()
 
@@ -311,6 +327,7 @@ export class CognitiveNexus {
         auth_provider: 'engine',
       })
       if (store.space(space) === null) nexus.registerSpace(space)
+      nexus.upgradeBundledPackages()
       if (options.installBundled !== false) {
         for (const artifact of [CORE_PACKAGE, ...BUNDLED_PACKAGES]) {
           nexus.installPackage(artifact, 'bundled')
@@ -362,6 +379,28 @@ export class CognitiveNexus {
       installed_at: nowTime(),
       source,
     })
+  }
+
+  /**
+   * Replaces an installed earlier revision of a bundled package with the
+   * bundled bytes ({@link SUPERSEDED_BUNDLED}), before any environment
+   * resolves, whether or not this object installs the bundle.
+   */
+  private upgradeBundledPackages(): void {
+    for (const [ref, superseded] of SUPERSEDED_BUNDLED) {
+      const row = this.store.packageByRef(ref)
+      const artifact = BUNDLED_BY_REF.get(ref)
+      if (row === null || artifact === undefined || !superseded.includes(row.declared_digest)) {
+        continue
+      }
+      this.store.replacePackage({
+        ...row,
+        content_digest: checkedDigest(artifact),
+        declared_digest: artifact.integrity?.content_digest ?? '',
+        artifact: artifact as unknown as JsonMap,
+        installed_at: nowTime(),
+      })
+    }
   }
 
   /**

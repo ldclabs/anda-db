@@ -16,8 +16,10 @@
 //!
 //! The 2.0 draft rewrote `cognitive-memory@2.0.0` in place, so the reference
 //! alone no longer tells two revisions apart: only the content digest does
-//! (`integrity.content_digest`). This engine ships exactly one revision and
-//! does not migrate Spaces activated under an earlier draft.
+//! (`integrity.content_digest`). This engine ships exactly one revision. A
+//! store that installed a revision an earlier release bundled
+//! ([`SUPERSEDED_BUNDLED`]) has it replaced by this one when the Nexus opens;
+//! Spaces activated under any other earlier draft are not migrated.
 //!
 //! Installing is not activating (§20.12). Bundling the bytes says nothing
 //! about which Space may resolve symbols through them; that stays a decision
@@ -53,6 +55,27 @@ pub const GENERAL_DOMAIN_ID: &str = "kip://domains/general";
 
 /// The version [`GENERAL_DOMAIN`] declares.
 pub const GENERAL_DOMAIN_VERSION: &str = "1.0.0";
+
+/// Each bundled artifact, with the declared digests of the earlier revisions
+/// of it that a released engine bundled.
+///
+/// The draft revises these packages without a version bump, so a store that
+/// installed an earlier revision would refuse the current bytes as a
+/// same-version replacement (§20.11), and its environments would fail the
+/// schema pins of the old bytes. Opening the Nexus replaces exactly these
+/// revisions with the bundled one; any other mismatch stays an integrity
+/// failure.
+pub(crate) const SUPERSEDED_BUNDLED: &[(&str, &[&str])] = &[
+    (
+        COGNITIVE_MEMORY,
+        // 0.14.0–0.14.4 (KIP 11a82ec)
+        &["sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3"],
+    ),
+    (
+        GENERAL_DOMAIN,
+        &["sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87"],
+    ),
+];
 
 /// The machine-readable `kip:memory-default` policy artifact (Spec §21.13).
 pub const MEMORY_DEFAULT_POLICY: &str = include_str!("../profiles/policy-memory-default.json");

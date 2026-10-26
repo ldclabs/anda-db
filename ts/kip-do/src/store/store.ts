@@ -987,6 +987,11 @@ export class Store extends RowStore {
     this.writeRow('schema_packages', row)
   }
 
+  /** Rewrites an installed row; only the upgrade of a bundled revision does. */
+  replacePackage(row: SchemaPackageRow): void {
+    this.updateRow('schema_packages', row)
+  }
+
   packageByRef(packageRef: string): SchemaPackageRow | null {
     return this.one<SchemaPackageRow>(
       'schema_packages',

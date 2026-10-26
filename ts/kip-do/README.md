@@ -20,7 +20,7 @@ grammar's behaviour by a differential test.
 npm install @ldclabs/kip-do
 ```
 
-The package version (0.14.0) follows the AndaDB release family; the protocol
+The package version (0.14.5) follows the AndaDB release family; the protocol
 it speaks is KIP `2.0`.
 
 ## Timestamp inputs

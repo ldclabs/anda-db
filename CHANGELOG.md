@@ -2,9 +2,13 @@
 
 All notable changes to this workspace are documented in this file.
 
-## [Unreleased]
+## [anda_kip 0.14.5 / anda_cognitive_nexus 0.14.5 / @ldclabs/kip-do 0.14.5] — 2026-10-26
 
-### KIP draft synchronization
+`anda_kip` and `@ldclabs/kip-do` move to 0.14.5 together with
+`anda_cognitive_nexus`. Do not reopen a store this release has opened with
+0.14.4 or earlier: the older engine refuses the bundled package it finds.
+
+### KIP draft synchronization (KIP `c4f3c17`)
 
 - Sync the vendored specification, syntax card, companions and Profile with KIP
   `c4f3c17`, including the context-precedence clarification: specificity must
@@ -13,9 +17,31 @@ All notable changes to this workspace are documented in this file.
 - Refresh projection, cognitive-record, request and package validation schemas,
   the standard memory policy and the bundled packages. The memory package keeps
   `kip://profiles/cognitive-memory@2.0.0`; its current content digest is
-  `sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c`.
+  `sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c`,
+  and `kip://domains/general@1.0.0`, which pins it, is now
+  `sha256:ef27799f…`.
 - Refresh the shared engine-suite provenance and generated TypeScript contracts,
-  profiles and fixtures. Cargo and npm release versions are unchanged.
+  profiles and fixtures.
+
+### Fixes
+
+- `anda_cognitive_nexus`, `@ldclabs/kip-do`: stores bootstrapped by 0.14.0–0.14.4
+  keep opening. The draft revised `cognitive-memory@2.0.0` and `general@1.0.0`
+  without a version bump, so every host start, which installs the bundle again,
+  would fail with `DigestMismatch` as a same-version replacement, and the old
+  bytes no longer match the schema digests they pin. Opening a Nexus now replaces
+  exactly the revisions earlier releases bundled (`sha256:734aa0fd…` and
+  `sha256:454f59b9…`) with this release's, whether or not the host installs the
+  bundle; any other content under a bundled reference is still refused.
+- `@ldclabs/kip-do`: `EvidenceCorrectionRequired` points to
+  `TRANSITION :old TO "corrected" BY :new`, as the Rust engine and the error
+  registry do, instead of a `CORRECT ... BY` statement KIP 2.0 does not have.
+
+### Dependencies
+
+- `anda_cognitive_nexus` requires `anda_kip` 0.14.5. Its bundled package pins
+  the digests of the schemas only 0.14.5 vendors, and with an older `anda_kip`
+  every Space with the package activated fails with `DigestMismatch`.
 
 ## [anda_kip 0.14.2] — 2026-10-09
 

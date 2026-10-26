@@ -745,6 +745,40 @@ impl Store {
         }
         self.install_package(&CORE_PACKAGE, "built-in").await
     }
+
+    /// Replaces an installed earlier revision of a bundled package with the
+    /// bundled bytes ([`SUPERSEDED_BUNDLED`](crate::profiles::SUPERSEDED_BUNDLED)).
+    ///
+    /// Runs on open, before any environment resolves, so that a host which
+    /// re-installs the bundle finds it already installed and one which does not
+    /// still resolves its Spaces against bytes that match the vendored schemas.
+    pub async fn upgrade_bundled_packages(&self) -> Result<(), KipError> {
+        for (artifact, superseded) in crate::profiles::SUPERSEDED_BUNDLED {
+            let package = SchemaPackage::parse(artifact)?;
+            let package_ref = package.package_ref()?.to_string();
+            let Some(mut row) = self.find_package_row(&package_ref).await? else {
+                continue;
+            };
+            if !superseded.contains(&row.declared_digest.as_str()) {
+                continue;
+            }
+            let artifact = package.artifact()?;
+            crate::schema::contracts::verify_artifact(&artifact)?;
+            row.content_digest = content_digest(&artifact);
+            row.declared_digest = artifact["integrity"]["content_digest"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            row.artifact = artifact;
+            row.installed_at = time::now();
+            let collection = self.schema_packages();
+            collection
+                .update(row._id, super::full_row_fields(collection.schema(), &row)?)
+                .await
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
