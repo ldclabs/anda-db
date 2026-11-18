@@ -14,7 +14,7 @@ KQL/HISTORY 分页保留首个快照；cursor 按 Principal 记录在当前 Stor
 
 百万级优化新增了精确 lineage 和绑定下推、受限的索引分页/覆盖 COUNT、NOT 存在性执行、STRUCTURAL 反向索引及历史版本定位。首次打开旧库会升级可选索引列并回填索引，不改变认知内容。SEARCH 的 top-k 使用一致的同分排序，语料缓存按数据、Schema 与授权状态失效，返回视图仍重新加载和脱敏。具体适用条件与测量见[百万级优化报告](query-performance-million.zh.md)。
 
-追踪 KIP 提交 `c4f3c17`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:6639aa46…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
+追踪 KIP 提交 `f63848e`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:6639aa46…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
 
 世界时间与信念遵循该提交的 2.0 草案：没有 `from` 的主张按 `{latest: asserted_at}` 起算；`valid_time` 端点可以是 `{earliest, latest}` 区间，无法定位的主张投影为 `uncertain`，原因为 `temporal_indeterminate`。同一 actor 后续 stated/observed 的值在其起点结束先前开放的值（时序继承，§25.4），因此世界变化只需一次 `ASSERT`，`SUPERSEDING` 仅用于纠正错误的主张。`functional` 槽位形成冲突集，`functional_by: "object_type"` 按对象的 Concept Type 分区，`WITH EPISTEMIC {policy: "kip:memory-default"}` 依次按上下文特异性、第一人称证言与时间就近解决冲突。`expired` 为计算状态，从不存储。`?x SEARCH <KIND> "term" LIMIT k` 把关键词检索并入 `FIND`。投影只在 `basis` 中报告策略、`valid_at` 与快照；结构化策略（`kip:memory-default` 与引擎私有的 `kip:policy:structural`）输出 `score: null`。修正（supersession）必须保持同一 actor、同一上下文集合与同一槽位，否则报 `SupersessionMismatch`。`MnemonicState.effective_strength` 在读取时按 `kip:strength-half-life-30d` 策略计算，未钉住策略时为 `null`。
 

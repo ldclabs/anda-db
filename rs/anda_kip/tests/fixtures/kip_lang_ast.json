@@ -1,5 +1,5 @@
 {
- "source": "@ldclabs/kip-lang 2.4.1 — lower(parse(command).ast)",
+ "source": "@ldclabs/kip-lang 2.4.3 — lower(parse(command).ast)",
  "note": "Regenerate with tests/fixtures/README.md; every entry must decode to the same anda_kip AST.",
  "cases": [
   {

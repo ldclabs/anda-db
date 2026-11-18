@@ -173,6 +173,7 @@ memory.rs: const ELEMENT_SCHEMA
 memory.rs: const KIP_FORMATION_CARD
 memory.rs: const KIP_MAINTENANCE_CARD
 memory.rs: const KIP_RECALL_CARD
+memory.rs: const KIP_VOCABULARY_CARD
 memory.rs: const MEMORY_AGENT_CARD
 memory.rs: const MEMORY_BUNDLES
 memory.rs: const MEMORY_INTERFACE

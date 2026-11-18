@@ -40,6 +40,8 @@ pub const MEMORY_AGENT_CARD: &str = include_str!("../brain/MemoryInterface.md");
 pub const KIP_RECALL_CARD: &str = include_str!("../brain/KIPRecall.md");
 pub const KIP_FORMATION_CARD: &str = include_str!("../brain/KIPFormation.md");
 pub const KIP_MAINTENANCE_CARD: &str = include_str!("../brain/KIPMaintenance.md");
+/// The compact vocabulary of the standard Schema Packages, for use with a role card.
+pub const KIP_VOCABULARY_CARD: &str = include_str!("../brain/KIPVocabulary.md");
 
 /// Every vendored JSON Schema, keyed by its `$id` and parsed once.
 ///

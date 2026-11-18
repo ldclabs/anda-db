@@ -1843,12 +1843,6 @@ mod tests {
         // §13.7 makes the initial Evidence citations immutable payload, so an
         // UPDATE naming the slot is a forbidden rewrite — record a new
         // Assertion with SUPERSEDING instead.
-        //
-        // This is the basis for a known divergence from `@ldclabs/kip-lang`,
-        // which guards `evidence_refs` — a name from an older draft of the
-        // wire shape — and lets `evidence` through. The parity fixture is a
-        // corpus of commands the reference accepts, so nothing there would
-        // catch the two lists drifting apart.
         for field in ASSERTION_IMMUTABLE {
             let source = format!(
                 r#"UPDATE ?a SET FIELDS {{ {field}: :v }} WHERE {{ ?a ASSERTION {{id: "A-1"}} }}"#

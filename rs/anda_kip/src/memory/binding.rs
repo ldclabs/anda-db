@@ -38,6 +38,13 @@ pub struct Scope {
 }
 
 impl Scope {
+    fn validate(&self) -> Result<(), KipError> {
+        if let Some(task) = &self.task_ref {
+            check_ref(task)?;
+        }
+        check_refs("context_refs", &self.context_refs)
+    }
+
     /// The same scope with `context_refs` sorted and deduplicated, the form
     /// the canonical context set of a ProjectionBasis compares (§25.3).
     pub fn canonical(&self) -> Self {
@@ -330,10 +337,7 @@ impl Request {
             (None, false) => {}
         }
         if let Some(scope) = &self.scope {
-            if let Some(task) = &scope.task_ref {
-                check_ref(task)?;
-            }
-            check_refs("context_refs", &scope.context_refs)?;
+            scope.validate()?;
         }
         let input = &self.input;
         let parse = |error: serde_json::Error| {
@@ -893,7 +897,10 @@ pub struct MemorySession {
 
 impl MemorySession {
     pub fn new(snapshot: MemorySessionSnapshot) -> Result<Self, KipError> {
+        let scope = snapshot.scope.canonical();
         if snapshot.space_id.is_empty()
+            || snapshot.space_id.chars().count() > crate::request::limits::SPACE_ID
+            || scope.validate().is_err()
             || snapshot.outstanding.len() > MAX_AFTER
             || snapshot.outstanding.iter().any(|r| check_ref(r).is_err())
             || snapshot
@@ -914,7 +921,7 @@ impl MemorySession {
         Ok(Self {
             state: MemorySessionSnapshot {
                 space_id: snapshot.space_id,
-                scope: snapshot.scope.canonical(),
+                scope,
                 outstanding,
                 attention_cursor: snapshot.attention_cursor,
             },
@@ -944,17 +951,20 @@ impl MemorySession {
     /// caller names one, so a restart neither replays consumed attention nor
     /// skips raised items.
     pub fn recall(&self, mut input: RecallInput) -> Result<Request, KipError> {
+        let requested = std::mem::take(&mut input.after);
         input.validate()?;
         let mut after = self.state.outstanding.clone();
-        for receipt in input.after.drain(..) {
-            if !after.contains(&receipt) {
-                after.push(receipt);
+        for receipt in requested {
+            check_ref(&receipt)?;
+            if after.contains(&receipt) {
+                continue;
             }
-        }
-        if after.len() > MAX_AFTER {
-            return Err(KipError::result_limit_exceeded(
-                "processing barrier limit exceeded",
-            ));
+            if after.len() >= MAX_AFTER {
+                return Err(KipError::result_limit_exceeded(
+                    "processing barrier limit exceeded",
+                ));
+            }
+            after.push(receipt);
         }
         input.after = after;
         if input.attention_cursor.is_none()
@@ -1232,6 +1242,36 @@ mod tests {
     }
 
     #[test]
+    fn a_session_restores_only_a_scope_that_fits_on_the_wire() {
+        let reference = "🌍".repeat(1024);
+        let valid = MemorySessionSnapshot {
+            space_id: "🌍".repeat(crate::request::limits::SPACE_ID),
+            scope: Scope {
+                task_ref: Some(reference.clone()),
+                context_refs: vec![reference; MAX_AFTER + 1],
+            },
+            ..Default::default()
+        };
+        let session = MemorySession::new(valid.clone()).unwrap();
+        assert_eq!(session.snapshot().scope.context_refs.len(), 1);
+
+        let mut overlong_space = valid.clone();
+        overlong_space.space_id.push('x');
+        let mut bad_task = valid.clone();
+        bad_task.scope.task_ref = Some(String::new());
+        let mut bad_context = valid.clone();
+        bad_context.scope.context_refs = vec!["x".repeat(1025)];
+        let mut too_many_contexts = valid;
+        too_many_contexts.scope.context_refs = (0..=MAX_AFTER).map(|n| n.to_string()).collect();
+        for snapshot in [overlong_space, bad_task, bad_context, too_many_contexts] {
+            assert_eq!(
+                MemorySession::new(snapshot).unwrap_err().code,
+                crate::KipErrorCode::ConstraintViolation
+            );
+        }
+    }
+
+    #[test]
     fn a_session_keeps_every_outstanding_receipt_and_the_attention_cursor() {
         let mut session = MemorySession::new(MemorySessionSnapshot {
             space_id: "space".into(),
@@ -1251,7 +1291,7 @@ mod tests {
         let recall = session
             .recall(RecallInput {
                 query: Some("what changed?".into()),
-                after: vec!["r-C".into()],
+                after: vec!["r-A".into(), "r-C".into(), "r-C".into()],
                 ..Default::default()
             })
             .unwrap();

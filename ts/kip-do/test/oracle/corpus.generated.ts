@@ -289,7 +289,6 @@ const CORPUS: readonly string[] = [
   "DESCRIBE ACCESS WITH {operation: \"read\", kind: \"concept\"}",
   "DESCRIBE ACCESS WITH {operation: \"read\", kind: \"evidence\"}",
   "DESCRIBE CAPABILITIES",
-  "DESCRIBE CAPABILITIES failed: {error:?}",
   "DESCRIBE CAPABILITIES must return a supported map",
   "DESCRIBE CAPSULE",
   "DESCRIBE COMPATIBILITY FROM",

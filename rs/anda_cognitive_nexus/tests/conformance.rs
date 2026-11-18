@@ -9,8 +9,8 @@
 //!
 //! Three outcomes besides PASS and FAIL, all reported rather than hidden:
 //!
-//! - an `UnsupportedCapability` the case did not expect is **SKIP**, never a
-//!   pass — the capability is optional and this engine says it lacks it;
+//! - an unexpected `UnsupportedCapability` is **SKIP** only when the
+//!   declaration lacks a capability the case requires;
 //! - a fixture marked `"status": "pending_engine"` has been verified by no
 //!   engine yet; its failures are listed but do not fail this test, and its
 //!   passes are new evidence;
@@ -23,10 +23,10 @@ use anda_cognitive_nexus::{
     schema::{PackageState, SchemaLock, SchemaPackage},
 };
 use anda_db::database::{AndaDB, DBConfig};
-use anda_kip::{Executor, Json, Request, execute_request};
+use anda_kip::{Json, KIP_VERSION, OperationStatus, PreparedRequest, Response, TopLevelStatus};
 use object_store::memory::InMemory;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, json};
 use std::{
     collections::BTreeMap,
@@ -105,14 +105,21 @@ struct Expectation {
     /// Assert that the result or rejection agrees with the advertised requirements.
     #[serde(default)]
     check_requires: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_json")]
     result: Option<Json>,
     /// A partial match: members and rows the answer must contain.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present_json")]
     result_contains: Option<Json>,
+    /// Successful operation statuses, in request order. Independent of the payload.
+    operation_statuses: Option<Vec<OperationStatus>>,
     /// The registry code this case must fail with.
     #[serde(default)]
     error: Option<String>,
+}
+
+// An explicit null is an expectation, while an omitted member makes no assertion.
+fn present_json<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Json>, D::Error> {
+    Json::deserialize(de).map(Some)
 }
 
 fn fixtures_dir() -> PathBuf {
@@ -162,99 +169,90 @@ async fn open(fixture: &Fixture) -> CognitiveNexus {
     nexus
 }
 
-/// Runs one command and flattens the response into `(result, error_code)`.
-async fn execute(
-    nexus: &CognitiveNexus,
-    command: &str,
-    params: &Map<String, Json>,
-    envelope: &Map<String, Json>,
-) -> (Option<Json>, Option<String>) {
-    let mut body = json!({
-        "kip": "2.0",
-        "operations": [{"command": command, "parameters": params}]
-    });
-    let object = body.as_object_mut().expect("the harness builds an object");
-    for (key, value) in envelope {
-        object.insert(key.clone(), value.clone());
-    }
-    // An envelope member of the wrong shape never becomes a Request at all,
-    // and that refusal is itself a conformance outcome: §71.1 makes
-    // `source_actor` an element reference (`{id}` or `{type, key}`), so a bare
-    // string is `InvalidRequestEnvelope` before any command runs — which is
-    // exactly what a transport that deserializes the body reports.
-    let request = match Request::from_value(body) {
-        Ok(request) => request,
-        Err(err) => return (None, Some(err.name().to_string())),
-    };
-
-    // The structural gate a real transport runs before dispatch
-    // (`anda_kip::execute_request`). The harness calls one operation directly,
-    // so without this an envelope invariant — an `ingest` block with nothing to
-    // mint into, a capability name that is not an identifier — would be
-    // enforced in production and invisible here.
-    if let Err(err) = request.validate() {
-        return (None, Some(err.name().to_string()));
-    }
-
-    let parsed = match request.operations[0].parse() {
-        Ok(parsed) => parsed,
-        // A parse failure is a real outcome a fixture may assert on.
-        Err(err) => return (None, Some(err.name().to_string())),
-    };
-    let response = nexus
-        .execute(parsed, &request, &request.operations[0])
-        .await;
-    let error = response
-        .error
-        .as_ref()
-        .map(|error| error.code.clone())
-        .or_else(|| {
-            response
-                .results
-                .first()
-                .and_then(|result| result.error.as_ref().map(|error| error.code.clone()))
-        });
-    (response.first_result().cloned(), error)
+fn operation(command: &str, params: &Map<String, Json>) -> Json {
+    json!({"command": command, "parameters": params})
 }
 
-/// Runs a batch case as one multi-operation request through the ordinary
-/// batch path, and flattens it as KIP's runner does: the top-level error, else
-/// the first operation error in order, else the first result.
-async fn execute_batch(
+struct Success {
+    result: Json,
+    statuses: Vec<OperationStatus>,
+}
+
+/// Submit the same prepared request as the transport. A rejected request has
+/// a KIP error a fixture can assert on. An uncertain reply stops the harness.
+async fn execute(
     nexus: &CognitiveNexus,
-    operations: &[BatchOperation],
-    captured: &Map<String, Json>,
+    operations: Vec<Json>,
     envelope: &Map<String, Json>,
-) -> (Option<Json>, Option<String>) {
-    let operations: Vec<Json> = operations
-        .iter()
-        .map(|operation| {
-            let mut params = captured.clone();
-            params.extend(operation.params.clone());
-            json!({"command": operation.command, "parameters": params})
-        })
-        .collect();
-    let mut body = json!({"kip": "2.0", "operations": operations});
-    let object = body.as_object_mut().expect("the harness builds an object");
-    for (key, value) in envelope {
-        object.insert(key.clone(), value.clone());
+) -> Result<Success, String> {
+    let mut body = json!({"kip": KIP_VERSION, "operations": operations});
+    body.as_object_mut().unwrap().extend(envelope.clone());
+    let request = PreparedRequest::from_value(body).map_err(|err| err.name().to_string())?;
+    let count = request.operations().len();
+    flatten(request.execute(nexus).await, count)
+}
+
+fn flatten(response: Response, count: usize) -> Result<Success, String> {
+    assert_eq!(response.kip, KIP_VERSION, "invalid KIP response version");
+    assert_ne!(
+        response.status,
+        TopLevelStatus::OutcomeUnknown,
+        "execution outcome_unknown"
+    );
+    let failed = matches!(
+        response.status,
+        TopLevelStatus::Failed | TopLevelStatus::Partial
+    );
+    if let Some(error) = response.error {
+        assert!(failed, "unexpected request error on {:?}", response.status);
+        return Err(error.code);
     }
-    let request = match Request::from_value(body) {
-        Ok(request) => request,
-        Err(err) => return (None, Some(err.name().to_string())),
-    };
-    let response = execute_request(nexus, &request).await;
-    let error = response
-        .error
-        .as_ref()
-        .map(|error| error.code.clone())
-        .or_else(|| {
-            response
-                .results
-                .iter()
-                .find_map(|result| result.error.as_ref().map(|error| error.code.clone()))
-        });
-    (response.first_result().cloned(), error)
+    assert_eq!(response.results.len(), count, "incomplete KIP response");
+    for op in &response.results {
+        if let Some(error) = &op.error {
+            assert!(
+                failed
+                    && matches!(
+                        op.status,
+                        OperationStatus::Failed
+                            | OperationStatus::Skipped
+                            | OperationStatus::RolledBack
+                    ),
+                "inconsistent operation error"
+            );
+            return Err(error.code.clone());
+        }
+    }
+    assert!(
+        response.status == TopLevelStatus::Succeeded
+            && response.results.iter().all(|op| matches!(
+                op.status,
+                OperationStatus::Succeeded | OperationStatus::NoEffect
+            )),
+        "response did not establish success for every operation"
+    );
+    Ok(Success {
+        statuses: response.results.iter().map(|op| op.status).collect(),
+        result: response
+            .results
+            .into_iter()
+            .next()
+            .and_then(|op| op.result)
+            .unwrap_or(Json::Null),
+    })
+}
+
+#[test]
+#[should_panic(expected = "incomplete KIP response")]
+fn an_incomplete_batch_cannot_satisfy_a_case() {
+    let _ = flatten(Response::ok(json!(1)), 2);
+}
+
+#[test]
+#[should_panic(expected = "execution outcome_unknown")]
+fn an_uncertain_write_stops_the_suite_even_with_a_request_error() {
+    let response = Response::outcome_unknown(anda_kip::KipError::outcome_unknown("lost reply"));
+    let _ = flatten(response, 1);
 }
 
 /// Engine truth rather than behaviour: dropped before comparison.
@@ -388,66 +386,91 @@ async fn run_case(
     captured: &Map<String, Json>,
     capabilities: &Map<String, Json>,
 ) -> Outcome {
-    if !case.ordered
-        && case
-            .expect
-            .result
-            .as_ref()
-            .and_then(Json::as_array)
-            .is_some_and(|rows| rows.len() > 1 && rows.iter().any(has_id_placeholder))
-    {
-        return Outcome::Fail(
-            "multi-row results with ID placeholders need a stable row order and ordered: true"
-                .into(),
-        );
-    }
-    let (result, error) = match (&case.command, &case.operations) {
-        (Some(command), None) => {
-            let mut params = captured.clone();
-            params.extend(case.params.clone());
-            execute(nexus, command, &params, &case.envelope).await
-        }
-        (None, Some(operations)) => {
-            execute_batch(nexus, operations, captured, &case.envelope).await
-        }
-        _ => return Outcome::Fail("a case carries one command or one operations batch".into()),
-    };
-    let missing = case
+    assert!(
+        case.ordered
+            || !case
+                .expect
+                .result
+                .as_ref()
+                .and_then(Json::as_array)
+                .is_some_and(|rows| rows.len() > 1 && rows.iter().any(has_id_placeholder)),
+        "{}: multi-row results with ID placeholders need a stable row order and ordered: true",
+        case.name
+    );
+    let mut required = case
         .envelope
         .get("requires")
         .and_then(Json::as_object)
-        .is_some_and(|requires| {
-            requires.iter().any(|(name, required)| {
-                required.as_bool() == Some(true)
-                    && capabilities
-                        .get(name)
-                        .is_none_or(|state| state.as_bool() == Some(false))
-            })
-        });
+        .into_iter()
+        .flatten()
+        .filter(|(_, value)| value.as_bool() == Some(true))
+        .peekable();
+    assert!(
+        !case.expect.check_requires || required.peek().is_some(),
+        "{}: check_requires needs a true request requirement",
+        case.name
+    );
+    let missing = required.any(|(name, _)| {
+        capabilities
+            .get(name)
+            .is_none_or(|state| state.as_bool() == Some(false))
+    });
     let expected_error = if case.expect.check_requires && missing {
         Some("UnsupportedCapability")
     } else {
         case.expect.error.as_deref()
     };
-    if let Some(error) = error {
-        return if error == "UnsupportedCapability"
-            && expected_error != Some(error.as_str())
-            && missing
-        {
-            Outcome::Skip(error)
-        } else if expected_error == Some(error.as_str()) {
-            Outcome::Pass
-        } else {
-            Outcome::Fail(format!(
+    let with_captured = |command: &str, params: &Map<String, Json>| {
+        let mut merged = captured.clone();
+        merged.extend(params.clone());
+        operation(command, &merged)
+    };
+    let operations = match (&case.command, &case.operations) {
+        (Some(command), None) => vec![with_captured(command, &case.params)],
+        (None, Some(batch)) => batch
+            .iter()
+            .map(|op| with_captured(&op.command, &op.params))
+            .collect(),
+        _ => panic!(
+            "{}: a case carries one command or one operations batch",
+            case.name
+        ),
+    };
+    if let Some(expected) = &case.expect.operation_statuses {
+        assert!(
+            expected.len() == operations.len()
+                && case.expect.error.is_none()
+                && expected.iter().all(|status| matches!(
+                    status,
+                    OperationStatus::Succeeded | OperationStatus::NoEffect
+                )),
+            "{}: operation_statuses needs one success status per operation and no expected error",
+            case.name
+        );
+    }
+    let success = match execute(nexus, operations, &case.envelope).await {
+        Ok(success) => success,
+        Err(error) if expected_error == Some(error.as_str()) => return Outcome::Pass,
+        Err(error) if error == "UnsupportedCapability" && missing => return Outcome::Skip(error),
+        Err(error) => {
+            return Outcome::Fail(format!(
                 "expected {}, got {error}",
                 expected_error.unwrap_or("a result")
-            ))
-        };
-    }
+            ));
+        }
+    };
+    let result = success.result;
     if let Some(expected) = expected_error {
         return Outcome::Fail(format!("expected {expected}, got {result:?}"));
     }
-    let result = result.unwrap_or(Json::Null);
+    if let Some(expected) = &case.expect.operation_statuses
+        && *expected != success.statuses
+    {
+        return Outcome::Fail(format!(
+            "expected operation statuses {expected:?}, got {:?}",
+            success.statuses
+        ));
+    }
     let mut normalizer = Normalizer::default();
     let mut actual = normalizer.value(&result);
     if let Some(expected) = &case.expect.result {
@@ -530,16 +553,18 @@ async fn kip_2_conformance() {
             };
             let mut merged = captured.clone();
             merged.extend(params);
-            let (result, error) = execute(&nexus, command, &merged, &Map::new()).await;
-            if let Some(error) = error {
-                report.push(format!(
-                    "{} setup[{index}] failed with {error}:\n{command}",
-                    fixture.name
-                ));
-                setup_ok = false;
-                break;
-            }
-            let result = result.unwrap_or(Json::Null);
+            let result = match execute(&nexus, vec![operation(command, &merged)], &Map::new()).await
+            {
+                Ok(success) => success.result,
+                Err(error) => {
+                    report.push(format!(
+                        "{} setup[{index}] failed with {error}:\n{command}",
+                        fixture.name
+                    ));
+                    setup_ok = false;
+                    break;
+                }
+            };
             for (name, path) in capture {
                 match pointer(&result, &path) {
                     Some(value) => {
@@ -569,12 +594,12 @@ async fn kip_2_conformance() {
             .iter()
             .any(|case| case.envelope.contains_key("requires"))
         {
-            let (about, error) =
-                execute(&nexus, "DESCRIBE CAPABILITIES", &Map::new(), &Map::new()).await;
-            assert!(error.is_none(), "DESCRIBE CAPABILITIES failed: {error:?}");
-            let supported = about
-                .as_ref()
-                .and_then(|value| value["supported"].as_object())
+            let describe = operation("DESCRIBE CAPABILITIES", &Map::new());
+            let about = execute(&nexus, vec![describe], &Map::new())
+                .await
+                .expect("DESCRIBE CAPABILITIES");
+            let supported = about.result["supported"]
+                .as_object()
                 .expect("DESCRIBE CAPABILITIES must return a supported map");
             capabilities.clone_from(supported);
             let registry = supported

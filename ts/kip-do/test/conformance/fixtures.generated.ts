@@ -14,6 +14,8 @@
 export interface Expectation {
   result?: unknown
   result_contains?: unknown
+  /** Successful operation statuses, in request order, independent of the KML summary. */
+  operation_statuses?: ('succeeded' | 'no_effect')[]
   error?: string
   /** Assert the request's advertised capability gate in both states. */
   check_requires?: boolean
@@ -2327,7 +2329,10 @@ export const FIXTURES: readonly Fixture[] = [
           }
         },
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "succeeded",
+            "succeeded"
+          ]
         },
         "vectors": [
           "RT-036"
@@ -2568,7 +2573,9 @@ export const FIXTURES: readonly Fixture[] = [
         "name": "re-sending the same merge is a no_effect, not a conflict",
         "command": "MERGE CONCEPT ?source INTO ?target WHERE {\n  ?source CONCEPT {key: \"al\", state: \"merged\"}\n  ?target CONCEPT {key: \"alice\"}\n}",
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "no_effect"
+          ]
         }
       },
       {
@@ -2582,7 +2589,9 @@ export const FIXTURES: readonly Fixture[] = [
         "name": "merging a Concept into itself has no effect",
         "command": "MERGE CONCEPT ?source INTO ?target WHERE {\n  ?source CONCEPT {key: \"alice\"}\n  ?target CONCEPT {key: \"alice\"}\n}",
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "no_effect"
+          ]
         }
       }
     ],
@@ -3413,7 +3422,9 @@ export const FIXTURES: readonly Fixture[] = [
         "name": "name equality cannot deduplicate separate identities",
         "command": "MUTATE {CREATE CONCEPT ?a {TYPE \"Person\" NAME \"Same\"} CREATE CONCEPT ?b {TYPE \"Person\" NAME \"Same\"}}",
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "succeeded"
+          ]
         }
       },
       {
@@ -5075,7 +5086,9 @@ export const FIXTURES: readonly Fixture[] = [
         "name": "accept canonical observed_at 2024-02-29T12:34:56.000Z",
         "command": "CREATE EVIDENCE ?e {SET FIELDS {evidence_class:\"timestamp_test\",payload:\"arbitrary text 2026-01-01T00:00:00Z\",observed_at::at}}",
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "succeeded"
+          ]
         },
         "params": {
           "at": "2024-02-29T12:34:56.000Z"
@@ -5085,7 +5098,9 @@ export const FIXTURES: readonly Fixture[] = [
         "name": "accept canonical observed_at 2024-02-29T12:34:56.123Z",
         "command": "CREATE EVIDENCE ?e {SET FIELDS {evidence_class:\"timestamp_test\",payload:\"arbitrary text 2026-01-01T00:00:00Z\",observed_at::at}}",
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "succeeded"
+          ]
         },
         "params": {
           "at": "2024-02-29T12:34:56.123Z"
@@ -5341,7 +5356,9 @@ export const FIXTURES: readonly Fixture[] = [
         "name": "nullable profile timestamp permits null",
         "command": "CREATE CONCEPT ?c {TYPE \"TimestampProbe\" SET ATTRIBUTES {nullable_at:null}}",
         "expect": {
-          "result": null
+          "operation_statuses": [
+            "succeeded"
+          ]
         }
       },
       {

@@ -2,7 +2,7 @@
 
 [中文版](anda_kip.zh.md)
 
-Tracks KIP at `c4f3c17`, including the draft memory package
+Tracks KIP at `f63848e`, including the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`) and the strict
 UTC millisecond timestamp contract (§6.5). See the
 [Cognitive Nexus documentation](anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
@@ -724,6 +724,9 @@ let read_tool  = KIP_READONLY_FUNCTION_DEFINITION.clone(); // execute_kip_readon
 Also bundled, for system prompts:
 
 - `KIP_SYNTAX` — the LLM-facing syntax reference;
+- `KIP_VOCABULARY_CARD` lists the standard vocabulary. Pair it with
+  `KIP_RECALL_CARD` or `KIP_FORMATION_CARD` and use the live `DESCRIBE PRIMER`
+  for the Space's active vocabulary.
 - `SELF_INSTRUCTIONS` — how an Agent should use its own memory;
 - `SYSTEM_INSTRUCTIONS` — what a runtime owes its callers.
 

@@ -52,19 +52,14 @@ export class Normalizer {
     }
     if (Array.isArray(value)) return value.map((item) => this.value(item))
     if (value !== null && typeof value === 'object') {
-      const out: { [key: string]: Json } = {}
       // Sorted, because the *ordinal* an id gets depends on the order this
       // walk reaches it. The reference engine serializes object members
       // sorted; this one preserves insertion order. Walking in a different
       // order would make two structurally identical answers normalize to
       // different ordinals — a divergence report about nothing.
-      for (const [key, item] of Object.entries(value).sort(([a], [b]) =>
-        a < b ? -1 : a > b ? 1 : 0,
-      )) {
-        if (VOLATILE.has(key)) continue
-        out[key] = this.value(item)
-      }
-      return out
+      return Object.fromEntries(Object.keys(value).sort()
+        .filter(key => !VOLATILE.has(key))
+        .map(key => [key, this.value(value[key]!)]))
     }
     return value
   }
@@ -100,8 +95,6 @@ export function sameResult(
   expected: Json,
   ordered: boolean,
 ): boolean {
-  if (!ordered && Array.isArray(expected) && expected.length > 1 && expected.some(hasIdPlaceholder))
-    throw new Error('multi-row results with ID placeholders need a stable row order and ordered: true')
   const normalizer = new Normalizer()
   const left = normalizer.value(actual)
   if (!ordered && Array.isArray(left) && Array.isArray(expected)) {
@@ -110,6 +103,12 @@ export function sameResult(
       canonical(sort(expected) as unknown as Json)
   }
   return canonical(left) === canonical(expected)
+}
+
+/** Check the fixture before submitting any operations. */
+export function checkResultOrder(expected: Json | undefined, ordered: boolean): void {
+  if (!ordered && Array.isArray(expected) && expected.length > 1 && expected.some(hasIdPlaceholder))
+    throw new Error('multi-row results with ID placeholders need a stable row order and ordered: true')
 }
 
 function hasIdPlaceholder(value: Json): boolean {

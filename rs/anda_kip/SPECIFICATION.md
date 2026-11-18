@@ -732,7 +732,7 @@ A Proposition subject MUST NOT be a Literal.
 
 A Literal is written as a primitive JSON scalar — a string, a number, a boolean, or `null` (§9.5) — and its `datatype` is the JSON type it was written in:
 
-```json
+```text
 "+08:00"
 42
 true
@@ -4674,7 +4674,7 @@ CREATE ASSERTION ?a {
   CLIENT KEY :a_key
 
   SET FIELDS {
-    proposition: ?p,
+    proposition: :proposition,
     asserted_by: :alice,
     stance: "support",
     mode: "stated",
@@ -4683,7 +4683,7 @@ CREATE ASSERTION ?a {
   }
 
   SET STRUCTURAL {
-    ("evidence", ?e) {role: "support"}
+    ("evidence", :evidence) {role: "support"}
   }
 }
 ```
@@ -4705,7 +4705,7 @@ CREATE ACTIVITY ?act {
 
   SET STRUCTURAL {
     ("inputs", :input)
-    ("outputs", ?a)
+    ("outputs", :assertion)
   }
 }
 ```
@@ -4759,7 +4759,7 @@ Retraction preserves historical payload. The move is legal only from `active`; f
 ## 57.4 Supersession
 
 ```prolog
-TRANSITION :old TO "superseded" BY ?new
+TRANSITION :old TO "superseded" BY :new
 ```
 
 Supersession MUST NOT be used merely because another actor disagrees, and it MUST NOT be used to record that the world changed: that is one new Assertion from the time of the change, which ends its predecessor through temporal succession (§14.2, §25.4, F.2).
@@ -5240,7 +5240,7 @@ STRUCTURAL FIELD | COMPATIBILITY | ERROR | TRANSACTION | SNAPSHOT
 CAPSULE | EPISTEMIC POLICY | TRUST | ACCESS
 ```
 
-The resolved execution context (Principal, actor binding, Space, epistemic policy) is part of `DESCRIBE PRIMER` (§65) and, for the Space alone, `DESCRIBE SPACE`; Projection capability is part of `DESCRIBE CAPABILITIES` (§67). Neither has a statement of its own.
+The resolved execution context (Principal, actor binding, Space, epistemic policy) is part of `DESCRIBE PRIMER` (§64) and, for the Space alone, `DESCRIBE SPACE`; Projection capability is part of `DESCRIBE CAPABILITIES` (§67). Neither has a statement of its own.
 
 `LIST` targets:
 

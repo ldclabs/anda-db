@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/@ldclabs/kip-do.svg)](https://www.npmjs.com/package/@ldclabs/kip-do)
 
-Tracks KIP at `c4f3c17`, with the draft memory package
+Tracks KIP at `f63848e`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
 [Anda Brain host-contract guide](../../docs/anda-brain-nexus-contracts.zh.md) for implemented contracts and capability boundaries.
 

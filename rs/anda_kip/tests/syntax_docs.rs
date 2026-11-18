@@ -7,7 +7,9 @@
 //! `@ldclabs/kip-lang` checks itself against, so a divergence here is a
 //! divergence between the two implementations.
 
-use anda_kip::{Command, KIP_SYNTAX, parse_kip};
+use anda_kip::{
+    Command, KIP_FORMATION_CARD, KIP_MAINTENANCE_CARD, KIP_RECALL_CARD, KIP_SYNTAX, parse_kip,
+};
 
 /// Extracts the bodies of fenced code blocks tagged with `language`.
 fn fenced_blocks(markdown: &str, language: &str) -> Vec<String> {
@@ -37,32 +39,29 @@ fn fenced_blocks(markdown: &str, language: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_kip_block_in_the_syntax_card_is_one_executable_command() {
-    let blocks = fenced_blocks(KIP_SYNTAX, "kip");
-    assert!(
-        blocks.len() >= 10,
-        "expected the syntax card to carry executable examples, found {} blocks",
-        blocks.len()
-    );
-
-    let mut failures = Vec::new();
-    for (index, source) in blocks.iter().enumerate() {
-        if let Err(err) = parse_kip(source) {
-            failures.push(format!(
-                "--- kip block {} ---\n{}\n=> {err}\n   hint: {}",
-                index + 1,
-                source.trim_end(),
-                err.effective_hint()
-            ));
+fn every_kip_block_in_the_syntax_and_role_cards_is_one_executable_command() {
+    for (name, card, minimum) in [
+        ("KIPSyntax", KIP_SYNTAX, 10),
+        ("KIPRecall", KIP_RECALL_CARD, 1),
+        ("KIPFormation", KIP_FORMATION_CARD, 1),
+        ("KIPMaintenance", KIP_MAINTENANCE_CARD, 1),
+    ] {
+        let blocks = fenced_blocks(card, "kip");
+        assert!(
+            blocks.len() >= minimum,
+            "{name} needs at least {minimum} executable examples"
+        );
+        for (index, source) in blocks.iter().enumerate() {
+            parse_kip(source).unwrap_or_else(|err| {
+                panic!(
+                    "{name} example {}:\n{}\n{err}\n{}",
+                    index + 1,
+                    source.trim_end(),
+                    err.effective_hint()
+                )
+            });
         }
     }
-    assert!(
-        failures.is_empty(),
-        "{} of {} syntax-card examples failed to parse:\n\n{}",
-        failures.len(),
-        blocks.len(),
-        failures.join("\n\n")
-    );
 }
 
 #[test]

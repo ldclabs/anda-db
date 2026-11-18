@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_kip.svg)](https://crates.io/crates/anda_kip)
 [![Docs.rs](https://docs.rs/anda_kip/badge.svg)](https://docs.rs/anda_kip)
 
-Tracks KIP at `c4f3c17` with the explanation-level clarification from `v2.4.3` and the draft memory package
+Tracks KIP at `f63848e`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
@@ -70,7 +70,8 @@ erase the audit trail.
 - **`timestamp`** and **`json`** — canonical §6.5 timestamps and strict
   portable JSON decoding;
 - bundled agent-facing material: `KIP_SYNTAX`, `SELF_INSTRUCTIONS`,
-  `SYSTEM_INSTRUCTIONS`, `COGNITIVE_MEMORY_PROFILE`, and the function-calling
+  `SYSTEM_INSTRUCTIONS`, `COGNITIVE_MEMORY_PROFILE`, the compact
+  [`KIP_VOCABULARY_CARD`](./brain/KIPVocabulary.md), and the function-calling
   definitions `KIP_FUNCTION_DEFINITION` (`execute_kip`) and
   `KIP_READONLY_FUNCTION_DEFINITION` (`execute_kip_readonly`).
 
@@ -128,11 +129,11 @@ refuse `atomic` with `UnsupportedCapability` rather than faking it.
 
 | Feature             | Effect                                                                                      |
 | ------------------- | ------------------------------------------------------------------------------------------- |
-| `schema-validation` | JSON Schema validation of Memory Interface shapes and `schema_validator` (`jsonschema` 0.58) |
+| `schema-validation` | JSON Schema validation of Memory Interface shapes and `schema_validator` (`jsonschema` 0.61) |
 
 The feature is off by default so the parser's WASM build stays small.
-`schema_validator` returns a `jsonschema::Validator`, which is why the
-`jsonschema` 0.58 upgrade moved this crate to 0.14.1.
+`schema_validator` returns a `jsonschema::Validator`. Callers that name this
+type directly need the same `jsonschema` version as the SDK.
 
 ## Timestamp inputs
 
@@ -160,10 +161,10 @@ See [SDK migration details](../../docs/anda_kip.md#11-cognitive-capsules).
 `Descriptor` a deployment advertises. `Request::intent` applies the envelope
 rules (an idempotency key on every mutation and none on a recall), and
 `MemorySession` keeps a host session's outstanding receipts and attention
-cursor across restarts. Enable the `schema-validation` feature to validate
-requests, responses and descriptors against the vendored schemas. Typing the
-wire shapes does not give a Nexus a binding: a Brain declares the levels it
-serves.
+cursor across restarts. Restoring a snapshot checks the Space ID and the
+canonical task and context references against the wire limits. Enable the
+`schema-validation` feature to validate requests, responses and descriptors
+against the vendored schemas. A Brain declares the levels it serves.
 
 ## Command-line syntax check
 
@@ -198,14 +199,13 @@ also rebuild the WASM oracle with `pnpm run build:oracle-wasm`.
 ## Vendored KIP documents
 
 The Specification, syntax card, companions, grammars, schemas, profile and
-`brain/` cards are copies of KIP `c4f3c17`, byte for byte except:
+`brain/` cards are copies of KIP `f63848e`, byte for byte except:
 
 - file names drop the `KIP-2.0-` prefix (`KIP-2.0-Memory-Interface.md` →
   `Memory-Interface.md`, `grammar/KIP-2.0-KQL.ebnf` → `grammar/KQL.ebnf`,
   `brain/KIP-2.0-Brain-Runtime.md` → `brain/Brain-Runtime.md`), and relative
-  links follow the renames;
+  links and document paths in the vocabulary card follow the renames;
 - the English/Chinese navigation line is removed;
-- Specification §49.1 and the corresponding syntax-card entry follow KIP `v2.4.3`;
 - links to documents not vendored here (the Architecture, the resolution
   records, `conformance/`, `migration/`) point at the KIP repository.
 

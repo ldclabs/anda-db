@@ -1,12 +1,13 @@
 import { env, runInDurableObject } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
-import type { KipResponse } from '../src/durable-object.js'
 import type { Json, JsonMap } from '../src/json.js'
 import { isJsonMap } from '../src/json.js'
 import type { SchemaPackage } from '../src/schema/index.js'
 import type { ConformanceKipDatabase } from './worker.js'
 import { CASE_COUNT, FIXTURES, type Case, type Fixture } from './conformance/fixtures.generated.js'
-import { sameResult } from './conformance/normalize.js'
+import { checkResultOrder, sameResult } from './conformance/normalize.js'
+
+class FixtureSetupError extends Error {}
 
 /**
  * The KIP 2.0 engine suite.
@@ -42,18 +43,18 @@ async function runFixture(fixture: Fixture): Promise<Outcome[]> {
 
   // A setup step may capture raw result values into parameters for later
   // steps and every case: actual ids, versions and bases, never invented ones.
-  const captured: JsonMap = {}
+  const captured: JsonMap = Object.create(null)
   for (const setup of fixture.setup ?? []) {
     const step = typeof setup === 'string' ? { command: setup } : setup
     const outcome = await post(stub, step.command, { ...captured, ...(step.params ?? {}) } as JsonMap)
     if ('error' in outcome) {
-      throw new Error(
+      throw new FixtureSetupError(
         `${fixture.name}: setup failed with ${outcome.error.code}: ${outcome.error.message}\n${step.command}`,
       )
     }
     for (const [name, path] of Object.entries('capture' in step ? step.capture ?? {} : {})) {
       const value = pointer(outcome.result, path)
-      if (value === undefined) throw new Error(`${fixture.name}: setup result is missing ${path}`)
+      if (value === undefined) throw new FixtureSetupError(`${fixture.name}: setup result is missing ${path}`)
       captured[name] = value
     }
   }
@@ -73,12 +74,12 @@ async function runFixture(fixture: Fixture): Promise<Outcome[]> {
 /** A JSON Pointer into a raw result; `undefined` when the path is missing. */
 function pointer(value: Json, path: string): Json | undefined {
   if (path === '') return value
+  if (!path.startsWith('/')) throw new FixtureSetupError('capture requires a JSON Pointer')
   let current: Json | undefined = value
   for (const segment of path.slice(1).split('/')) {
     const key = segment.replace(/~1/g, '/').replace(/~0/g, '~')
-    if (current === null || typeof current !== 'object') return undefined
-    current = Array.isArray(current) ? current[Number(key)] : (current as JsonMap)[key]
-    if (current === undefined) return undefined
+    if (current === null || typeof current !== 'object' || !Object.hasOwn(current, key)) return undefined
+    current = (current as JsonMap)[key]
   }
   return current
 }
@@ -106,7 +107,7 @@ type Outcome =
   | { kind: 'unbuilt'; name: string; detail: string }
 
 type Flat =
-  | { result: Json }
+  | { result: Json; statuses: ('succeeded' | 'no_effect')[] }
   | { error: { code: string; message: string } }
 
 /**
@@ -137,26 +138,34 @@ async function postBatch(
   operations: { command: string; parameters: JsonMap }[],
   extra: Record<string, unknown> = {},
 ): Promise<Flat> {
+  const body = { kip: '2.0', operations, ...extra }
   const response = await stub.fetch('https://kip-conformance/', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ kip: '2.0', operations, ...extra }),
+    body: JSON.stringify(body),
   })
-  const envelope = (await response.json()) as KipResponse
+  return flatten(await response.json(), body.operations.length)
+}
 
-  // A malformed envelope fails at the top level; a command fails in its result.
-  if (envelope.error !== undefined) {
-    return { error: { code: envelope.error.code, message: envelope.error.message } }
+function flatten(envelope: unknown, count: number): Flat {
+  if (!isJsonMap(envelope) || envelope.kip !== '2.0' || !Array.isArray(envelope.results))
+    throw new Error('invalid KIP response envelope')
+  const { status, results } = envelope
+  if (status === 'outcome_unknown') throw new Error('execution outcome_unknown')
+  if (!envelope.error && (results.length === 0 || results.length !== count))
+    throw new Error(`expected ${count} operation results, got ${results.length}`)
+  if (!results.every(isJsonMap)) throw new Error('invalid KIP operation result')
+  const failed = results.find(op => op.error != null)
+  const error = envelope.error ?? failed?.error
+  if ((status === 'failed' || status === 'partial') && isJsonMap(error) && typeof error.code === 'string' &&
+      (envelope.error || failed?.status === 'failed' || failed?.status === 'skipped' || failed?.status === 'rolled_back')) {
+    return { error: { code: error.code, message: typeof error.message === 'string' ? error.message : '' } }
   }
-  const first = envelope.results[0]
-  if (first === undefined) {
-    return { error: { code: 'InternalError', message: 'the response carried no result' } }
+  const statuses = results.map(op => op.status)
+  if (status !== 'succeeded' || error || !statuses.every(s => s === 'succeeded' || s === 'no_effect')) {
+    throw new Error('response did not establish success for every operation or return a KIP error')
   }
-  const failed = envelope.results.find((result) => result.error !== undefined)
-  if (failed?.error !== undefined) {
-    return { error: { code: failed.error.code, message: failed.error.message } }
-  }
-  return { result: first.result === undefined ? null : first.result }
+  return { result: results[0]!.result ?? null, statuses }
 }
 
 async function runCase(
@@ -166,27 +175,26 @@ async function runCase(
   capabilities: JsonMap,
 ): Promise<Outcome> {
   if ((testCase.command === undefined) === (testCase.operations === undefined)) {
-    return { kind: 'fail', name: testCase.name, detail: 'a case carries one command or one operations batch' }
+    throw new Error('a case carries one command or one operations batch')
   }
-  const outcome = testCase.operations === undefined
-    ? await post(
-        stub,
-        testCase.command!,
-        { ...captured, ...(testCase.params ?? {}) } as JsonMap,
-        testCase.envelope ?? {},
-      )
-    : await postBatch(
-        stub,
-        testCase.operations.map((op) => ({
-          command: op.command,
-          parameters: { ...captured, ...(op.params ?? {}) } as JsonMap,
-        })),
-        testCase.envelope ?? {},
-      )
+  checkResultOrder(testCase.expect.result as Json | undefined, testCase.ordered === true)
   const requires = testCase.envelope?.requires
   const required = Object.entries(isJsonMap(requires) ? requires : {}).filter(([, value]) => value === true)
+  if (testCase.expect.check_requires && required.length === 0)
+    throw new Error('check_requires needs a true request requirement')
   const missing = required.some(([name]) => !Object.hasOwn(capabilities, name) || capabilities[name] === false)
   const expectedError = testCase.expect.check_requires && missing ? 'UnsupportedCapability' : testCase.expect.error
+  const operations = testCase.operations ?? [{ command: testCase.command!, params: testCase.params }]
+  const expectedStatuses = testCase.expect.operation_statuses
+  if (expectedStatuses !== undefined && (!Array.isArray(expectedStatuses) ||
+      expectedStatuses.length !== operations.length || testCase.expect.error !== undefined ||
+      expectedStatuses.some(s => s !== 'succeeded' && s !== 'no_effect'))) {
+    throw new Error('operation_statuses needs one success status per operation and no expected error')
+  }
+  const outcome = await postBatch(stub, operations.map(op => ({
+    command: op.command,
+    parameters: { ...captured, ...op.params } as JsonMap,
+  })), testCase.envelope)
 
   if ('error' in outcome) {
     // A capability this engine has not built is a different fact from a wrong
@@ -224,6 +232,10 @@ async function runCase(
       detail: `expected ${expectedError}, got a result: ${JSON.stringify(outcome.result)}`,
     }
   }
+  if (expectedStatuses?.some((s, i) => outcome.statuses[i] !== s)) {
+    return { kind: 'fail', name: testCase.name,
+      detail: `expected operation statuses ${JSON.stringify(expectedStatuses)}, got ${JSON.stringify(outcome.statuses)}` }
+  }
   const pass =
     (testCase.expect.result === undefined ||
       sameResult(outcome.result, testCase.expect.result as Json, testCase.ordered === true)) &&
@@ -248,8 +260,18 @@ async function runCase(
 const UNBUILT: string[] = []
 const PENDING: string[] = []
 let PASSED = 0
+let stopped = false
 
-describe('KIP 2.0 conformance', () => {
+describe.sequential('KIP 2.0 conformance', () => {
+  it('requires a confirmed outcome for every operation in a successful batch', () => {
+    const first = { status: 'succeeded', result: [1] }
+    const envelope = { kip: '2.0', status: 'succeeded', results: [first, { status: 'no_effect' }] }
+    expect(flatten(envelope, 2)).toEqual({ result: [1], statuses: ['succeeded', 'no_effect'] })
+    expect(() => flatten({ ...envelope, results: [first] }, 2)).toThrow('expected 2 operation results')
+    expect(() => flatten({ ...envelope, status: 'outcome_unknown' }, 2)).toThrow('outcome_unknown')
+    expect(() => flatten({ ...envelope, results: [first, { status: 'skipped' }] }, 2)).toThrow('every operation')
+  })
+
   it('runs the same fixtures the reference engine runs', () => {
     // A shrinking suite is a silent loss of coverage; the generator reads the
     // fixture directory, so a bad path shows up here first.
@@ -258,8 +280,15 @@ describe('KIP 2.0 conformance', () => {
   })
 
   for (const fixture of FIXTURES) {
-    it(fixture.name, async () => {
-      const outcomes = await runFixture(fixture)
+    it(fixture.name, async (ctx) => {
+      if (stopped) ctx.skip('an earlier fixture received an uncertain response or was invalid')
+      let outcomes: Outcome[]
+      try {
+        outcomes = await runFixture(fixture)
+      } catch (error) {
+        stopped = !(error instanceof FixtureSetupError)
+        throw error
+      }
       for (const outcome of outcomes) {
         if (outcome.kind === 'pass') PASSED += 1
         else if (outcome.kind === 'unbuilt') {

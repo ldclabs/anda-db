@@ -4,7 +4,7 @@ These fixtures are KIP's executable engine suite —
 [`conformance/engine-suite/`](https://github.com/ldclabs/KIP/tree/main/conformance/engine-suite)
 in the KIP repository — copied **byte for byte**. KIP owns them; this
 directory is a pinned copy, not a second suite. The copy was taken at KIP
-`c4f3c17`, the protocol baseline too, and `manifest.json` records its
+`f63848e`, the protocol baseline too, and `manifest.json` records its
 provenance and every revision made on import.
 
 ```bash
@@ -28,16 +28,26 @@ Both engines run the same bytes:
 
 Both harnesses reproduce KIP's runner (`conformance/engine-runner.mjs`):
 
-- one command per case, sent as a single-operation request and flattened to a
-  top-level error, the first result's error, or its result;
+- a case sends one command or a whole operations batch in one request.
+  A request error takes precedence over the first operation error. Success
+  requires one `succeeded` or `no_effect` result per operation, and the
+  harness compares the first result value. An incomplete or uncertain reply
+  stops execution;
+- `expect.operation_statuses` checks each successful operation's status in
+  request order. Ordinary KML can return a binding-specific summary (§81.1).
+  An explicit `expect.result: null` still requires a null payload;
 - a setup step is a command or `{command, params?, capture?}`; `capture` maps
   parameter names to JSON Pointers into that step's raw result, supplied to
   later steps and to every case of the fixture;
 - `expect.result` is compared exactly after normalization; `expect.result_contains`
   matches objects member by member and arrays row by row, allowing extras;
   an empty `expect` passes on any result;
-- an `UnsupportedCapability` the case did not expect is **SKIP**, never a pass —
-  a case that needs an optional capability names it in `envelope.requires`;
+- an explicit `UnsupportedCapability` expectation passes on that error.
+  With `expect.check_requires`, the engine must produce the expected result
+  when it advertises every required capability, or return `UnsupportedCapability`
+  if one is missing. For other cases an unexpected `UnsupportedCapability`
+  is **SKIP** only if the declaration lacks a required capability, otherwise
+  it is a failure;
 - a fixture marked `"status": "pending_engine"` has been verified by no engine
   yet. Its failures are reported but do not fail the run; its passes are new
   evidence. Promoting it is a KIP change.
@@ -52,6 +62,10 @@ counter across every kind, so inside a change entry the element's own `id` is
 numbered before anything under `refs`. Wall-clock timestamps, transaction ids,
 content digests, authorization views and search scores are dropped. Everything
 else is compared exactly.
+
+An exact multi-row expectation containing ID placeholders requires
+`ordered: true` and a deterministic row order. A `FIND` fixture supplies
+enough stable `ORDER BY` keys to break ties.
 
 ## `vectors`, and the coverage matrix
 

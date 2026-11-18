@@ -29,7 +29,7 @@ does not bypass it. Historical reads choose a small version range or per-element
 lookups, charge the visited versions/candidates, and reuse reconstruction per
 kind within one query. See the [paired benchmarks](benchmarks/anda_nexus_2026-09-23/README.md).
 
-Tracks KIP at `c4f3c17`, with the draft memory package
+Tracks KIP at `f63848e`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
 [KIP reference](anda_kip.md) and the
 [Anda Brain host-contract guide](anda-brain-nexus-contracts.zh.md).

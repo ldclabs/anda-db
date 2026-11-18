@@ -2,6 +2,22 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [Unreleased]
+
+- Synced KIP 2.0 through `f63848e`. Rust hosts can pair
+  `KIP_VOCABULARY_CARD` with the Recall or Formation card. The Recall card
+  includes a paginated query for claims about an entity in either direction.
+- Rust `MemorySession` checks the restored Space ID and scope against the
+  wire limits and counts each distinct receipt once in a recall barrier.
+- Both engines use the 434-case KIP suite. The harnesses check advertised
+  capabilities and require a confirmed outcome for every operation in a
+  successful batch. Seven write cases now check the per-operation status,
+  including `no_effect` for idempotent merges, across both KML result layouts.
+  The TypeScript engine uses `@ldclabs/kip-lang` 2.4.3.
+- Updated the Rust workspace to `jsonschema` 0.61, `parking_lot` 0.13 and
+  `tantivy` 0.27. The public `anda_kip::schema_validator` returns the
+  `jsonschema` 0.61 `Validator`.
+
 ## [anda_kip 0.14.5 / anda_cognitive_nexus 0.14.5 / @ldclabs/kip-do 0.14.5] — 2026-10-26
 
 `anda_kip` and `@ldclabs/kip-do` move to 0.14.5 together with
