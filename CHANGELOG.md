@@ -2,17 +2,18 @@
 
 All notable changes to this workspace are documented in this file.
 
-## [Unreleased]
+## [anda_kip 0.14.6 / anda_cognitive_nexus 0.14.6 / @ldclabs/kip-do 0.14.6] — 2026-11-18
 
 - Rust Nexus propagates storage read failures to callers and keeps idempotent
   no-effect receipts out of transaction history.
 - The TypeScript engine paginates history after applying visibility, honors
-  history snapshots, and applies field masks to change details. Query sorting
-  and `MIN`/`MAX` use Unicode code point order across both engines.
+  history snapshots under current classification, and applies field masks to
+  change details. Query sorting and `MIN`/`MAX` use Unicode code point order
+  across both engines. Compound grouping keys break ties by their contents.
 - Both engines bind page cursors to filters that reuse a page-size parameter
-  or match fields named `limit` or `cursor`. Restart these traversals if a
-  cursor issued before the upgrade returns `CursorMismatch`.
-- The shard proxy returns `404` when an assigned shard has no registered
+  or match fields named `limit` or `cursor`. In kip-do, restart page traversals
+  begun before the upgrade. `CHANGES` continues from its sequence coordinate.
+- The shard proxy (0.14.1) returns `404` when an assigned shard has no registered
   backend. Unassigned databases may still use the configured default backend.
 - The Python binding is slated for retirement. Its source and build
   instructions remain available. Python applications can use the Nexus HTTP API.
@@ -28,7 +29,9 @@ All notable changes to this workspace are documented in this file.
   The TypeScript engine uses `@ldclabs/kip-lang` 2.4.3.
 - Updated the Rust workspace to `jsonschema` 0.61, `parking_lot` 0.13 and
   `tantivy` 0.27. The public `anda_kip::schema_validator` returns the
-  `jsonschema` 0.61 `Validator`.
+  `jsonschema` 0.61 `Validator`, so `anda_cognitive_nexus` requires `anda_kip`
+  0.14.6. The dependency updates also ship in `anda_db` 0.14.3,
+  `anda_db_btree` and `anda_db_tfs` 0.14.2, and `anda_db_hnsw` 0.14.1.
 
 ## [anda_kip 0.14.5 / anda_cognitive_nexus 0.14.5 / @ldclabs/kip-do 0.14.5] — 2026-10-26
 

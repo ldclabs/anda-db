@@ -20,7 +20,7 @@ grammar's behaviour by a differential test.
 npm install @ldclabs/kip-do
 ```
 
-The package version (0.14.5) follows the AndaDB release family; the protocol
+The package version (0.14.6) follows the AndaDB release family and the protocol
 it speaks is KIP `2.0`.
 
 ## Timestamp inputs
@@ -107,8 +107,10 @@ rather than today's.
 
 `describe` and `describePage` accept `{ snapshot_token }` as their third
 argument for `HISTORY SPACE` and `HISTORY ELEMENT`. A history cursor pins the
-first page's coordinate across later writes. A `LIST` cursor expires after the
-Space advances.
+first page's coordinate across later writes. History uses current authorization
+and element classification. A `LIST` cursor expires after the Space advances.
+Restart page traversals begun before 0.14.6. A `CHANGES` consumer can resume from
+its saved sequence coordinate.
 
 Recording repair (`Session.repairRecording`, §57.8) and the exposure log
 (`Session.recordExposures` / `readExposures`, §66.8) are built, as in the Rust

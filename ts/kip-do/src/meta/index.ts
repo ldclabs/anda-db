@@ -1141,27 +1141,31 @@ function history(
   const from = paging.from_seq === null ? 0 : readCount(paging.from_seq, b, 'FROM SEQ')
   const to = paging.to_seq === null ? snapshotSeq : Math.min(snapshotSeq, readCount(paging.to_seq, b, 'TO SEQ'))
   const limit = paging.limit === null ? 100 : readCount(paging.limit, b, 'LIMIT')
-  const offset = cursor?.offset ?? 0
-  const context = reader(cx, snapshotSeq < head ? snapshotSeq : null)
+  // Resume after the last returned commit even when current visibility changes.
+  let lastSeq = cursor?.offset ?? 0
+  // The snapshot bounds the chronology. Current element state governs disclosure.
+  const context = reader(cx)
   let element: string | null = null
   if ('Element' in command) {
     const id = parseElementId(readText(command.Element.value, b, 'HISTORY ELEMENT'))
     element = formatElementId(id)
-    if (context.load(id) === null) throw errors.notFoundOrNotVisible(`no element ${element}`)
+    if (context.load(id, false) === null ||
+        (snapshotSeq < head && cx.store.elementAt(cx.space, id, snapshotSeq) === null)) {
+      throw errors.notFoundOrNotVisible(`no element ${element}`)
+    }
   }
 
   const page: Json[] = []
-  let visible = 0
-  const rows = cx.store.transactionHistory(cx.space, from, to, element)
+  const rows = cx.store.transactionHistory(cx.space, Math.max(from, lastSeq + 1), to, element)
   for (const row of visibleTransactions(context, rows)) {
-    if (visible++ < offset) continue
     if (page.length === limit) {
       if (cx.page) cx.page.next_cursor = pageToken(cx.space, {
-        family: 'history', snapshotSeq, offset: offset + page.length, traversal,
+        family: 'history', snapshotSeq, offset: lastSeq, traversal,
       })
       break
     }
     page.push(changeEnvelope(row, element))
+    lastSeq = row.seq
   }
   return page
 }
@@ -1243,9 +1247,8 @@ function changeEnvelope(row: TransactionRow, element: string | null): Json {
 }
 
 /** A read context, for the META paths that have to resolve an element. */
-function reader(cx: MetaContext, asOf: number | null = null): Context {
-  const env = asOf === null ? cx.env : cx.environmentAt(cx.store.schemaVersionAt(cx.space, asOf))
-  return new Context(cx.store, env, cx.space, cx.authority, cx.auth, asOf)
+function reader(cx: MetaContext): Context {
+  return new Context(cx.store, cx.env, cx.space, cx.authority, cx.auth)
 }
 
 /**

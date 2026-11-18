@@ -679,7 +679,8 @@ function compareValues(left: Json, right: Json): number {
   if (typeof left === 'boolean' && typeof right === 'boolean') {
     return left === right ? 0 : left ? 1 : -1
   }
-  return typeRank(left) - typeRank(right)
+  const rank = typeRank(left) - typeRank(right)
+  return rank || compareCodePoints(canonicalJson(left), canonicalJson(right))
 }
 
 function typeRank(value: Json): number {

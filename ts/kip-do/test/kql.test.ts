@@ -63,6 +63,21 @@ describe('KQL', () => {
     })
   })
 
+  it('breaks aggregate ties by the contents of compound grouping keys', async () => {
+    await withNexus('compound-group-order', (nexus) => {
+      for (const tags of [['z'], ['a']]) {
+        nexus.execute('CREATE CONCEPT ?c { TYPE "Person" SET ATTRIBUTES {tags: :tags} }', { tags })
+      }
+      const query = `FIND(?c.attributes.tags, COUNT(?c)) WHERE {
+        ?c CONCEPT {} FILTER(!IS_NULL(?c.attributes.tags))
+      } ORDER BY COUNT(?c) DESC LIMIT 1`
+      const first = nexus.queryPage(query)
+      expect(first.rows).toEqual([[['a'], 1]])
+      expect(first.nextCursor).not.toBeNull()
+      expect(nexus.query(query + ' CURSOR :cursor', { cursor: first.nextCursor })).toEqual([[['z'], 1]])
+    })
+  })
+
   it('binds both ends of a tuple and joins on them', async () => {
     await withNexus('tuple', (nexus) => {
       expect(

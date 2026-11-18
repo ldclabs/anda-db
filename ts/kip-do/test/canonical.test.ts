@@ -4,6 +4,7 @@ import { CognitiveNexus, SYSTEM_PRINCIPAL } from '../src/nexus.js'
 import { parsePermission, principalAuth } from '../src/governance/index.js'
 import { parseElementId } from '../src/id.js'
 import { COGNITIVE_MEMORY, type SchemaPackage } from '../src/schema/index.js'
+import { pageToken } from '../src/store/history.js'
 import type { ConceptRow, PropositionRow } from '../src/store/index.js'
 import { OPTIONS } from './support/options.js'
 
@@ -491,6 +492,20 @@ describe('governance additions', () => {
 })
 
 describe('cursor refusals', () => {
+  it('refuses a cursor issued before the sort order changed', async () => {
+    await withNexus('old-sort-cursor', (nexus) => {
+      for (const name of ['Ａ', '🧠']) {
+        nexus.execute('CREATE CONCEPT ?c { TYPE "Person" NAME :name }', { name })
+      }
+      const cursor = pageToken(nexus.space, {
+        family: 'kql', snapshotSeq: nexus.store.currentSeq(nexus.space), offset: 1,
+        traversal: '9bff7ebdb83d1b85', // The traversal before pagination versioning.
+      })
+      const query = 'FIND(?c.name) WHERE { ?c CONCEPT {} } ORDER BY ?c.name LIMIT 1 CURSOR :cursor'
+      expect(refused(() => nexus.query(query, { cursor })).code).toBe('CursorMismatch')
+    })
+  })
+
   it('binds a shared limit parameter and nested fields named limit to the traversal', async () => {
     await withNexus('cursor-filter-params', (nexus) => {
       for (const name of ['Alice', 'Bob']) {

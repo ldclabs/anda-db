@@ -1421,6 +1421,29 @@ describe('the read path', () => {
       })
   })
 
+  it('honours the current classification ceiling on a history snapshot', async () => {
+    await withReader('history-classification',
+      { actions: ['read', 'read_history'], constraints: { max_classification: 'internal' } },
+      (nexus, session) => {
+        const from = nexus.store.currentSeq(nexus.space) + 1
+        nexus.execute('UPDATE "C-1" SET FIELDS {name: "Alicia"}')
+        nexus.execute('UPDATE "C-2" SET FIELDS {name: "Evening"}')
+        const snapshot = nexus.describe('DESCRIBE SNAPSHOT') as { snapshot_token: string }
+        const history = 'HISTORY SPACE FROM SEQ :from'
+        const first = session.describePage(history + ' LIMIT 1', { from }, snapshot)
+        expect(first.result).toHaveLength(1)
+        expect(first.nextCursor).not.toBeNull()
+
+        nexus.systemSession().classify(parseElementId('C-1'), 'secret')
+        const visible = session.describe(history, { from }, snapshot)
+        expect(visible).toMatchObject([{ space_seq: from + 1, changes: [{ id: 'C-2' }] }])
+        const rest = session.describePage(history + ' LIMIT 1 CURSOR :cursor', { from, cursor: first.nextCursor }, snapshot)
+        expect(rest.result).toEqual(visible)
+        expect(rest.nextCursor).toBeNull()
+        expect(() => session.describe('HISTORY ELEMENT "C-1"', {}, snapshot)).toThrow(/no element C-1/)
+      })
+  })
+
   it('advances the change cursor past a window it may not see', async () => {
     await withReader(
       'changes-cursor',

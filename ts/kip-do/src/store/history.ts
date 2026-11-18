@@ -119,6 +119,7 @@ export function coordinateFromToken(token: string, spaceId: string): Coordinate 
 export interface PageCursor {
   family: CursorFamily
   snapshotSeq: number
+  /** Resume position. History stores the last returned Space sequence. */
   offset: number
   /**
    * The traversal this cursor continues: {@link traversalOf} the query or
@@ -151,7 +152,8 @@ export function traversalOf(command: unknown, request?: JsonMap, operation?: Jso
     }
     return out
   }
-  const identity = { command: blanked, request: strip(request), operation: strip(operation) }
+  // A continuation's position is specific to the ordering and visibility rules that issued it.
+  const identity = { version: 2, command: blanked, request: strip(request), operation: strip(operation) }
   return sha3_256Text(canonicalJson(identity)).slice(0, 16)
 }
 

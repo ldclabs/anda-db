@@ -89,7 +89,7 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 
 [[package]]
 name = "anda_cognitive_nexus"
-version = "0.14.5"
+version = "0.14.6"
 dependencies = [
  "anda_db",
  "anda_db_schema",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db"
-version = "0.14.2"
+version = "0.14.3"
 dependencies = [
  "anda_db_btree",
  "anda_db_hnsw",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_btree"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "cbor2",
  "dashmap",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_hnsw"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anda_object_store",
  "cbor2",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_shard_proxy"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "axum",
  "clap",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_tfs"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "cbor2",
  "criterion",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "anda_kip"
-version = "0.14.5"
+version = "0.14.6"
 dependencies = [
  "async-trait",
  "chrono",
