@@ -15,8 +15,13 @@ All notable changes to this workspace are documented in this file.
   begun before the upgrade. `CHANGES` continues from its sequence coordinate.
 - The shard proxy (0.14.1) returns `404` when an assigned shard has no registered
   backend. Unassigned databases may still use the configured default backend.
-- The Python binding is slated for retirement. Its source and build
-  instructions remain available. Python applications can use the Nexus HTTP API.
+- Both Rust HTTP servers report version 0.14.1. The Nexus server image uses the
+  refreshed lockfile and a smaller Docker build context. The core server uses
+  the updated AndaDB and index crates.
+- The Python binding (0.14.1) converts JSON `null` to Python `None`, including
+  in nested KIP results. The binding is slated for retirement. Its source and
+  build instructions remain available. Python applications can use the Nexus
+  HTTP API.
 - Synced KIP 2.0 through `f63848e`. Rust hosts can pair
   `KIP_VOCABULARY_CARD` with the Recall or Formation card. The Recall card
   includes a paginated query for claims about an entity in either direction.
@@ -27,6 +32,8 @@ All notable changes to this workspace are documented in this file.
   successful batch. Seven write cases now check the per-operation status,
   including `no_effect` for idempotent merges, across both KML result layouts.
   The TypeScript engine uses `@ldclabs/kip-lang` 2.4.3.
+- The WASM parser oracle (0.14.1) is built with the updated Rust SDK and drops
+  its direct `getrandom` dependency.
 - Updated the Rust workspace to `jsonschema` 0.61, `parking_lot` 0.13 and
   `tantivy` 0.27. The public `anda_kip::schema_validator` returns the
   `jsonschema` 0.61 `Validator`, so `anda_cognitive_nexus` requires `anda_kip`

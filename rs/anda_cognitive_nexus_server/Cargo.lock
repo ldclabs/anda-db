@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "anda_cognitive_nexus_server"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anda_cognitive_nexus",
  "anda_db",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_server"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anda_db",
  "anda_db_tfs",

@@ -7,7 +7,7 @@ or call the [Nexus HTTP API](../../rs/anda_cognitive_nexus_server) from Python.
 This crate provides the official Python bindings for the Anda engine, allowing Python applications to interact with an agent's cognitive nexus (Anda DB) using the Knowledge Interaction Protocol (KIP). It embeds the Rust [`anda_cognitive_nexus`](../../rs/anda_cognitive_nexus) engine in-process.
 
 The Maturin project in [`py/pyproject.toml`](../pyproject.toml) is named
-`anda-db` (version 0.14.0, from this crate's `Cargo.toml`) and exposes the
+`anda-db` (version 0.14.1, from this crate's `Cargo.toml`) and exposes the
 `anda_cognitive_nexus_py` module.
 
 This bridge is built using [`PyO3`](https://pyo3.rs/) and packaged using [`maturin`](https://www.maturin.rs/), enabling high-performance, in-process communication between Python and the core Rust engine.
