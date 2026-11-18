@@ -100,6 +100,8 @@ export function sameResult(
   expected: Json,
   ordered: boolean,
 ): boolean {
+  if (!ordered && Array.isArray(expected) && expected.length > 1 && expected.some(hasIdPlaceholder))
+    throw new Error('multi-row results with ID placeholders need a stable row order and ordered: true')
   const normalizer = new Normalizer()
   const left = normalizer.value(actual)
   if (!ordered && Array.isArray(left) && Array.isArray(expected)) {
@@ -108,4 +110,9 @@ export function sameResult(
       canonical(sort(expected) as unknown as Json)
   }
   return canonical(left) === canonical(expected)
+}
+
+function hasIdPlaceholder(value: Json): boolean {
+  if (typeof value === 'string') return /^[A-Z]:<[1-9]\d*>$/.test(value)
+  return value !== null && typeof value === 'object' && Object.values(value).some(hasIdPlaceholder)
 }

@@ -44,6 +44,8 @@ export interface Expectation {
   result?: unknown
   result_contains?: unknown
   error?: string
+  /** Assert the request's advertised capability gate in both states. */
+  check_requires?: boolean
 }
 
 export interface Case {

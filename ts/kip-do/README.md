@@ -153,7 +153,7 @@ The oracle currently reports no divergences in either direction across the
 whole corpus. The four it found on the way — the worst of which rounded an
 out-of-range integer instead of refusing it, so a command executed with a
 different number than it said — were fixed upstream in
-`@ldclabs/kip-lang@2.0.1`. The package now depends on `@ldclabs/kip-lang@^2.4.1` for KIP 2.0.
+`@ldclabs/kip-lang@2.0.1`. The package now depends on `@ldclabs/kip-lang@^2.4.3` for KIP 2.0.
 
 ### The error registry
 

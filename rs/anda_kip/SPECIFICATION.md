@@ -4208,7 +4208,8 @@ WITH EPISTEMIC {
 
 ## 49.1 Explanation levels
 
-Recommended:
+When supplied, `explanation` MUST resolve to one of these case-sensitive string values.
+The same requirement applies to the value of a bound parameter.
 
 ```text
 none

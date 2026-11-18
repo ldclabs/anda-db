@@ -25,9 +25,14 @@ use anda_cognitive_nexus::{
 use anda_db::database::{AndaDB, DBConfig};
 use anda_kip::{Executor, Json, Request, execute_request};
 use object_store::memory::InMemory;
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Map, json};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 
 const COGNITIVE_MEMORY: &str = anda_cognitive_nexus::profiles::COGNITIVE_MEMORY;
 
@@ -97,6 +102,9 @@ struct BatchOperation {
 
 #[derive(Deserialize)]
 struct Expectation {
+    /// Assert that the result or rejection agrees with the advertised requirements.
+    #[serde(default)]
+    check_requires: bool,
     #[serde(default)]
     result: Option<Json>,
     /// A partial match: members and rows the answer must contain.
@@ -364,7 +372,35 @@ enum Outcome {
     Fail(String),
 }
 
-async fn run_case(nexus: &CognitiveNexus, case: &Case, captured: &Map<String, Json>) -> Outcome {
+fn has_id_placeholder(value: &Json) -> bool {
+    static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]:<[1-9][0-9]*>$").unwrap());
+    match value {
+        Json::String(text) => ID.is_match(text),
+        Json::Array(items) => items.iter().any(has_id_placeholder),
+        Json::Object(fields) => fields.values().any(has_id_placeholder),
+        _ => false,
+    }
+}
+
+async fn run_case(
+    nexus: &CognitiveNexus,
+    case: &Case,
+    captured: &Map<String, Json>,
+    capabilities: &Map<String, Json>,
+) -> Outcome {
+    if !case.ordered
+        && case
+            .expect
+            .result
+            .as_ref()
+            .and_then(Json::as_array)
+            .is_some_and(|rows| rows.len() > 1 && rows.iter().any(has_id_placeholder))
+    {
+        return Outcome::Fail(
+            "multi-row results with ID placeholders need a stable row order and ordered: true"
+                .into(),
+        );
+    }
     let (result, error) = match (&case.command, &case.operations) {
         (Some(command), None) => {
             let mut params = captured.clone();
@@ -376,9 +412,28 @@ async fn run_case(nexus: &CognitiveNexus, case: &Case, captured: &Map<String, Js
         }
         _ => return Outcome::Fail("a case carries one command or one operations batch".into()),
     };
-    let expected_error = case.expect.error.as_deref();
+    let missing = case
+        .envelope
+        .get("requires")
+        .and_then(Json::as_object)
+        .is_some_and(|requires| {
+            requires.iter().any(|(name, required)| {
+                required.as_bool() == Some(true)
+                    && capabilities
+                        .get(name)
+                        .is_none_or(|state| state.as_bool() == Some(false))
+            })
+        });
+    let expected_error = if case.expect.check_requires && missing {
+        Some("UnsupportedCapability")
+    } else {
+        case.expect.error.as_deref()
+    };
     if let Some(error) = error {
-        return if error == "UnsupportedCapability" && expected_error != Some(error.as_str()) {
+        return if error == "UnsupportedCapability"
+            && expected_error != Some(error.as_str())
+            && missing
+        {
             Outcome::Skip(error)
         } else if expected_error == Some(error.as_str()) {
             Outcome::Pass
@@ -508,9 +563,29 @@ async fn kip_2_conformance() {
             continue;
         }
 
+        let mut capabilities = Map::new();
+        if fixture
+            .cases
+            .iter()
+            .any(|case| case.envelope.contains_key("requires"))
+        {
+            let (about, error) =
+                execute(&nexus, "DESCRIBE CAPABILITIES", &Map::new(), &Map::new()).await;
+            assert!(error.is_none(), "DESCRIBE CAPABILITIES failed: {error:?}");
+            let supported = about
+                .as_ref()
+                .and_then(|value| value["supported"].as_object())
+                .expect("DESCRIBE CAPABILITIES must return a supported map");
+            capabilities.clone_from(supported);
+            let registry = supported
+                .get("registry")
+                .and_then(Json::as_object)
+                .expect("missing capability registry");
+            capabilities.extend(registry.clone());
+        }
         for case in &fixture.cases {
             cases += 1;
-            match run_case(&nexus, case, &captured).await {
+            match run_case(&nexus, case, &captured, &capabilities).await {
                 Outcome::Pass => passed += 1,
                 Outcome::Skip(code) => {
                     skips.push(format!("{} / {}: {code}", fixture.name, case.name))

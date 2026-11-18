@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_kip.svg)](https://crates.io/crates/anda_kip)
 [![Docs.rs](https://docs.rs/anda_kip/badge.svg)](https://docs.rs/anda_kip)
 
-Tracks KIP at `c4f3c17`, with the draft memory package
+Tracks KIP at `c4f3c17` with the explanation-level clarification from `v2.4.3` and the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
@@ -205,6 +205,7 @@ The Specification, syntax card, companions, grammars, schemas, profile and
   `brain/KIP-2.0-Brain-Runtime.md` → `brain/Brain-Runtime.md`), and relative
   links follow the renames;
 - the English/Chinese navigation line is removed;
+- Specification §49.1 and the corresponding syntax-card entry follow KIP `v2.4.3`;
 - links to documents not vendored here (the Architecture, the resolution
   records, `conformance/`, `migration/`) point at the KIP repository.
 

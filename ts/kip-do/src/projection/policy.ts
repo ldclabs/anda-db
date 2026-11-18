@@ -250,7 +250,7 @@ export function policyFromSettings(settings: JsonMap): Policy {
     }
   }
   const explanation = settings.explanation
-  if (explanation !== undefined && explanation !== null) {
+  if (explanation !== undefined) {
     if (
       typeof explanation !== 'string' ||
       !['none', 'summary', 'ledger'].includes(explanation)

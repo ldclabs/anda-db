@@ -40,16 +40,6 @@ use crate::error::KipError;
 /// These are the field names §13.2 gives the slots, which is also what KML
 /// source writes and what the wire view renders — one spelling per slot, so
 /// there is no second name that reaches the same state unguarded.
-///
-/// **Known divergence from `@ldclabs/kip-lang`**, whose list carries
-/// `evidence_refs` — a name from an older draft of the wire shape — but not
-/// `evidence`: on that side,
-/// `UPDATE ?a SET FIELDS { evidence: ... } WHERE { ?a ASSERTION {...} }`
-/// parses. §13.7 lists "initial Evidence citations" among the immutable
-/// payload, so rewriting them is exactly the epistemic rewrite it forbids.
-/// The differential fixture is a corpus of commands the reference *accepts*,
-/// which is why the two lists can drift without the parity test noticing;
-/// `an_assertions_citations_are_immutable` below is the basis for it.
 const ASSERTION_IMMUTABLE: &[&str] = &[
     "proposition",
     "asserted_by",

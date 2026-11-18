@@ -2,6 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import type { KipResponse } from '../src/durable-object.js'
 import type { Json, JsonMap } from '../src/json.js'
+import { isJsonMap } from '../src/json.js'
 import type { SchemaPackage } from '../src/schema/index.js'
 import type { ConformanceKipDatabase } from './worker.js'
 import { CASE_COUNT, FIXTURES, type Case, type Fixture } from './conformance/fixtures.generated.js'
@@ -57,8 +58,15 @@ async function runFixture(fixture: Fixture): Promise<Outcome[]> {
     }
   }
 
+  let capabilities: JsonMap = {}
+  if (fixture.cases.some(c => c.envelope?.requires !== undefined)) {
+    const about = await post(stub, 'DESCRIBE CAPABILITIES', {})
+    if ('error' in about || !isJsonMap(about.result) || !isJsonMap(about.result.supported) ||
+        !isJsonMap(about.result.supported.registry)) throw new Error('missing capability declaration')
+    capabilities = { ...about.result.supported, ...about.result.supported.registry }
+  }
   const outcomes: Outcome[] = []
-  for (const testCase of fixture.cases) outcomes.push(await runCase(stub, testCase, captured))
+  for (const testCase of fixture.cases) outcomes.push(await runCase(stub, testCase, captured, capabilities))
   return outcomes
 }
 
@@ -155,6 +163,7 @@ async function runCase(
   stub: DurableObjectStub<ConformanceKipDatabase>,
   testCase: Case,
   captured: JsonMap,
+  capabilities: JsonMap,
 ): Promise<Outcome> {
   if ((testCase.command === undefined) === (testCase.operations === undefined)) {
     return { kind: 'fail', name: testCase.name, detail: 'a case carries one command or one operations batch' }
@@ -174,14 +183,17 @@ async function runCase(
         })),
         testCase.envelope ?? {},
       )
-  const expectedError = testCase.expect.error
+  const requires = testCase.envelope?.requires
+  const required = Object.entries(isJsonMap(requires) ? requires : {}).filter(([, value]) => value === true)
+  const missing = required.some(([name]) => !Object.hasOwn(capabilities, name) || capabilities[name] === false)
+  const expectedError = testCase.expect.check_requires && missing ? 'UnsupportedCapability' : testCase.expect.error
 
   if ('error' in outcome) {
     // A capability this engine has not built is a different fact from a wrong
     // answer, and the summary keeps them apart.
     if (
       outcome.error.code === 'UnsupportedCapability' &&
-      expectedError !== 'UnsupportedCapability'
+      expectedError !== 'UnsupportedCapability' && missing
     ) {
       return {
         kind: 'unbuilt',

@@ -15,6 +15,8 @@ export interface Expectation {
   result?: unknown
   result_contains?: unknown
   error?: string
+  /** Assert the request's advertised capability gate in both states. */
+  check_requires?: boolean
 }
 
 export interface Case {
@@ -1717,6 +1719,27 @@ export const FIXTURES: readonly Fixture[] = [
         }
       },
       {
+        "name": "a literal outside the explanation registry is rejected",
+        "command": "FIND(?b.status) WHERE { ?b BELIEF (id: :pid) } WITH EPISTEMIC {explanation: \"verbose\"}",
+        "params": {
+          "pid": "P-1"
+        },
+        "expect": {
+          "error": "ConstraintViolation"
+        }
+      },
+      {
+        "name": "an explicitly null explanation parameter is rejected",
+        "command": "FIND(?b.status) WHERE { ?b BELIEF (id: :pid) } WITH EPISTEMIC {explanation: :level}",
+        "params": {
+          "pid": "P-1",
+          "level": null
+        },
+        "expect": {
+          "error": "ConstraintViolation"
+        }
+      },
+      {
         "name": "a setting WITH EPISTEMIC does not implement is refused, never ignored",
         "command": "FIND(?b.status) WHERE {\n  ?s CONCEPT {name: \"Dave\"}\n  ?o CONCEPT {name: \"Warm\"}\n  ?p PROPOSITION (?s, \"prefers\", ?o)\n  ?b BELIEF (?p)\n} WITH EPISTEMIC { curiosity: 0.5 }",
         "expect": {
@@ -3169,6 +3192,23 @@ export const FIXTURES: readonly Fixture[] = [
     ],
     "cases": [
       {
+        "name": "stable name order preserves the identity of each returned row",
+        "command": "FIND(?p.name, ?p.id) WHERE { ?p CONCEPT {type: \"Person\"} } ORDER BY ?p.name",
+        "ordered": true,
+        "expect": {
+          "result": [
+            [
+              "Alice",
+              "C:<1>"
+            ],
+            [
+              "Bob",
+              "C:<2>"
+            ]
+          ]
+        }
+      },
+      {
         "name": "NOT filters each incoming binding",
         "command": "FIND(?p.name) WHERE { ?p {type:\"Person\"} NOT { FILTER(?p.name == \"Alice\") } }",
         "expect": {
@@ -3638,7 +3678,7 @@ export const FIXTURES: readonly Fixture[] = [
   },
   {
     "name": "request-envelope",
-    "description": "Two things the envelope decides rather than the command (§71, §26, §33). `ingest` mints Evidence from the payload the transport carried, so the observation never passes through model-generated command text — the fidelity risk §88.12 names, where a model retyping what it saw truncates or paraphrases it and the record then says the source said something it did not. `execution.idempotency_key` makes a lost response recoverable: a timeout is not an abort, so a resend replays the outcome the first attempt produced rather than writing a second time. Both are envelope contracts, so both are pinned through the envelope. `requires` is the third: §67.4 fixes the capability names, so a fail-fast precondition written once must get the same answer from either engine — including for an entry whose value is a detail object rather than a bare `true`, and for a name no registry knows, which fails exactly as an unsupported one does. And an `ingest` block is minted inside the request's transaction, so a request that carries only reads opens no scope to mint into: refused, because minting nothing while answering `succeeded` leaves the caller believing the observation was recorded. And `extensions` is the fourth: a block marked `critical` is a precondition the runtime must honor or refuse, never one it may silently drop.",
+    "description": "Four request-envelope contracts (§26, §33, §67.4, §71). `ingest` mints Evidence from the payload carried by the transport (§88.12) and requires a write transaction. `execution.idempotency_key` lets a caller recover the first attempt's outcome after a lost response. For a capability requested as true, `requires` lets the command proceed when the engine advertises support, including through a detail object. An unknown or unavailable capability requested as true returns UnsupportedCapability before execution. The runtime must honor or refuse an extension marked `critical`.",
     "setup": [
       "MUTATE {\n  CREATE CONCEPT ?alice { TYPE \"Person\" NAME \"Alice\" SET FIELDS {canonical_id: \"urn:x:alice\"} }\n  CREATE CONCEPT ?dark { TYPE \"Option\" NAME \"Dark\" }\n  ENSURE PROPOSITION ?p (?alice, \"prefers\", ?dark)\n}"
     ],
@@ -3921,7 +3961,7 @@ export const FIXTURES: readonly Fixture[] = [
         }
       },
       {
-        "name": "a capability the engine does not have is refused before the command runs",
+        "name": "requiring semantic search follows its advertised availability",
         "command": "FIND(COUNT(?c)) WHERE { ?c CONCEPT {type: \"Person\"} }",
         "envelope": {
           "requires": {
@@ -3929,7 +3969,10 @@ export const FIXTURES: readonly Fixture[] = [
           }
         },
         "expect": {
-          "error": "UnsupportedCapability"
+          "check_requires": true,
+          "result": [
+            3
+          ]
         }
       },
       {
@@ -6063,4 +6106,4 @@ export const FIXTURES: readonly Fixture[] = [
 ] as unknown as Fixture[]
 
 /** The total number of cases, so a silent shrink is visible. */
-export const CASE_COUNT = 431
+export const CASE_COUNT = 434
