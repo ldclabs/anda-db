@@ -1,7 +1,10 @@
 use super::*;
 use futures::TryStreamExt;
 use object_store::{integration::*, local::LocalFileSystem, memory::InMemory};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::SystemTime,
+};
 use tempfile::TempDir;
 
 const NON_EXISTENT_NAME: &str = "nonexistentname";
@@ -612,8 +615,10 @@ async fn get_opts_ignores_date_conditions_paired_with_etag_conditions() {
         .unwrap();
     let e_tag = put.e_tag.unwrap();
     let head = storage.head(&location).await.unwrap();
-    let before = head.last_modified - chrono::TimeDelta::hours(10);
-    let after = head.last_modified + chrono::TimeDelta::hours(10);
+    let modified = SystemTime::from(head.last_modified);
+    let ten_hours = Duration::from_secs(10 * 60 * 60);
+    let before = (modified - ten_hours).into();
+    let after = (modified + ten_hours).into();
 
     // `if_match` holds, so the failing `if_unmodified_since` is ignored.
     let bytes = storage
@@ -740,7 +745,7 @@ async fn multipart_last_modified_is_the_commit_time() {
         .unwrap();
 
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let after_upload_started = chrono::Utc::now();
+    let after_upload_started = SystemTime::now().into();
     tokio::time::sleep(Duration::from_millis(20)).await;
     upload.complete().await.unwrap();
 

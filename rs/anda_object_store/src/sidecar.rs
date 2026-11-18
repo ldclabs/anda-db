@@ -38,14 +38,15 @@ use crate::{
     limits::{GarbageCollectionOptions, MetadataLimits, limit_error},
 };
 use cbor2::{from_reader, to_writer};
-use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use jiff::{SignedDuration, Timestamp};
 use moka::{future::Cache, ops::compute::Op};
 use object_store::{path::Path, *};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 
 type MetadataValidator<M> = dyn Fn(&Path, &M) -> Result<()> + Send + Sync;
@@ -126,47 +127,42 @@ pub(crate) fn new_commit_timestamp_ms() -> u64 {
     unix_ms()
 }
 
-/// The caller-visible `last_modified` of a logical object: the instant its
-/// metadata commit point was prepared for publication.
-///
-/// Every API must report the same timestamp for the same logical object —
-/// listings and reads resolve *different* backend objects (`meta/<loc>` and
-/// the payload), whose own timestamps differ by however long the write took,
-/// so neither can serve as the shared basis. The explicit timestamp lives in
-/// the commit point and, for `EncryptedStore`, is covered by the metadata
-/// authentication tag.
-///
-/// Returns `None` for pre-0.10 documents, which carry no generation (and for
-/// foreign generation identifiers). Callers then fall back to the backend
-/// timestamp of the object they resolved, and leave date preconditions to
-/// the backend so both stay on the same clock. Metadata written by early
-/// 0.11 builds has a generation but no explicit commit timestamp; it falls
-/// back to the generation timestamp for compatibility.
-pub(crate) fn logical_last_modified(
-    committed_at_ms: Option<u64>,
-    generation: Option<&str>,
-) -> Option<DateTime<Utc>> {
-    committed_at_ms
-        .or_else(|| generation.and_then(generation_timestamp_ms))
-        .and_then(|ms| DateTime::from_timestamp_millis(ms as i64))
-}
-
-/// The caller-visible description of a logical object: the size, ETag and
-/// timestamp come from its commit point, never from the payload object it
-/// resolves to. `backend_modified` is the timestamp of the backend object
-/// that was resolved, used only for pre-0.10 documents (see
-/// [`logical_last_modified`]). Versions are not reported: replaced
-/// generations are reclaimed eagerly, so version-addressed reads cannot be
-/// honoured, and conditional updates use the per-commit logical ETag.
-pub(crate) fn logical_object_meta<M: SidecarMeta>(
+/// The logical object's metadata, dated at its commit point.
+/// Metadata from early 0.11 builds falls back to the generation timestamp.
+/// Legacy objects without either timestamp use `backend_object_meta`.
+pub(crate) fn committed_object_meta<M: SidecarMeta>(
     location: &Path,
     meta: &M,
-    backend_modified: DateTime<Utc>,
+) -> Option<ObjectMeta> {
+    let millis = meta
+        .committed_at_ms()
+        .or_else(|| meta.generation().and_then(generation_timestamp_ms))?;
+    let elapsed = SignedDuration::from_millis(i64::try_from(millis).ok()?);
+    let at = Timestamp::from_duration(elapsed).ok()?;
+    Some(ObjectMeta {
+        last_modified: SystemTime::try_from(at).ok()?.into(),
+        ..object_meta(location, meta)
+    })
+}
+
+/// Uses the resolved backend object's timestamp for legacy metadata.
+pub(crate) fn backend_object_meta<M: SidecarMeta>(
+    location: &Path,
+    meta: &M,
+    backend: &ObjectMeta,
 ) -> ObjectMeta {
     ObjectMeta {
+        last_modified: backend.last_modified,
+        ..object_meta(location, meta)
+    }
+}
+
+fn object_meta<M: SidecarMeta>(location: &Path, meta: &M) -> ObjectMeta {
+    // Each logical object uses the commit's size and ETag. The eagerly
+    // reclaimed generations are not addressable versions.
+    ObjectMeta {
         location: location.clone(),
-        last_modified: logical_last_modified(meta.committed_at_ms(), meta.generation())
-            .unwrap_or(backend_modified),
+        last_modified: Default::default(),
         size: meta.size(),
         e_tag: meta.e_tag().map(String::from),
         version: None,
@@ -1053,12 +1049,15 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
     ///
     /// Cold entries are loaded and cached under the same per-key lock as writes,
     /// so a listing cannot cache an old document after a newer commit.
-    async fn listing_entry(&self, obj: ObjectMeta) -> Result<Option<ObjectMeta>> {
-        let location = self.strip_meta_prefix(obj.location);
+    async fn listing_entry(&self, mut obj: ObjectMeta) -> Result<Option<ObjectMeta>> {
+        let location = self.strip_meta_prefix(std::mem::take(&mut obj.location));
         Ok(self
             .cached_meta(&location, Extensions::default(), true)
             .await?
-            .map(|meta| logical_object_meta(&location, &*meta, obj.last_modified)))
+            .map(|meta| {
+                committed_object_meta(&location, &*meta)
+                    .unwrap_or_else(|| backend_object_meta(&location, &*meta, &obj))
+            }))
     }
 
     /// Shared implementation of [`ObjectStore::list_with_delimiter`]; see

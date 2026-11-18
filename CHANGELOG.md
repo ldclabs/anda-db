@@ -2,6 +2,14 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_kip 0.15.0 / anda_cognitive_nexus 0.15.0 / anda_object_store 0.14.1] — 2026-11-19
+
+- Replaced direct Chrono dependencies with Jiff. The public KIP timestamp
+  parsers and Nexus time helpers now use `jiff::civil::DateTime` in UTC.
+- KIP wire and stored timestamps use `YYYY-MM-DDTHH:mm:ss.SSSZ` across the
+  full four-digit year range. Legacy migration converts numeric offsets to UTC.
+- Object metadata and conditional requests use the `object_store` API types.
+
 ## [anda_kip 0.14.6 / anda_cognitive_nexus 0.14.6 / @ldclabs/kip-do 0.14.6] — 2026-11-18
 
 - Rust Nexus propagates storage read failures to callers and keeps idempotent

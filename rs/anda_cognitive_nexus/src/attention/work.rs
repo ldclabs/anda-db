@@ -124,8 +124,9 @@ fn live(session: &Session, wake: &WakeRecord, now: u64) -> Result<(), KipError> 
 }
 
 fn expiry(value: &str, now: u64) -> Result<u64, KipError> {
-    let expiry = crate::time::parse(value)?.timestamp_millis();
-    if expiry < 0 || expiry as u64 <= now || expiry as u64 > now.saturating_add(MAX_LEASE_MS) {
+    let epoch = jiff::civil::datetime(1970, 1, 1, 0, 0, 0, 0);
+    let expiry = crate::time::parse(value)?.duration_since(epoch).as_millis();
+    if expiry <= i128::from(now) || expiry > i128::from(now.saturating_add(MAX_LEASE_MS)) {
         return Err(invalid(
             "wake lease must expire within five real-time minutes",
         ));

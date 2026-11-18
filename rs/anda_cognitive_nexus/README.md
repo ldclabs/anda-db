@@ -64,8 +64,8 @@ by the last writer — and to get the reference KIP engine rather than write an
 
 ```toml
 [dependencies]
-anda_cognitive_nexus = "0.14"
-anda_kip = "0.14"
+anda_cognitive_nexus = "0.15"
+anda_kip = "0.15"
 anda_db = "0.14"
 object_store = "0.14"
 tokio = { version = "1", features = ["full"] }
@@ -310,7 +310,7 @@ trust suggestions. The Brain host owns those decisions and must keep them opt-in
 The non-default `simulation` feature exposes a Rust host-only session builder:
 
 ```toml
-anda_cognitive_nexus = { version = "0.14", features = ["simulation"] }
+anda_cognitive_nexus = { version = "0.15", features = ["simulation"] }
 ```
 
 ```rust
@@ -367,6 +367,9 @@ observations. Ordinary sessions still reject future cutoffs.
   `cognitive-memory@2.0.0` and `general@1.0.0` revisions earlier releases
   bundled with the current ones (the draft revised them in place). Do not
   reopen the store with 0.14.4 or earlier.
+- **To 0.15.** Upgrade `anda_kip` and `anda_cognitive_nexus` together.
+  The Rust time helpers use `jiff::civil::DateTime` in UTC. Protocol
+  timestamps use `YYYY-MM-DDTHH:mm:ss.SSSZ`.
 - **To 0.14.6.** Upgrade `anda_kip` to 0.14.6 or later in the 0.14 series.
   Nexus uses the SDK's `jsonschema` 0.61 validator.
 - **From KIP 1.x.** Migration is automatic on first open after host Schema

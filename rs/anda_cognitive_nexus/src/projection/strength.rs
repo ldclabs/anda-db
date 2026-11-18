@@ -55,7 +55,7 @@ pub(crate) fn effective(state: &Map<String, Json>, now: &str) -> Option<f64> {
     }
     let now = crate::time::parse(now).ok()?;
     // Before its anchor the value is the base.
-    let elapsed = (now - anchor).num_milliseconds().max(0) as f64;
+    let elapsed = now.duration_since(anchor).as_millis().max(0) as f64;
     Some(base * (-elapsed / policy.half_life_ms).exp2())
 }
 

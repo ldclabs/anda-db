@@ -1,11 +1,11 @@
 //! Canonical protocol timestamps (KIP §6.5). Validation never rewrites input.
 use crate::{Json, KipError};
-use chrono::{DateTime, Utc};
+use jiff::civil::DateTime;
 
 pub const FORMAT: &str = "YYYY-MM-DDTHH:mm:ss.SSSZ";
 
 /// Parses a valid calendar instant with exactly three fractional digits in UTC.
-pub fn parse(value: &str, field: &str) -> Result<DateTime<Utc>, KipError> {
+pub fn parse(value: &str, field: &str) -> Result<DateTime, KipError> {
     let invalid = || {
         KipError::constraint_violation(format!(
             "`{field}` must be a valid UTC timestamp in {FORMAT} form, got {value:?}"
@@ -21,19 +21,17 @@ pub fn parse(value: &str, field: &str) -> Result<DateTime<Utc>, KipError> {
             23 => *byte != b'Z',
             _ => !byte.is_ascii_digit(),
         })
-        // Chrono accepts leap-second encodings; the portable millisecond
-        // calendar shared with the JavaScript engine does not.
+        // Jiff normalizes leap seconds. Reject them before parsing.
         || &bytes[17..19] > b"59".as_slice()
     {
         return Err(invalid());
     }
-    DateTime::parse_from_rfc3339(value)
-        .map(|at| at.with_timezone(&Utc))
-        .map_err(|_| invalid())
+    // A UTC civil datetime covers the full four-digit protocol year range.
+    value[..23].parse().map_err(|_| invalid())
 }
 
 /// Parses a JSON timestamp. Callers decide whether absence/null is permitted.
-pub fn parse_value(value: &Json, field: &str) -> Result<DateTime<Utc>, KipError> {
+pub fn parse_value(value: &Json, field: &str) -> Result<DateTime, KipError> {
     let text = value
         .as_str()
         .ok_or_else(|| KipError::type_mismatch(format!("`{field}` must be a timestamp string")))?;

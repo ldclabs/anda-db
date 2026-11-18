@@ -4,7 +4,7 @@
 //! chronologically, allowing indexed time ranges without a second time column.
 
 use anda_kip::{Json, KipError};
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::{civil::DateTime, tz::Offset};
 
 /// A canonical UTC instant with exactly three fractional-second digits.
 pub type Timestamp = String;
@@ -22,17 +22,17 @@ pub fn normalize(value: &str, field: &str) -> Result<Timestamp, KipError> {
     Ok(value.to_string())
 }
 
-/// Writes an engine instant, truncating sub-millisecond precision.
-pub fn format(at: DateTime<Utc>) -> Timestamp {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+/// Formats a UTC datetime, truncating sub-millisecond precision.
+pub fn format(at: DateTime) -> Timestamp {
+    at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 pub fn now() -> Timestamp {
-    format(Utc::now())
+    format(Offset::UTC.to_datetime(jiff::Timestamp::now()))
 }
 
-/// Reads a canonical protocol timestamp into an instant.
-pub fn parse(value: &str) -> Result<DateTime<Utc>, KipError> {
+/// Reads a canonical protocol timestamp into a UTC datetime.
+pub fn parse(value: &str) -> Result<DateTime, KipError> {
     anda_kip::timestamp::parse(value, "timestamp")
 }
 
@@ -193,8 +193,8 @@ mod tests {
 
     #[test]
     fn engine_clock_truncates_instead_of_rounding() {
-        let at = DateTime::parse_from_rfc3339("2026-08-16T23:59:59.999999999Z").unwrap();
-        assert_eq!(format(at.with_timezone(&Utc)), "2026-08-16T23:59:59.999Z");
+        let at = "2026-08-16T23:59:59.999999999".parse().unwrap();
+        assert_eq!(format(at), "2026-08-16T23:59:59.999Z");
     }
 
     #[test]

@@ -74,7 +74,6 @@ use async_trait::async_trait;
 #[cfg(test)]
 use base64::{Engine, prelude::BASE64_URL_SAFE};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use object_store::{path::Path, *};
 use serde::{Deserialize, Serialize};
@@ -102,8 +101,8 @@ pub use fault::{
 };
 
 use sidecar::{
-    PublicationBaseline, SidecarMeta, SidecarStore, head_result, logical_last_modified,
-    logical_object_meta, new_commit_timestamp_ms,
+    PublicationBaseline, SidecarMeta, SidecarStore, backend_object_meta, committed_object_meta,
+    head_result, new_commit_timestamp_ms,
 };
 
 /// `MetaStore` is a wrapper around an `ObjectStore` implementation that adds metadata capabilities.
@@ -342,24 +341,25 @@ impl<T: ObjectStore> MetaStore<T> {
         meta: Arc<Metadata>,
         mut options: GetOptions,
     ) -> Result<GetResult> {
-        let last_modified = logical_last_modified(meta.committed_at_ms, meta.generation.as_deref());
-        check_get_preconditions(location, &mut options, meta.e_tag.as_deref(), last_modified)?;
-        if let Some(last_modified) = last_modified
-            && options.head
+        let object = committed_object_meta(location, &*meta);
+        check_get_preconditions(
+            location,
+            &mut options,
+            meta.e_tag.as_deref(),
+            object.as_ref(),
+        )?;
+        if options.head
             && options.range.is_none()
+            && let Some(object) = object
         {
-            return Ok(head_result(logical_object_meta(
-                location,
-                &*meta,
-                last_modified,
-            )));
+            return Ok(head_result(object));
         }
 
         let payload_path = self
             .inner
             .payload_path(location, meta.generation.as_deref());
         let mut res = self.inner.store.get_opts(&payload_path, options).await?;
-        res.meta = logical_object_meta(location, &*meta, res.meta.last_modified);
+        res.meta = object.unwrap_or_else(|| backend_object_meta(location, &*meta, &res.meta));
         Ok(res)
     }
 }
@@ -673,7 +673,7 @@ fn check_get_preconditions(
     location: &Path,
     options: &mut GetOptions,
     logical_e_tag: Option<&str>,
-    last_modified: Option<DateTime<Utc>>,
+    object: Option<&ObjectMeta>,
 ) -> Result<()> {
     if options.version.is_some() {
         return Err(Error::NotSupported {
@@ -681,6 +681,16 @@ fn check_get_preconditions(
                 .into(),
         });
     }
+    if let Some(object) = object {
+        options.check_preconditions(object)?;
+        options.if_match = None;
+        options.if_unmodified_since = None;
+        options.if_none_match = None;
+        options.if_modified_since = None;
+        return Ok(());
+    }
+
+    // Legacy payloads supply the dates; resolve only ETags locally.
     // The use of the invalid etag "*" means no ETag is equivalent to never matching.
     let e_tag = logical_e_tag.unwrap_or("*");
     let if_match = options.if_match.take();
@@ -694,14 +704,6 @@ fn check_get_preconditions(
                 source: format!("{e_tag} does not match {if_match}").into(),
             });
         }
-    } else if let Some(last_modified) = last_modified
-        && let Some(date) = options.if_unmodified_since.take()
-        && last_modified > date
-    {
-        return Err(Error::Precondition {
-            path: location.to_string(),
-            source: format!("{date} < {last_modified}").into(),
-        });
     }
 
     if let Some(if_none_match) = if_none_match {
@@ -717,14 +719,6 @@ fn check_get_preconditions(
                 source: format!("{e_tag} matches {if_none_match}").into(),
             });
         }
-    } else if let Some(last_modified) = last_modified
-        && let Some(date) = options.if_modified_since.take()
-        && last_modified <= date
-    {
-        return Err(Error::NotModified {
-            path: location.to_string(),
-            source: format!("{date} >= {last_modified}").into(),
-        });
     }
 
     Ok(())

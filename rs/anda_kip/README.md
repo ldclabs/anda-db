@@ -87,7 +87,7 @@ deliberate change to that file.
 
 ```toml
 [dependencies]
-anda_kip = "0.14"
+anda_kip = "0.15"
 ```
 
 ```rust

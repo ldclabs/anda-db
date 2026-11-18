@@ -168,10 +168,35 @@ fn alias(attrs: &mut Map<String, Json>, old: &str, new: &str) {
 pub(super) fn timestamp(value: &Json) -> Option<String> {
     // Migration is an explicit conversion of legacy data, not a protocol input
     // path. Preserve valid old offsets/whole seconds while emitting §6.5 form.
-    value
-        .as_str()
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        .map(|at| crate::time::format(at.with_timezone(&chrono::Utc)))
+    use jiff::{civil::DateTime, fmt::strtime::BrokenDownTime, tz::Offset};
+
+    let text = value.as_str()?;
+    let (whole, mut offset) = text.split_at_checked(19)?;
+    let bytes = whole.as_bytes();
+    if !bytes[..4].iter().all(u8::is_ascii_digit) || !matches!(bytes[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let mut end = whole.len();
+    if let Some(fraction) = offset.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        // Old RFC 3339 timestamps can have arbitrary fractional precision.
+        end += 1 + digits.min(3);
+        offset = &fraction[digits..];
+    }
+    let offset = match offset.as_bytes() {
+        [b'Z' | b'z'] => Offset::UTC,
+        [b'+' | b'-', _, _, b':', _, _] if &offset.as_bytes()[1..3] <= b"23".as_slice() => {
+            BrokenDownTime::parse("%:z", offset).ok()?.offset()?
+        }
+        _ => return None,
+    };
+
+    let local: DateTime = text[..end].parse().ok()?;
+    let utc = local.checked_sub(offset.duration_since(Offset::UTC)).ok()?;
+    (utc.year() >= 0).then(|| crate::time::format(utc))
 }
 
 pub(super) fn retention(metadata: &Json) -> Json {
@@ -282,4 +307,36 @@ pub(super) fn archive(metadata: &Json, now: &str) -> bool {
             let until = timestamp(&metadata["valid_until"]);
             matches!((from,until), (Some(a),Some(b)) if a>=b)
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_timestamps_convert_to_canonical_utc() {
+        for (input, expected) in [
+            ("2026-01-01T01:00:00+02:00", "2025-12-31T23:00:00.000Z"),
+            (
+                "0000-01-01T01:00:00.123456789123+01:00",
+                "0000-01-01T00:00:00.123Z",
+            ),
+            ("9999-12-31T22:59:59.999-01:00", "9999-12-31T23:59:59.999Z"),
+        ] {
+            assert_eq!(
+                timestamp(&Json::from(input)).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        for invalid in [
+            "2026-01-01T12:07Z",
+            "2026-01-01T12:07:00Z[UTC]",
+            "2026-01-01T12:07:00+25:00",
+            "0000-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+        ] {
+            assert!(timestamp(&Json::from(invalid)).is_none(), "{invalid}");
+        }
+    }
 }

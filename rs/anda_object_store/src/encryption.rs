@@ -23,8 +23,8 @@ use crate::{
         DEFAULT_CACHE_BYTES, GarbageCollectionOptions, MetadataLimits, limit_error, metadata_cache,
     },
     sidecar::{
-        PublicationBaseline, SidecarMeta, SidecarStore, head_result, logical_last_modified,
-        logical_object_meta, new_commit_timestamp_ms,
+        PublicationBaseline, SidecarMeta, SidecarStore, backend_object_meta, committed_object_meta,
+        head_result, new_commit_timestamp_ms,
     },
     upload::{CiphertextParts, DEFAULT_PART_SIZE, Lifecycle, Phase},
     validate_ranges,
@@ -677,17 +677,18 @@ impl<T: ObjectStore> EncryptedStore<T> {
         meta: Arc<Metadata>,
         mut options: GetOptions,
     ) -> Result<GetResult> {
-        let last_modified = logical_last_modified(meta.committed_at_ms, meta.generation.as_deref());
-        check_get_preconditions(location, &mut options, meta.e_tag.as_deref(), last_modified)?;
-        if let Some(last_modified) = last_modified
-            && options.head
+        let object = committed_object_meta(location, &*meta);
+        check_get_preconditions(
+            location,
+            &mut options,
+            meta.e_tag.as_deref(),
+            object.as_ref(),
+        )?;
+        if options.head
             && options.range.is_none()
+            && let Some(object) = object
         {
-            return Ok(head_result(logical_object_meta(
-                location,
-                &*meta,
-                last_modified,
-            )));
+            return Ok(head_result(object));
         }
 
         // Resolve the caller-supplied (plaintext) range, defaulting to the
@@ -728,7 +729,7 @@ impl<T: ObjectStore> EncryptedStore<T> {
         let mut res = self.inner.store.get_opts(&payload_path, options).await?;
         let attributes = std::mem::take(&mut res.attributes);
         let extensions = std::mem::take(&mut res.extensions);
-        let object = logical_object_meta(location, &*meta, res.meta.last_modified);
+        let object = object.unwrap_or_else(|| backend_object_meta(location, &*meta, &res.meta));
         let stream = create_decryption_stream(
             res,
             self.crypto.cipher.clone(),

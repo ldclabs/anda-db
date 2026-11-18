@@ -431,10 +431,11 @@ async fn task_leases_and_watch_generations_are_persistent_cas() {
 async fn lease_expiry_compares_instants_and_persists_utc() {
     let (n, _) = fresh("offset_lease_expiry").await;
     ok(&n, r#"CREATE CONCEPT ?task {TYPE "SleepTask" SET ATTRIBUTES {task_class:"review_skill",summary:"action",status:"pending"}}"#, Json::Null).await;
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        .replace('Z', "+02:00");
-    assert!(chrono::DateTime::parse_from_rfc3339(&expires).unwrap() < chrono::Utc::now());
+    let now = jiff::Timestamp::now();
+    let expires = (now + jiff::SignedDuration::from_hours(1))
+        .strftime("%Y-%m-%dT%H:%M:%S%.3f+02:00")
+        .to_string();
+    assert!(expires.parse::<jiff::Timestamp>().unwrap() < now);
     assert_eq!(
         run(
             &n,

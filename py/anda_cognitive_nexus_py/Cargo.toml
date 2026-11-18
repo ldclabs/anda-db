@@ -16,8 +16,8 @@ pyo3-asyncio = { version = "0.20", default-features = false, features = ["tokio-
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 # Anda
-anda_cognitive_nexus = { version = "0.14", path = "../../rs/anda_cognitive_nexus" }
-anda_kip = { version = "0.14", path = "../../rs/anda_kip" }
+anda_cognitive_nexus = { version = "0.15", path = "../../rs/anda_cognitive_nexus" }
+anda_kip = { version = "0.15", path = "../../rs/anda_kip" }
 anda_db = { version = "0.14", path = "../../rs/anda_db", features = ["full"] }
 anda_object_store = { version = "0.14", path = "../../rs/anda_object_store" }
 

@@ -347,8 +347,8 @@ async fn concurrent_and_ack_lost_advancement_replays_the_same_handoff() {
 }
 
 fn expiry_in(seconds: i64) -> String {
-    (chrono::Utc::now() + chrono::Duration::seconds(seconds))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(seconds);
+    anda_cognitive_nexus::time::format(jiff::tz::Offset::UTC.to_datetime(at))
 }
 
 #[tokio::test]

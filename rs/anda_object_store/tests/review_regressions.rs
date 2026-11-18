@@ -1640,7 +1640,7 @@ async fn multipart_retry_timestamp_tracks_first_successful_publication() {
             assert!(upload.complete().await.is_err());
             let initial = store.head(&path).await.unwrap();
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let observed = chrono::Utc::now();
+            let observed = std::time::SystemTime::now().into();
             let content = store.get(&path).await.unwrap().bytes().await.unwrap();
             assert_eq!(content, if after { "new" } else { "old" });
             tokio::time::sleep(Duration::from_millis(10)).await;

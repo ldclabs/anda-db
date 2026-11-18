@@ -679,7 +679,7 @@ async fn multipart_last_modified_is_the_authenticated_commit_time() {
         .unwrap();
 
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let after_upload_started = chrono::Utc::now();
+    let after_upload_started = std::time::SystemTime::now().into();
     tokio::time::sleep(Duration::from_millis(20)).await;
     upload.complete().await.unwrap();
 
