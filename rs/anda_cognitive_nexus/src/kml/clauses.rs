@@ -3091,9 +3091,11 @@ async fn facts_for(
             // reference to something this transaction just created must see it.
             let schema_ref = match tx.staged_concept_type(*id) {
                 Some(schema_ref) => Some(schema_ref),
-                None if id.kind == ElementKind::Concept => {
-                    store.find_concept(*id).await.ok().map(|row| row.schema_ref)
-                }
+                None if id.kind == ElementKind::Concept => match store.find_concept(*id).await {
+                    Ok(row) => Some(row.schema_ref),
+                    Err(err) if err.code == KipErrorCode::NotFoundOrNotVisible => None,
+                    Err(err) => return Err(err),
+                },
                 None => None,
             };
             EndpointFacts::Element {

@@ -15,6 +15,7 @@ mod tests {
     use anda_db::database::{AndaDB, DBConfig};
     use anda_kip::{Executor, Request, Response, TopLevelStatus};
     use std::sync::Arc;
+
     async fn fresh(name: &str) -> CognitiveNexus {
         let db = AndaDB::connect(
             Arc::new(object_store::memory::InMemory::new()),
@@ -25,6 +26,10 @@ mod tests {
         )
         .await
         .unwrap();
+        fresh_with_db(db).await
+    }
+
+    async fn fresh_with_db(db: AndaDB) -> CognitiveNexus {
         let n = CognitiveNexus::connect(Arc::new(db)).await.unwrap();
         n.install_package(
             &SchemaPackage::parse(anda_cognitive_nexus::profiles::COGNITIVE_MEMORY).unwrap(),
@@ -75,6 +80,47 @@ mod tests {
         s.execute(anda_kip::parse_kip(cmd).unwrap(), &r, &r.operations[0])
             .await
     }
+
+    #[tokio::test]
+    async fn a_failed_document_read_is_reported_and_can_be_retried() {
+        use anda_object_store::fault::{FaultOp, FaultRule, FaultStore};
+
+        let (store, faults) = FaultStore::wrap(object_store::memory::InMemory::new());
+        let db = AndaDB::connect(
+            Arc::new(store),
+            DBConfig {
+                name: "read_fault".into(),
+                storage: anda_db::storage::StorageConfig::default().with_cache_max_bytes(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let n = fresh_with_db(db).await;
+        let session = n.system_session();
+        let created = run(
+            &session,
+            r#"CREATE CONCEPT ?a {TYPE "Person" NAME "Ada"}"#,
+            false,
+        )
+        .await;
+        assert_eq!(created.status, TopLevelStatus::Succeeded, "{created:?}");
+        let query = r#"FIND(?c.name) WHERE { ?c CONCEPT {id: "C-1"} }"#;
+        faults.push_rule(FaultRule::fail_once(FaultOp::Get, "concepts/data/1.cbor"));
+        let failed = run(&session, query, false).await;
+        assert_eq!(failed.status, TopLevelStatus::Failed, "{failed:?}");
+        assert_eq!(failed.error.unwrap().code, "InternalError");
+        let retried = run(&session, query, false).await;
+        assert_eq!(retried.first_result(), Some(&serde_json::json!(["Ada"])));
+        let missing = run(
+            &session,
+            r#"FIND(?c.name) WHERE { ?c CONCEPT {id: "C-999"} }"#,
+            false,
+        )
+        .await;
+        assert_eq!(missing.first_result(), Some(&serde_json::json!([])));
+    }
+
     #[tokio::test]
     async fn cross_space_revoke() {
         let n = fresh("cross_space").await;

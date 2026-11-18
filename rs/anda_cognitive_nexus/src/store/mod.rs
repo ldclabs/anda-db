@@ -712,20 +712,22 @@ impl Store {
     /// The id carries its kind, so this is a single row read rather than five
     /// speculative ones.
     pub async fn get_element(&self, id: ElementId) -> Result<Element, KipError> {
-        let collection = self.elements(id.kind);
-        let missing = || {
+        self.find_element(id).await?.ok_or_else(|| {
             KipError::not_found_or_not_visible(format!(
                 "{id} does not exist in this Nexus, or policy hides it"
             ))
-        };
+        })
+    }
+
+    pub(crate) async fn find_element(&self, id: ElementId) -> Result<Option<Element>, KipError> {
+        let collection = self.elements(id.kind);
         // One arm per variant because `get_as` picks the row type from the
         // binding: the kind decides which struct is deserialized, so the
         // dispatch cannot be hoisted behind a value.
         macro_rules! read {
             ($variant:ident) => {
-                Element::$variant(Box::new(
-                    collection.get_as(id.seq).await.map_err(|_| missing())?,
-                ))
+                crate::error::optional_row(collection.get_as(id.seq).await)?
+                    .map(|row| Element::$variant(Box::new(row)))
             };
         }
         Ok(match id.kind {

@@ -3473,41 +3473,44 @@ fn test_compaction_excludes_mutations() {
 /// silently vanished from the durable index on the next flush.
 #[tokio::test]
 async fn test_compaction_never_loses_concurrent_inserts() {
-    let index = Arc::new(BTreeIndex::<u64, String>::new(
+    let index = BTreeIndex::<u64, String>::new(
         "compact_concurrent_insert".to_string(),
         Some(BTreeConfig {
             bucket_overload_size: BTreeConfig::MIN_BUCKET_OVERLOAD_SIZE,
             allow_duplicates: true,
         }),
-    ));
+    );
     // Seed enough postings that each compaction has real work to do.
     for id in 0..64u64 {
         index.insert(id, format!("seed-{id:04}"), now_ms()).unwrap();
     }
 
-    const WRITES: u64 = 400;
-    let writer_index = index.clone();
-    let writer = std::thread::spawn(move || {
-        for id in 0..WRITES {
-            writer_index
-                .insert(1_000 + id, format!("live-{id:04}"), now_ms())
-                .unwrap();
-        }
-    });
-    let mut compactions = 0usize;
-    while !writer.is_finished() {
-        index.compact_buckets();
-        compactions += 1;
+    // Start a compaction alongside each batch. A busy compactor can repeatedly
+    // reacquire the exclusive lock while the writer is waiting for it.
+    const BATCHES: u64 = 8;
+    const BATCH_SIZE: u64 = 50;
+    for batch in 0..BATCHES {
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for id in batch * BATCH_SIZE..(batch + 1) * BATCH_SIZE {
+                    index
+                        .insert(1_000 + id, format!("live-{id:04}"), now_ms())
+                        .unwrap();
+                }
+            });
+            start.wait();
+            index.compact_buckets();
+        });
     }
-    writer.join().unwrap();
-    assert!(compactions > 0, "no compaction overlapped the writer");
 
     // A flush persists bucket contents only, so a posting that no bucket
     // lists disappears on reload even though `insert` reported success.
     let mut store = MemStore::default();
     flush_to(&index, &mut store, now_ms()).await;
     let loaded: BTreeIndex<u64, String> = load_from(&store).await;
-    let missing: Vec<String> = (0..WRITES)
+    let missing: Vec<String> = (0..BATCHES * BATCH_SIZE)
         .map(|id| format!("live-{id:04}"))
         .filter(|key| loaded.query_with(key, |ids| Some(ids.clone())).is_none())
         .collect();

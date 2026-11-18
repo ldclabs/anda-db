@@ -1,26 +1,34 @@
-BUILD_ENV := rust
 KIP_FUZZ_RUNS ?= 1000
 KIP_FUZZ_ARGS ?= -runs=$(KIP_FUZZ_RUNS)
 KIP_FUZZ_TARGETS ?= fuzz-kip fuzz-kql fuzz-kml fuzz-meta
 
-.PHONY: build-wasm build-did lint fix test test-all test-full test-ts test-anda-db-snapshots test-anda-db-format-compat test-kip-fuzz test-py coverage coverage-html sync-kip-conformance check-kip-conformance
+.PHONY: lint fix test test-all test-full test-ts test-anda-db-snapshots test-anda-db-format-compat test-kip-fuzz test-py coverage coverage-html sync-kip-conformance check-kip-conformance
 
 # The shared engine suite is KIP's `conformance/engine-suite/`, copied here
 # byte for byte. KIP_REPO points at a checkout of github.com/ldclabs/KIP.
 KIP_REPO ?= ../KIP
+KIP_SUITE = $(KIP_REPO)/conformance/engine-suite
+KIP_FIXTURES := fixtures/kip-conformance-2.0
 
 lint:
 	@cargo fmt
 	@cargo clippy --all-targets --all-features
 
 sync-kip-conformance:
-	@cp $(KIP_REPO)/conformance/engine-suite/*.json fixtures/kip-conformance-2.0/
-	@echo "fixtures/kip-conformance-2.0 synced from $(KIP_REPO) at $$(git -C $(KIP_REPO) rev-parse --short HEAD)"
+	@test -f "$(KIP_SUITE)/manifest.json"
+	@cp "$(KIP_SUITE)"/*.json "$(KIP_FIXTURES)/"
+	@set -e; for f in "$(KIP_FIXTURES)"/*.json; do \
+		test -f "$(KIP_SUITE)/$${f##*/}" || rm -f -- "$$f"; \
+	done
+	@echo "$(KIP_FIXTURES) synced from $(KIP_REPO) at $$(git -C "$(KIP_REPO)" rev-parse --short HEAD)"
 
 check-kip-conformance:
-	@for f in $(KIP_REPO)/conformance/engine-suite/*.json; do \
-		cmp -s "$$f" "fixtures/kip-conformance-2.0/$$(basename $$f)" || \
-		(echo "fixtures/kip-conformance-2.0/$$(basename $$f) has drifted from $(KIP_REPO); run 'make sync-kip-conformance'" >&2; exit 1); \
+	@test -f "$(KIP_SUITE)/manifest.json"
+	@for f in "$(KIP_SUITE)"/*.json; do \
+		cmp "$$f" "$(KIP_FIXTURES)/$${f##*/}" || exit 1; \
+	done
+	@for f in "$(KIP_FIXTURES)"/*.json; do \
+		test -f "$(KIP_SUITE)/$${f##*/}" || { echo "Unexpected fixture: $$f" >&2; exit 1; }; \
 	done
 
 fix:
@@ -32,7 +40,7 @@ test:
 
 # The Rust half, which is what the `test` CI job runs. `ts/kip-do` has its own
 # job because it needs a Node toolchain and no Rust one.
-test-all: test test-anda-db-snapshots test-kip-fuzz
+test-all: test test-kip-fuzz
 
 test-full: test-all test-ts
 

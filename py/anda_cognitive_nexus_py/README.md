@@ -1,5 +1,9 @@
 # Anda Python Bindings (anda_cognitive_nexus_py)
 
+**Planned retirement.** Existing users can continue to build this binding from
+source. For new integrations, use the [Rust Nexus](../../rs/anda_cognitive_nexus)
+or call the [Nexus HTTP API](../../rs/anda_cognitive_nexus_server) from Python.
+
 This crate provides the official Python bindings for the Anda engine, allowing Python applications to interact with an agent's cognitive nexus (Anda DB) using the Knowledge Interaction Protocol (KIP). It embeds the Rust [`anda_cognitive_nexus`](../../rs/anda_cognitive_nexus) engine in-process.
 
 The Maturin project in [`py/pyproject.toml`](../pyproject.toml) is named

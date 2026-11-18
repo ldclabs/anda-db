@@ -1,5 +1,6 @@
 import { projectionBasis } from '../projection/index.js'
 import { requirePermitted } from '../governance/index.js'
+import { redactChange } from '../governance/redact.js'
 import { projectionPolicyAt } from '../control.js'
 import { digest } from '../schema/contracts.js'
 import { parseCanonicalJson } from '@ldclabs/kip-lang'
@@ -97,7 +98,6 @@ import {
   pageToken,
   traversalOf,
   snapshotToken,
-  type ChangeEntry,
   type CursorFamily,
   type PageCursor,
   type Store,
@@ -123,6 +123,7 @@ export interface MetaContext {
   env: SchemaEnvironment
   request?: JsonMap
   operation?: JsonMap
+  snapshotToken?: string
   /** The identity of this command's traversal, for the cursors it reads and issues. */
   traversal?: string
   /**
@@ -165,6 +166,9 @@ export function executeMeta(command: MetaCommand, cx: MetaContext): Json {
     policy: baseline(),
   }
   cx.traversal = traversalOf(command, b.request, b.operation)
+  if (cx.snapshotToken !== undefined && !('History' in command)) {
+    throw errors.unsupportedCapability('this META command does not support snapshot_token reads')
+  }
 
   if ('Describe' in command) return describe(command.Describe, cx, b)
   if ('List' in command) return list(command.List, cx, b)
@@ -308,11 +312,7 @@ function describe(
   }
   if ('Transaction' in target) {
     const id = readText(target.Transaction, b, 'DESCRIBE TRANSACTION')
-    const row = cx.store.transaction(id)
-    if (row === null) {
-      throw errors.transactionUnknown(`no transaction ${id} in this Nexus`)
-    }
-    return describedTransaction(row)
+    return describedTransaction(cx, cx.store.transaction(id), `no transaction ${id} in this Nexus`)
   }
   if ('TransactionByIdempotencyKey' in target) {
     const key = readText(
@@ -321,14 +321,7 @@ function describe(
       'DESCRIBE TRANSACTION BY IDEMPOTENCY KEY',
     )
     const row = cx.store.transactionForKey(cx.space, cx.auth.principal_id, key)
-    if (row === null) {
-      // A key nobody committed under is not an error the caller can fix by
-      // retrying differently: it means the write never landed.
-      throw errors.transactionUnknown(
-        `no transaction committed under idempotency key ${JSON.stringify(key)}`,
-      )
-    }
-    return describedTransaction(row)
+    return describedTransaction(cx, row, `no transaction committed under idempotency key ${JSON.stringify(key)}`)
   }
   if ('EpistemicPolicy' in target) {
     const named =
@@ -789,14 +782,16 @@ function symbolRefs(env: SchemaEnvironment, kind: SymbolKind): string[] {
 // --- LIST -------------------------------------------------------------------
 
 function list(command: ListCommand, cx: MetaContext, b: ReadBindings): Json {
+  const cursor = command.cursor === null ? null
+    : readPageCursor(command.cursor, b, cx.space, 'list', cx.traversal ?? '')
+  const snapshotSeq = cx.store.currentSeq(cx.space)
+  if (cursor !== null && cursor.snapshotSeq !== snapshotSeq) {
+    throw detailed.cursorExpired('list', 'catalog changed; start a new traversal')
+  }
   const page = <T>(items: T[]): Json => {
-    const offset =
-      command.cursor === null
-        ? 0
-        : readPageCursor(command.cursor, b, cx.space, 'list', cx.traversal ?? '').offset
+    const offset = cursor?.offset ?? 0
     const limit = command.limit === null ? null : readCount(command.limit, b, 'LIMIT')
-    const window = items.slice(offset)
-    const rows = limit === null ? window : window.slice(0, limit)
+    const rows = items.slice(offset, limit === null ? undefined : offset + limit)
     const consumed = offset + rows.length
     // The cursor this page's continuation needs. Issued rather than left
     // implicit: a cursor is opaque (§88.4), so a caller that is never handed
@@ -804,7 +799,7 @@ function list(command: ListCommand, cx: MetaContext, b: ReadBindings): Json {
     if (cx.page !== undefined && consumed < items.length) {
       cx.page.next_cursor = pageToken(cx.space, {
         family: 'list',
-        snapshotSeq: cx.store.currentSeq(cx.space),
+        snapshotSeq,
         offset: consumed,
         traversal: cx.traversal ?? '',
       })
@@ -1133,83 +1128,42 @@ function history(
   cx: MetaContext,
   b: ReadBindings,
 ): Json {
-  const range = (paging: {
-    from_seq: Scalar | null
-    to_seq: Scalar | null
-    limit: Scalar | null
-    cursor: Scalar | null
-  }) => ({
-    from: paging.from_seq === null ? 0 : readCount(paging.from_seq, b, 'FROM SEQ'),
-    to:
-      paging.to_seq === null
-        ? Number.MAX_SAFE_INTEGER
-        : readCount(paging.to_seq, b, 'TO SEQ'),
-    limit: paging.limit === null ? 100 : readCount(paging.limit, b, 'LIMIT'),
-    // A history cursor is a page token of its own family (§87.7): one issued
-    // by a FIND or a LIST must not continue a chronology.
-    offset:
-      paging.cursor === null
-        ? 0
-        : readPageCursor(paging.cursor, b, cx.space, 'history', cx.traversal ?? '').offset,
-  })
-  // The continuation a page hands back, when more of the chronology remains.
-  const paged = <T>(rows: T[], offset: number, limit: number): T[] => {
-    const window = rows.slice(offset, offset + limit)
-    if (cx.page !== undefined && offset + window.length < rows.length) {
-      cx.page.next_cursor = pageToken(cx.space, {
-        family: 'history',
-        snapshotSeq: cx.store.currentSeq(cx.space),
-        offset: offset + window.length,
-        traversal: cx.traversal ?? '',
-      })
-    }
-    return window
+  const paging = 'Element' in command ? command.Element : command.Space
+  const traversal = cx.traversal ?? ''
+  const cursor = paging.cursor === null ? null : readPageCursor(paging.cursor, b, cx.space, 'history', traversal)
+  const head = cx.store.currentSeq(cx.space)
+  const requested = bindCoordinate({ as_of: null }, readContext(cx), b)
+  if (cursor !== null && requested !== null && requested !== cursor.snapshotSeq) {
+    throw errors.invalidRequestEnvelope('the history cursor and snapshot token name different coordinates')
+  }
+  const snapshotSeq = cursor?.snapshotSeq ?? requested ?? head
+  if (snapshotSeq > head) throw errors.historicalSnapshotUnavailable('history cursor names a future snapshot')
+  const from = paging.from_seq === null ? 0 : readCount(paging.from_seq, b, 'FROM SEQ')
+  const to = paging.to_seq === null ? snapshotSeq : Math.min(snapshotSeq, readCount(paging.to_seq, b, 'TO SEQ'))
+  const limit = paging.limit === null ? 100 : readCount(paging.limit, b, 'LIMIT')
+  const offset = cursor?.offset ?? 0
+  const context = reader(cx, snapshotSeq < head ? snapshotSeq : null)
+  let element: string | null = null
+  if ('Element' in command) {
+    const id = parseElementId(readText(command.Element.value, b, 'HISTORY ELEMENT'))
+    element = formatElementId(id)
+    if (context.load(id) === null) throw errors.notFoundOrNotVisible(`no element ${element}`)
   }
 
-  if ('Element' in command) {
-    const id: ElementId = parseElementId(
-      readText(command.Element.value, b, 'HISTORY ELEMENT'),
-    )
-    // Through the read path's choke point, so an element this caller may not
-    // read answers exactly as one that was never written does. A history that
-    // resolved where a read did not would make the version log an existence
-    // oracle (§103).
-    if (reader(cx).load(id) === null) {
-      throw errors.notFoundOrNotVisible(`no element ${formatElementId(id)}`)
+  const page: Json[] = []
+  let visible = 0
+  const rows = cx.store.transactionHistory(cx.space, from, to, element)
+  for (const row of visibleTransactions(context, rows)) {
+    if (visible++ < offset) continue
+    if (page.length === limit) {
+      if (cx.page) cx.page.next_cursor = pageToken(cx.space, {
+        family: 'history', snapshotSeq, offset: offset + page.length, traversal,
+      })
+      break
     }
-    const { from, to, limit, offset } = range(command.Element)
-    // The version log answers *which transitions touched this element* with an
-    // index seek; the journal then supplies the transition itself. Going
-    // through both is what makes an element's chronology the same grain as a
-    // Space's — §68.1 calls HISTORY a transition chronology, and §36.2 makes a
-    // transition one envelope, not one row per element per commit.
-    // One past the page, and the extra row is the whole point: `paged` issues
-    // a continuation only when it can see that something follows the window,
-    // and a fetch stopping exactly at `offset + limit` never can — every page
-    // would look like the last one.
-    const touched = cx.store.versionsOf(cx.space, id, from, to, offset + limit + 1)
-    const named = formatElementId(id)
-    const envelopes: TransactionRow[] = []
-    for (const version of touched) {
-      const row = cx.store.transaction(version.tx_id)
-      if (row !== null) envelopes.push(row)
-    }
-    return paged(
-      visibleChanges(cx, envelopes).map((row) => changeEnvelope(row, named)),
-      offset,
-      limit,
-    ) as unknown as Json
+    page.push(changeEnvelope(row, element))
   }
-  const { from, to, limit, offset } = range(command.Space)
-  return paged(
-    visibleChanges(
-      cx,
-      // Again one past the page, so the continuation is issued (see above).
-      cx.store.transactionsInSpace(cx.space, from, to, offset + limit + 1),
-    ).map((row) => changeEnvelope(row, null)),
-    offset,
-    limit,
-  ) as unknown as Json
+  return page
 }
 
 /**
@@ -1243,7 +1197,13 @@ function history(
  *
  * @see rs/anda_cognitive_nexus/src/meta/history.rs — `described`
  */
-function describedTransaction(row: TransactionRow): Json {
+function describedTransaction(cx: MetaContext, row: TransactionRow | null, unavailable: string): Json {
+  if (row === null || row.space !== cx.space) throw errors.transactionUnknown(unavailable)
+  if (row.changes.length > 0) {
+    const visible = visibleTransactions(reader(cx), [row]).next()
+    if (visible.done) throw errors.transactionUnknown(unavailable)
+    row = visible.value
+  }
   return {
     ...(changeEnvelope(row, null) as Record<string, unknown>),
     status: row.status,
@@ -1283,8 +1243,9 @@ function changeEnvelope(row: TransactionRow, element: string | null): Json {
 }
 
 /** A read context, for the META paths that have to resolve an element. */
-function reader(cx: MetaContext): Context {
-  return new Context(cx.store, cx.env, cx.space, cx.authority, cx.auth)
+function reader(cx: MetaContext, asOf: number | null = null): Context {
+  const env = asOf === null ? cx.env : cx.environmentAt(cx.store.schemaVersionAt(cx.space, asOf))
+  return new Context(cx.store, env, cx.space, cx.authority, cx.auth, asOf)
 }
 
 /**
@@ -1301,6 +1262,7 @@ function readContext(cx: MetaContext): KqlContext {
     env: cx.env,
     request: cx.request,
     operation: cx.operation,
+    snapshotToken: cx.snapshotToken,
     authority: cx.authority,
     auth: cx.auth,
     environmentAt: cx.environmentAt,
@@ -1322,24 +1284,23 @@ function readContext(cx: MetaContext): KqlContext {
  * the unrestricted case rather than applied uniformly and losing history for
  * everyone.
  */
-function visibleChanges<T extends { changes: readonly ChangeEntry[]; result?: Json }>(
-  cx: MetaContext,
-  rows: readonly T[],
-): T[] {
-  if (cx.authority.readsWholeSpace(cx.auth)) return [...rows]
-  const context = reader(cx)
-  return rows
-    .map((row) => ({
-      ...row,
-      changes: row.changes.filter((change) => {
-        const id = tryParseElementId(change.id)
-        const element=id===null ? null : context.load(id,false)
-        return element!==null && cx.authority.mayRead(element,cx.auth)?.content===true
-      }),
-    }))
-    // A transaction whose every change is hidden is one this caller has no
-    // business knowing happened.
-    .filter((row) => row.changes.length > 0 || isJsonMap(row.result) && (Array.isArray(row.result.control_changes) && row.result.control_changes.length>0 || row.result.schema_environment_version!==undefined))
+function* visibleTransactions(context: Context, rows: Iterable<TransactionRow>): IterableIterator<TransactionRow> {
+  if (context.readsWholeSpace()) {
+    yield* rows
+    return
+  }
+  for (const row of rows) {
+    const changes = row.changes.flatMap(change => {
+      const id = tryParseElementId(change.id)
+      const element = id === null ? null : context.load(id, false)
+      const access = element && context.authority.mayRead(element, context.auth)
+      return access?.content ? [redactChange(change, access.constraints.fields)] : []
+    })
+    const controls = isJsonMap(row.result) && (
+      (Array.isArray(row.result.control_changes) && row.result.control_changes.length > 0) ||
+      row.result.schema_environment_version !== undefined)
+    if (changes.length || controls) yield { ...row, changes }
+  }
 }
 
 function changes(
@@ -1347,21 +1308,19 @@ function changes(
   cx: MetaContext,
   b: ReadBindings,
 ): Json {
-  const after =
-    'Since' in command
-      ? Number(scalarValue(command.Since.cursor, b))
-      : Number(scalarValue(command.AfterSeq.seq, b))
+  let after: number
+  if ('Since' in command) {
+    const value = scalarValue(command.Since.cursor, b)
+    after = typeof value === 'number' ? value
+      : typeof value === 'string' && /^\+?\d+$/.test(value) ? Number(value) : NaN
+    if (!Number.isSafeInteger(after) || after < 0) {
+      throw detailed.cursorInvalid('changes', 'malformed', 'a CHANGES cursor from this engine is a Space sequence coordinate')
+    }
+  } else {
+    after = readCount(command.AfterSeq.seq, b, 'CHANGES AFTER SEQ')
+  }
   const limitScalar = 'Since' in command ? command.Since.limit : command.AfterSeq.limit
   const limit = limitScalar === null ? 100 : readCount(limitScalar, b, 'LIMIT')
-  if (!Number.isInteger(after) || after < 0) {
-    // §87.7: a change cursor is a Space sequence the consumer durably recorded;
-    // anything else is `CursorInvalid` with `family: changes`.
-    throw detailed.cursorInvalid(
-      'changes',
-      'malformed',
-      'a CHANGES cursor from this engine is a Space sequence coordinate',
-    )
-  }
 
   const journal = cx.store.transactionsInSpace(
     cx.space,
@@ -1373,9 +1332,10 @@ function changes(
   // §36.2 makes the envelope the unit of atomicity, so a consumer handed the
   // changes loose cannot tell which of them happened together — and §36.3's
   // deduplication key needs the `tx_id` and `space_id` that flattening drops.
-  const complete=journal.length<=limit
-  journal.length=Math.min(journal.length,limit)
-  const rows = visibleChanges(cx, journal)
+  const governance = cx.store.controlAt(cx.space, 'internal/governance')?.value
+  const floor = isJsonMap(governance) ? Number(governance.coverage_floor ?? 0) : 0
+  const complete = journal.length <= limit && after >= floor
+  journal.length = Math.min(journal.length, limit)
   // The cursor advances to the last coordinate this page *consumed*, not to the
   // last one it could show. They differ for a restricted caller whose authority
   // hides a whole page of transactions: taking the cursor from the visible rows
@@ -1390,9 +1350,13 @@ function changes(
   if (cx.page !== undefined && consumed !== undefined) {
     cx.page.next_cursor = String(consumed)
   }
-  const context=reader(cx)
-  const coverage={through_seq:complete ? cx.store.currentSeq(cx.space) : consumed ?? after,complete,authorization_view:projectionBasis(context,context.projectionPolicy,context.validAt).authorization_view!}
-  return rows.map((row) => ({...(changeEnvelope(row,null) as JsonMap),coverage}))
+  const context = reader(cx)
+  const coverage = {
+    through_seq: complete ? cx.store.currentSeq(cx.space) : consumed ?? after,
+    complete,
+    authorization_view: projectionBasis(context, context.projectionPolicy, context.validAt).authorization_view!,
+  }
+  return Array.from(visibleTransactions(context, journal), row => ({ ...(changeEnvelope(row, null) as JsonMap), coverage }))
 }
 
 // --- SEARCH -----------------------------------------------------------------

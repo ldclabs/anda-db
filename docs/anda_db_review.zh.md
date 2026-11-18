@@ -245,7 +245,7 @@ bash docs/run_anda_db_review_repros.sh --nocapture
   将 “unclaimed/full” 隐含约束转成命名明确的已提交快照、待发布索引变更、checkpoint 结果；统一 B-Tree/BM25 的 bucket manifest 提交及最佳努力回收公共部分。避免过早引入统一大 trait，把 HNSW 的节点/ids/metadata 恢复流程强行装进桶索引协议。验收依据是 B02/B10 和现有故障注入，不仅是编译通过。
 
 - [x] **S04：消除文档与实际契约的矛盾，修复上手依赖版本。**
-  [error.rs](../rs/anda_db/src/error.rs) 及多处注释声称非 Active 句柄拒绝所有操作，但 get/search/query 实际允许读取；[技术文档](anda_db.zh.md#L419) 又明确说明 poisoned 句柄仍可读。由于已有这一明确约定，本报告未把“缺少读取生命周期检查”计入 15 项 bug。应统一说明可读、可写、可恢复状态，以及读取旧句柄可能落后于存储的范围。
+  [error.rs](../rs/anda_db/src/error.rs) 及多处注释声称非 Active 句柄拒绝所有操作，但 get/search/query 实际允许读取；[技术文档](anda_db.zh.md#一致性契约单写入者与取消即中毒) 又明确说明 poisoned 句柄仍可读。由于已有这一明确约定，本报告未把“缺少读取生命周期检查”计入 15 项 bug。应统一说明可读、可写、可恢复状态，以及读取旧句柄可能落后于存储的范围。
   [README.md](../rs/anda_db/README.md) 仍建议 `object_store=0.13`，而 crate 已依赖 0.14；照此接入会产生不同版本的 ObjectStore trait 不兼容，应更新并增加独立消费者编译验证。另外，`reconcile_storage` 仍描述“连续 missing 后停止”的旧恢复启发式，现已是水位有界扫描；清理这些会误导维护者的注释。
 
 ## 建议实施顺序与验收门槛

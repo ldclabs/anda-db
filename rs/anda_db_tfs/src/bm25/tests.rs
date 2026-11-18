@@ -2144,42 +2144,43 @@ async fn test_compact_buckets() {
 /// live here.
 #[tokio::test]
 async fn test_compaction_never_loses_concurrent_inserts() {
-    use std::thread;
-
-    let index = Arc::new(BM25Index::new(
+    let index = BM25Index::new(
         "compact_concurrent_insert".to_string(),
         default_tokenizer(),
         Some(BM25Config {
             bm25: BM25Params::default(),
             bucket_overload_size: 64,
         }),
-    ));
+    );
     // Seed enough tokens that each compaction has real work to do.
     for id in 0..64u64 {
         index.insert(id, &format!("seed{id:04}"), 0).unwrap();
     }
 
-    const WRITES: u64 = 400;
-    let writer_index = index.clone();
-    let writer = thread::spawn(move || {
-        for id in 0..WRITES {
-            writer_index
-                .insert(1_000 + id, &format!("live{id:04}"), 0)
-                .unwrap();
-        }
-    });
-    let mut compactions = 0usize;
-    while !writer.is_finished() {
-        index.compact_buckets();
-        compactions += 1;
+    // Start a compaction alongside each batch. A busy compactor can repeatedly
+    // reacquire the exclusive lock while the writer is waiting for it.
+    const BATCHES: u64 = 8;
+    const BATCH_SIZE: u64 = 50;
+    for batch in 0..BATCHES {
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                for id in batch * BATCH_SIZE..(batch + 1) * BATCH_SIZE {
+                    index
+                        .insert(1_000 + id, &format!("live{id:04}"), 0)
+                        .unwrap();
+                }
+            });
+            start.wait();
+            index.compact_buckets();
+        });
     }
-    writer.join().unwrap();
-    assert!(compactions > 0, "no compaction overlapped the writer");
 
     let mut store = MemStore::default();
     flush_to(&index, &mut store, 1).await;
     let reloaded = load_from(&store).await;
-    let missing: Vec<String> = (0..WRITES)
+    let missing: Vec<String> = (0..BATCHES * BATCH_SIZE)
         .map(|id| format!("live{id:04}"))
         .filter(|token| reloaded.search(token, 1, None).is_empty())
         .collect();

@@ -824,16 +824,17 @@ export class CognitiveNexus {
    * META is read-only by construction, with one exception the language makes
    * explicit: `PREVIEW KML` runs the real dry-run path, which writes nothing.
    */
-  describe(command: string, params: JsonMap = {}): Json {
-    return this.systemSession().describe(command, params)
+  describe(command: string, params: JsonMap = {}, read: ReadOptions = {}): Json {
+    return this.systemSession().describe(command, params, read)
   }
 
   /** Parses and runs one META command, reporting its page cursor. */
   describePage(
     command: string,
     params: JsonMap = {},
+    read: ReadOptions = {},
   ): { result: Json; nextCursor: string | null; truncated: boolean } {
-    return this.systemSession().describePage(command, params)
+    return this.systemSession().describePage(command, params, read)
   }
 
   /**
@@ -1011,8 +1012,8 @@ export class Session {
   }
 
   /** Parses and runs one META command. */
-  describe(command: string, params: JsonMap = {}): Json {
-    return this.describePage(command, params).result
+  describe(command: string, params: JsonMap = {}, read: ReadOptions = {}): Json {
+    return this.describePage(command, params, read).result
   }
 
   /**
@@ -1026,18 +1027,20 @@ export class Session {
   describePage(
     command: string,
     params: JsonMap = {},
+    read: ReadOptions = {},
   ): { result: Json; nextCursor: string | null; truncated: boolean } {
     const parsed: Command = parseKip(command)
     if (!('Meta' in parsed)) {
       throw errors.languageMismatch('this command is not a META command')
     }
-    return this.metaPage(parsed.Meta, params)
+    return this.metaPage(parsed.Meta, params, read)
   }
 
   /** Runs one parsed META command, reporting its page cursor. */
   metaPage(
     meta: MetaCommand,
     params: JsonMap = {},
+    read: ReadOptions = {},
   ): { result: Json; nextCursor: string | null; truncated: boolean } {
     canonicalJson(params)
     const space = this.nexus.space
@@ -1049,6 +1052,7 @@ export class Session {
       space,
       env: this.nexus.environment(space),
       request: params,
+      snapshotToken: read.snapshot_token,
       environmentAt: (version) => this.nexus.environmentAt(space, version),
       authority,
       auth: this.auth,

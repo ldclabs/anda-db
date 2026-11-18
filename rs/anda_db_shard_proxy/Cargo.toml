@@ -32,7 +32,7 @@ hyper-util = { version = "0.1", features = [
   "tokio",
 ] }
 ipnet = "2"
-sqlx = { version = "0.9", features = [
+sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
   "tls-rustls",
   "postgres",

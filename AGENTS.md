@@ -60,7 +60,7 @@ rs/
 └── cf-tokenizer/                 # Stateless Jieba HTTP service; separate workspace
 
 ts/kip-do/                       # Independent TypeScript KIP engine
-py/anda_cognitive_nexus_py/      # Python binding; not a default workspace member
+py/anda_cognitive_nexus_py/      # Python binding pending retirement; optional build
 fixtures/kip-conformance-2.0/    # Shared cross-engine conformance fixtures
 skills/anda-db/                 # Agent-facing API usage guidance
 docs/                          # Technical and maintenance guides
@@ -169,7 +169,7 @@ checks and compilation of changed runnable examples, not unrelated full suites.
 `make lint` runs `cargo fmt` and can change files. For a formatting check
 without edits, use `cargo fmt --all -- --check`.
 
-`make test-all` adds format-compatibility checks and KIP fuzzing to Rust tests.
+Rust workspace tests include the format-compatibility fixtures. `make test-all` adds KIP fuzzing.
 `make test-full` also runs TypeScript checks. Fuzzing requires nightly and
 cargo-fuzz; TypeScript checks require installed dependencies and pnpm. The
 current TypeScript CI uses Node 24 and pnpm 11; see

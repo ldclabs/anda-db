@@ -17,6 +17,15 @@ use anda_db::error::DBError;
 use anda_db_schema::SchemaError;
 use anda_kip::{KipError, KipErrorCode};
 
+/// Only an absent document is an optional lookup miss.
+pub(crate) fn optional_row<T>(row: Result<T, DBError>) -> Result<Option<T>, KipError> {
+    match row {
+        Ok(value) => Ok(Some(value)),
+        Err(DBError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(db_error(err)),
+    }
+}
+
 /// Maps a schema-construction failure.
 ///
 /// The engine derives its own row schemas, so a failure here is the engine

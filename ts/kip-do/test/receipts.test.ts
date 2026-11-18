@@ -33,6 +33,19 @@ async function tenantPost(name: string, body: unknown): Promise<KipResponse> {
 const CREATE = 'CREATE CONCEPT ?c { TYPE "Person" NAME "Alice" SET FIELDS {key: "person:alice"} }'
 
 describe('receipts', () => {
+  it('applies a wire snapshot to HISTORY and refuses it on a live-only META command', async () => {
+    const name = 'meta-read-snapshot'
+    const send = (command: string, read?: { snapshot_token: string }) =>
+      post(name, { kip: '2.0', operations: [{ command }], read })
+    await send(CREATE)
+    const snapshot = (await send('DESCRIBE SNAPSHOT')).results[0]!.result as { snapshot_token: string }
+    const before = (await send('HISTORY SPACE')).results[0]!.result
+    await send('UPDATE "C-1" SET FIELDS {name: "After"}')
+    const read = { snapshot_token: snapshot.snapshot_token }
+    expect((await send('HISTORY SPACE', read)).results[0]!.result).toEqual(before)
+    expect((await send('LIST TYPES', read)).results[0]!.error?.code).toBe('UnsupportedCapability')
+  })
+
   it('verifies a Receipt it issued, and refuses one altered after sealing', async () => {
     const committed = await post('verify', { kip: '2.0', operations: [{ command: CREATE }] })
     const receipt = committed.results[0]?.receipt as unknown as Record<string, unknown>

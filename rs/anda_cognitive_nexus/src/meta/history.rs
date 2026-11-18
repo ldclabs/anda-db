@@ -10,7 +10,7 @@
 //! holds. The difference matters for a follower: a stream that restarted from
 //! the beginning would replay work the caller already did.
 
-use anda_db::query::Filter;
+use anda_db::query::{Filter, RangeQuery};
 use anda_db_schema::Fv;
 use anda_kip::{
     AsOf, ChangeEntry, ChangesCommand, HistoryCommand, Json, KipError, KipErrorCode, Scalar,
@@ -122,7 +122,9 @@ pub fn history(
             }
         }
 
-        let from = bound(cx, from_seq, 0)?;
+        // A replayable no_effect receipt is journalled at zero. Only commits
+        // have a Space sequence and belong in a HISTORY chronology.
+        let from = bound(cx, from_seq, 0)?.max(1);
         let to = bound(cx, to_seq, cx.pinned_seq)?.min(cx.pinned_seq);
         let limit = match limit {
             Some(scalar) => scalar_usize(cx, scalar, "LIMIT")?,
@@ -133,24 +135,37 @@ pub fn history(
             None => 0,
         };
 
-        let mut filters = vec![Box::new(crate::store::eq_field(
-            "space",
-            Fv::Text(cx.space.clone()),
-        ))];
-        if let Some(id) = &element {
-            // The journal records which elements each transaction touched, so an
-            // element's chronology is an index lookup rather than a scan.
-            filters.push(Box::new(crate::store::eq_field(
-                "changed_ids",
-                Fv::Text(id.clone()),
-            )));
-        }
-        let mut rows = journal(cx, Filter::And(filters)).await?;
-        rows.retain(|row| row.seq >= from && row.seq <= to);
-        rows.sort_by_key(|row| row.seq);
-        // Before the total is computed, so a page count cannot report entries the
-        // page itself will not contain (§104).
-        visible_changes(cx, &mut rows).await?;
+        let rows = if from > to {
+            Vec::new()
+        } else if element.is_none() && cx.authority.reads_whole_space(cx.auth) {
+            // One extra commit tells us whether to issue a continuation.
+            cx.store
+                .journal_page(
+                    &cx.space,
+                    from - 1,
+                    to,
+                    offset.saturating_add(limit).saturating_add(1),
+                )
+                .await?
+        } else {
+            let mut filters = vec![
+                Box::new(crate::store::eq_field("space", Fv::Text(cx.space.clone()))),
+                Box::new(Filter::Field((
+                    "seq".into(),
+                    RangeQuery::Between(Fv::U64(from), Fv::U64(to)),
+                ))),
+            ];
+            if let Some(id) = &element {
+                filters.push(Box::new(crate::store::eq_field(
+                    "changed_ids",
+                    Fv::Text(id.clone()),
+                )));
+            }
+            let mut rows = journal(cx, Filter::And(filters)).await?;
+            rows.sort_by_key(|row| row.seq);
+            visible_changes(cx, &mut rows).await?;
+            rows
+        };
 
         let total = rows.len();
         let page: Vec<Json> = rows

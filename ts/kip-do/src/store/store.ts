@@ -966,19 +966,27 @@ export class Store extends RowStore {
     toSeq: number,
     limit: number,
   ): TransactionRow[] {
+    return Array.from(this.transactionHistory(space, fromSeq, toSeq, null, limit))
+  }
+
+  /** Stream a chronology so a page can stop after finding its last visible row. */
+  *transactionHistory(
+    space: string, fromSeq: number, toSeq: number, element: string | null, limit = -1,
+  ): IterableIterator<TransactionRow> {
     // Committed only: a `no_effect` outcome is retained so an idempotent
     // resend can replay it (§34.3), but it took no sequence and is not a
     // state-changing commit, so it is not a Change Envelope (§36.1).
-    return this.all<TransactionRow>(
-      'transactions',
-      `SELECT * FROM transactions
-         WHERE space = ? AND seq >= ? AND seq <= ? AND status = 'committed'
-         ORDER BY seq LIMIT ?`,
-      space,
-      fromSeq,
-      toSeq,
-      limit,
-    )
+    const rows = element === null
+      ? this.sql.exec<SqlRow>(
+          `SELECT * FROM transactions WHERE space = ? AND seq BETWEEN ? AND ?
+             AND status = 'committed' ORDER BY seq LIMIT ?`,
+          space, fromSeq, toSeq, limit)
+      : this.sql.exec<SqlRow>(
+          `SELECT t.* FROM element_versions v JOIN transactions t ON t.tx_id = v.tx_id AND t.space = v.space
+             WHERE v.space = ? AND v.element = ? AND v.seq BETWEEN ? AND ? AND t.status = 'committed'
+             ORDER BY v.seq, v.version LIMIT ?`,
+          space, element, fromSeq, toSeq, limit)
+    for (const row of rows) yield decodeRow<TransactionRow>('transactions', row)
   }
 
   // --- Schema Packages and Environments ----------------------------------

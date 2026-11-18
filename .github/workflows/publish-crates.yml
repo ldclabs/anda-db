@@ -25,14 +25,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t packages < <(
-            cargo metadata --no-deps --format-version 1 |
-              jq -r '
-                .packages[]
-                | select(.publish == null or (.publish | index("crates-io")))
-                | "\(.name)@\(.version)"
-              '
-          )
+          cargo metadata --no-deps --format-version 1 |
+            jq -r '
+              .packages[]
+              | select(.publish == null or (.publish | index("crates-io")))
+              | "\(.name)@\(.version)"
+            ' > "$RUNNER_TEMP/publish-packages"
+          mapfile -t packages < "$RUNNER_TEMP/publish-packages"
 
           publish_args=()
           for package in "${packages[@]}"; do

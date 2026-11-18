@@ -22,10 +22,11 @@ jobs:
       # No rust-cache here: all compilation happens inside `docker build`, so
       # a host-side cargo cache never enters the build context.
       - name: Build the Docker image
+        env:
+          BUILD_TAG: ${{ inputs.build_tag }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd rs/cf-tokenizer
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login --username ${{ github.actor }} --password-stdin ${{ env.REGISTRY }}
-          IMAGE_TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}_amd64:${{ inputs.build_tag }}"
-          LATEST_TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}_amd64:latest"
-          TAGS="-t ${IMAGE_TAG} -t ${LATEST_TAG}"
-          docker build -f ./Dockerfile $TAGS --push .
+          printf '%s' "$REGISTRY_TOKEN" | docker login --username "$GITHUB_ACTOR" --password-stdin "$REGISTRY"
+          image="$REGISTRY/${IMAGE_NAME}_amd64"
+          docker build -t "$image:$BUILD_TAG" -t "$image:latest" --push .

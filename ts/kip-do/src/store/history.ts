@@ -33,7 +33,7 @@
 
 import { sha3_256Text } from '../digest.js'
 import { detailed, errors, type CursorFamily as WireCursorFamily } from '../errors.js'
-import { canonicalJson, type Json, type JsonMap } from '../json.js'
+import { canonicalJson, isJsonMap, type Json, type JsonMap } from '../json.js'
 import { formatElementId, kindOfTag, tagOf, type ElementId, type ElementKind } from '../id.js'
 import { decodeRow, type SqlRow } from './codec.js'
 import {
@@ -133,13 +133,16 @@ export interface PageCursor {
  * The identity of one traversal, for the cursor it issues (§44.8, §88.4).
  *
  * The lowered command with its `cursor` and `limit` slots blanked, plus the
- * parameters those slots did not consume: the same query paged with a
+ * parameters used outside those slots: the same query paged with a
  * different page size continues the same traversal, and the token that
  * continues it is not part of the identity it continues.
  */
 export function traversalOf(command: unknown, request?: JsonMap, operation?: JsonMap): string {
   const consumed = new Set<string>()
   const blanked = blankPaging((command ?? null) as Json, consumed)
+  for (const name of consumed) {
+    if (referencesParameter(blanked, name)) consumed.delete(name)
+  }
   const strip = (params: JsonMap | undefined): Json => {
     if (params === undefined) return null
     const out: JsonMap = {}
@@ -157,25 +160,30 @@ export function traversalOf(command: unknown, request?: JsonMap, operation?: Jso
  * `JSON.stringify` would: an absent member is dropped and an absent array
  * item is `null`.
  */
-function blankPaging(value: Json, consumed: Set<string>): Json {
+function blankPaging(value: Json, consumed: Set<string>, commandBody = true): Json {
   if (Array.isArray(value)) {
-    return value.map((item) => (item === undefined ? null : blankPaging(item, consumed)))
+    return value.map((item) => (item === undefined ? null : blankPaging(item, consumed, false)))
   }
   if (value === null || typeof value !== 'object') return value
   const out: JsonMap = {}
+  // META wraps the body in enum tags such as History/Space.
+  const wrapped = commandBody && Object.keys(value).length === 1
   for (const [key, child] of Object.entries(value)) {
     if (child === undefined) continue
-    if (key === 'cursor' || key === 'limit') {
-      const param =
-        child !== null && typeof child === 'object' && !Array.isArray(child)
-          ? (child as JsonMap).Param
-          : undefined
+    if (commandBody && (key === 'cursor' || key === 'limit')) {
+      const param = isJsonMap(child) ? child.Param : undefined
       if (typeof param === 'string') consumed.add(param)
       continue
     }
-    out[key] = blankPaging(child, consumed)
+    out[key] = blankPaging(child, consumed, wrapped)
   }
   return out
+}
+
+function referencesParameter(value: Json, name: string): boolean {
+  if (Array.isArray(value)) return value.some(child => referencesParameter(child, name))
+  return isJsonMap(value) && (value.Param === name ||
+    Object.values(value).some(child => referencesParameter(child, name)))
 }
 
 /**

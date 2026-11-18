@@ -79,7 +79,9 @@ read on start):
 ## Request routing
 
 The database name is the first path segment after `--path-prefix` and must
-match the backend's naming rules (`[a-z0-9_]{1,64}`). Client-supplied shard
+match the backend's naming rules (`[a-z0-9_]{1,64}`). The proxy forwards the
+original path and query. A backend mounted at the root uses the default
+`--path-prefix /`. A backend address may contain a base path. Client-supplied shard
 headers are ignored; only server-side routing metadata selects a shard.
 
 A request whose path carries no valid database name is answered with `404`
@@ -87,6 +89,8 @@ and never forwarded, not even to `--default-backend-addr`: with the default
 prefix, `POST /` is the backend's root scope (`db.list`, `db.create`, …), and
 a catch-all fallback would expose every database on the shared shard. The
 default backend serves only requests that name a database.
+An assignment reserves its target shard even while that shard has no registered
+backend. Such a request receives `404` until the backend is registered.
 
 Cold lookups are single-flight per name, bounded by
 `ROUTE_RESOLVE_MAX_CONCURRENCY` and `ROUTE_RESOLVE_TIMEOUT`. Positive cache

@@ -491,6 +491,66 @@ describe('governance additions', () => {
 })
 
 describe('cursor refusals', () => {
+  it('binds a shared limit parameter and nested fields named limit to the traversal', async () => {
+    await withNexus('cursor-filter-params', (nexus) => {
+      for (const name of ['Alice', 'Bob']) {
+        nexus.execute('CREATE CONCEPT ?c {TYPE "Person" NAME :name SET ATTRIBUTES {limit: 1}}', { name })
+      }
+      const history = 'HISTORY SPACE FROM SEQ :n LIMIT :n'
+      const page = nexus.describePage(history, { n: 1 })
+      expect(page.nextCursor).not.toBeNull()
+      expect(refused(() =>
+        nexus.describe(history + ' CURSOR :cursor', { n: 2, cursor: page.nextCursor }),
+      ).code).toBe('CursorMismatch')
+
+      const first = nexus.queryPage('FIND(?c.name) WHERE { ?c CONCEPT {attributes: {limit: 1}} } LIMIT 1')
+      expect(first.nextCursor).not.toBeNull()
+      expect(refused(() => nexus.query(
+        'FIND(?c.name) WHERE { ?c CONCEPT {attributes: {limit: 2}} } LIMIT 1 CURSOR :cursor',
+        { cursor: first.nextCursor },
+      )).code).toBe('CursorMismatch')
+    })
+  })
+
+  it('reads a change sequence as a count and a change cursor as an issued sequence', async () => {
+    await withNexus('change-coordinates', (nexus) => {
+      nexus.execute('CREATE CONCEPT ?c { TYPE "Person" NAME "Alice" }')
+      const first = nexus.describePage('CHANGES AFTER SEQ 0 LIMIT 1')
+      expect(first.nextCursor).not.toBeNull()
+      const resumed = nexus.describe('CHANGES SINCE :value', { value: first.nextCursor })
+      expect(resumed).toEqual(nexus.describe('CHANGES AFTER SEQ :value', { value: Number(first.nextCursor) }))
+      for (const value of [null, false, '', ' 0 ', []]) {
+        expect(refused(() => nexus.describe('CHANGES SINCE :value', { value })).code).toBe('CursorInvalid')
+        expect(refused(() => nexus.describe('CHANGES AFTER SEQ :value', { value })).code).toBe('TypeMismatch')
+      }
+      expect(refused(() => nexus.describe('CHANGES AFTER SEQ :value', { value: '0' })).code).toBe('TypeMismatch')
+    })
+  })
+
+  it('pins a history continuation and expires a live catalog continuation after a write', async () => {
+    await withNexus('meta-page-snapshot', (nexus) => {
+      nexus.execute('CREATE CONCEPT ?c { TYPE "Person" NAME "Alice" }')
+      nexus.execute('UPDATE "C-1" SET FIELDS {name: "Alicia"}')
+      const queries = ['HISTORY SPACE', 'HISTORY ELEMENT "C-1"']
+      const snapshot = nexus.describe('DESCRIBE SNAPSHOT') as { snapshot_token: string }
+      const read = { snapshot_token: snapshot.snapshot_token }
+      const pages = queries.map(query => ({
+        query, rows: nexus.describe(query) as { tx_id: string }[],
+        cursor: nexus.describePage(query + ' LIMIT 1').nextCursor,
+      }))
+      const list = nexus.describePage('LIST TYPES LIMIT 1')
+      nexus.execute('UPDATE "C-1" SET FIELDS {name: "Al"}')
+      for (const { query, rows, cursor } of pages) {
+        expect(nexus.describe(query, {}, read)).toEqual(rows)
+        expect(cursor).not.toBeNull()
+        const rest = nexus.describePage(query + ' LIMIT 10 CURSOR :cursor', { cursor }, read)
+        expect((rest.result as { tx_id: string }[]).map(r => r.tx_id)).toEqual(rows.slice(1).map(r => r.tx_id))
+        expect(rest.nextCursor).toBeNull()
+      }
+      expect(refused(() => nexus.describe('LIST TYPES LIMIT 1 CURSOR :cursor', { cursor: list.nextCursor })).code).toBe('CursorExpired')
+    })
+  })
+
   it('names the family and the reason on a malformed cursor', async () => {
     await withNexus('cursors', (nexus) => {
       nexus.execute('CREATE CONCEPT ?c { TYPE "Person" NAME "Alice" }')

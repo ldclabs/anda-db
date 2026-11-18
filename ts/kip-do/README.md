@@ -105,6 +105,11 @@ then. A caller holding a wall-clock time gets its coordinate from
 resolve through the Schema Environment that was in force at the coordinate
 rather than today's.
 
+`describe` and `describePage` accept `{ snapshot_token }` as their third
+argument for `HISTORY SPACE` and `HISTORY ELEMENT`. A history cursor pins the
+first page's coordinate across later writes. A `LIST` cursor expires after the
+Space advances.
+
 Recording repair (`Session.repairRecording`, §57.8) and the exposure log
 (`Session.recordExposures` / `readExposures`, §66.8) are built, as in the Rust
 engine: a misrecording is invalidated against its exact source and never written

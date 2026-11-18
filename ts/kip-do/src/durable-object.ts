@@ -283,7 +283,7 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
             : { next_cursor: answer.nextCursor }),
         }
       }
-      const answer = session.metaPage(parsed.Meta, params)
+      const answer = session.metaPage(parsed.Meta, params, read)
       return {
         status: 'succeeded',
         result: answer.result,

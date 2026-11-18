@@ -96,6 +96,9 @@ pub fn validate_backend_addr(addr: &str) -> Result<(), String> {
     if uri.authority().is_none() {
         return Err(format!("backend_addr {addr:?} must include a host"));
     }
+    if uri.query().is_some() || addr.contains('#') {
+        return Err("backend_addr must be an HTTP base URL without a query or fragment".into());
+    }
     Ok(())
 }
 
@@ -120,10 +123,14 @@ pub async fn proxy_handler(
     let route = match state.db_name_extractor.extract(req.uri(), req.headers()) {
         (Some(id), _) => state.store.resolve_by_shard(id).await,
         (_, Some(name)) => {
-            let resolved = match resolve_with_limits(
+            match resolve_with_limits(
                 &state.route_resolve_semaphore,
                 state.route_resolve_timeout,
-                || state.store.resolve(&name),
+                || {
+                    state
+                        .store
+                        .resolve_or_default(&name, state.default_backend.as_ref())
+                },
             )
             .await
             {
@@ -143,15 +150,7 @@ pub async fn proxy_handler(
                     log::error!("failed to resolve route for {name:?}: {err}");
                     return Err((StatusCode::SERVICE_UNAVAILABLE, "routing store unavailable"));
                 }
-            };
-            // A named database with no assignment (or whose shard has no
-            // registered backend) may still be served by the default backend.
-            resolved.or_else(|| {
-                state.default_backend.clone().map(|route| ResolvedRoute {
-                    db_name: Some(name),
-                    ..route
-                })
-            })
+            }
         }
         (None, None) => {
             return Err((
@@ -447,10 +446,13 @@ mod tests {
         let store = ShardStore::for_tests();
         // Cached "not assigned" so `resolve` answers without PostgreSQL.
         store.seed_missing_db("mydb").await;
+        store.seed_db_shard("assigned", 4).await;
         let state = test_state(store, Some(&backend.addr));
 
         let resp = proxy_request(&state, "/mydb/query").await;
         assert_eq!(resp.status(), StatusCode::OK);
+        let missing_shard = proxy_request(&state, "/assigned/query").await;
+        assert_eq!(missing_shard.status(), StatusCode::NOT_FOUND);
         assert_eq!(backend.hits.load(Ordering::SeqCst), 1);
     }
 
@@ -647,6 +649,9 @@ mod tests {
     fn validate_backend_addr_accepts_http_and_rejects_others() {
         assert!(validate_backend_addr("http://10.0.0.12:8080").is_ok());
         assert!(validate_backend_addr("http://db.internal").is_ok());
+        assert!(validate_backend_addr("http://db.internal/base/").is_ok());
+        assert!(validate_backend_addr("http://db.internal/base?version=1").is_err());
+        assert!(validate_backend_addr("http://db.internal/base#part").is_err());
         assert!(validate_backend_addr("https://db.internal").is_err());
         assert!(validate_backend_addr("db.internal:8080").is_err());
         assert!(validate_backend_addr("not a uri").is_err());

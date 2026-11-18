@@ -1383,6 +1383,44 @@ describe('the read path', () => {
     )
   })
 
+  it('continues a history page across intervening transactions outside the reader scope', async () => {
+    await withReader('history-visible-pages',
+      { actions: ['read', 'read_history'], scope: { elements: ['C-1'] } },
+      (nexus, session) => {
+        const from = nexus.store.currentSeq(nexus.space) + 1
+        nexus.execute('UPDATE "C-1" SET FIELDS {name: "First"}')
+        nexus.execute('CREATE CONCEPT ?c { TYPE "Person" NAME "Bob" }')
+        nexus.execute('UPDATE "C-1" SET FIELDS {name: "Last"}')
+        const command = 'HISTORY SPACE FROM SEQ :from LIMIT 1'
+        const first = session.describePage(command, { from })
+        expect(first.result).toHaveLength(1)
+        expect(first.nextCursor).not.toBeNull()
+        const last = session.describePage(command + ' CURSOR :cursor', { from, cursor: first.nextCursor })
+        expect((last.result as { space_seq: number }[]).map(row => row.space_seq)).toEqual([from + 2])
+        expect(last.nextCursor).toBeNull()
+      })
+  })
+
+  it('uses the same field mask on history, changes and transaction receipts', async () => {
+    await withReader('history-fields',
+      { actions: ['read', 'read_history'], scope: { elements: ['C-1'] }, constraints: { fields: ['name'] } },
+      (nexus, session) => {
+        const before = nexus.store.currentSeq(nexus.space)
+        const write = nexus.execute(`MUTATE {
+          UPDATE "C-1" SET FIELDS {name: "Alicia"}
+          UPDATE "C-1" SET ATTRIBUTES {display_name: "A. Example"}
+        }`)
+        const page = session.describe('HISTORY SPACE FROM SEQ :seq', {seq: before + 1})
+        const changes = session.describe('CHANGES AFTER SEQ :seq', {seq: before})
+        const receipt = session.describe('DESCRIBE TRANSACTION :id', {id: write.tx_id})
+        for (const answer of [page, changes, [receipt]]) {
+          expect(answer).toMatchObject([{changes: [{id: 'C-1', touched: ['fields.name']}]}])
+          const [row] = answer as {changes: Record<string, unknown>[]}[]
+          expect(row!.changes[0]).not.toHaveProperty('planes')
+        }
+      })
+  })
+
   it('advances the change cursor past a window it may not see', async () => {
     await withReader(
       'changes-cursor',

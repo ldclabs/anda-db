@@ -59,9 +59,6 @@ full = ["object_store/fs"]
 name = "db_demo"
 required-features = ["full"]
 
-[lib]
-doctest = false
-
 [[bench]]
 name = "core_workloads"
 harness = false

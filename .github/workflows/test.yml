@@ -9,7 +9,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dfinity/setup-dfx@main
       - name: Run clippy
         run: |
           cargo clippy --verbose --all-targets --all-features
@@ -80,7 +79,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dfinity/setup-dfx@main
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Collect coverage
         run: |

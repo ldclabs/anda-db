@@ -34,6 +34,25 @@ const SETUP = `MUTATE {
 }`
 
 describe('KQL', () => {
+  it('uses the same scalar order for sorting, filtering and extrema', async () => {
+    await withNexus('scalar-order', (nexus) => {
+      for (const value of ['龍', '🧠', 'Ａ']) {
+        nexus.execute('CREATE CONCEPT ?c { TYPE "Person" NAME :name }', { name: value })
+      }
+      const clause = 'WHERE { ?c CONCEPT {type: "Person"} FILTER(?c.name >= :start) }'
+      const params = { start: '龍' }
+      expect(nexus.query('FIND(?c.name) ' + clause + ' ORDER BY ?c.name', params)).toEqual(['龍', 'Ａ', '🧠'])
+      expect(nexus.query('FIND(MIN(?c.name), MAX(?c.name)) ' + clause, params)).toEqual([['龍', '🧠']])
+      expect(nexus.query('FIND(?c.name) WHERE { ?c CONCEPT {} FILTER(?c.name > :start) }', { start: 'Ａ' })).toEqual(['🧠'])
+      expect(() => nexus.query('FIND(?c.name) WHERE { ?c CONCEPT {} } ORDER BY ?c')).toThrow(/scalar/i)
+      for (const value of ['two', 2, false]) {
+        nexus.execute('CREATE CONCEPT ?c { TYPE "Person" SET ATTRIBUTES {rank: :value} }', { value })
+      }
+      const mixed = 'FIND(?c.attributes.rank) WHERE { ?c CONCEPT {} FILTER(!IS_NULL(?c.attributes.rank)) } ORDER BY ?c.attributes.rank'
+      expect(nexus.query(mixed)).toEqual([false, 2, 'two'])
+    })
+  })
+
   it('finds by type', async () => {
     await withNexus('by-type', (nexus) => {
       expect(

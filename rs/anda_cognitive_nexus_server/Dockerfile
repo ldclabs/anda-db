@@ -6,7 +6,6 @@ RUN apt-get update \
 
 WORKDIR /build
 COPY rs ./rs
-COPY py ./py
 COPY Cargo.toml ./
 COPY rs/anda_cognitive_nexus_server/Cargo.lock ./Cargo.lock
 RUN cargo build --locked --release -p anda_cognitive_nexus_server

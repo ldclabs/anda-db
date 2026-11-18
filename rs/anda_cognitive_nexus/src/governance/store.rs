@@ -31,7 +31,7 @@ use serde::Serialize;
 use std::sync::Arc;
 
 use super::rows::*;
-use crate::error::{db_error, reopen_error, schema_error};
+use crate::error::{db_error, optional_row, reopen_error, schema_error};
 use crate::store::rows::SpaceRow;
 use crate::store::{Slot, eq_field, eq_fields, full_row_fields};
 use crate::time;
@@ -656,12 +656,8 @@ impl GovernanceStore {
         actor: &str,
     ) -> impl Future<Output = Result<(), KipError>> + Send {
         Box::pin(async move {
-            let mut row: ActorBindingRow = self
-                .bindings
-                .get()
-                .get_as(id)
-                .await
-                .map_err(|_| KipError::not_found_or_not_visible("no such ActorBinding"))?;
+            let mut row: ActorBindingRow = optional_row(self.bindings.get().get_as(id).await)?
+                .ok_or_else(|| KipError::not_found_or_not_visible("no such ActorBinding"))?;
             row.status = status::REVOKED.to_string();
             row.updated_at = time::now();
             row.revoked_at = row.updated_at.clone();
@@ -756,12 +752,10 @@ impl GovernanceStore {
         actor: &str,
     ) -> impl Future<Output = Result<(), KipError>> + Send {
         Box::pin(async move {
-            let mut row: GrantRow = self
-                .grants
-                .get()
-                .get_as(id)
-                .await
-                .map_err(|_| KipError::not_found_or_not_visible("no such Grant"))?;
+            let mut row = self
+                .grant(id)
+                .await?
+                .ok_or_else(|| KipError::not_found_or_not_visible("no such Grant"))?;
             row.status = status::REVOKED.to_string();
             row.updated_at = time::now();
             row.revoked_at = row.updated_at.clone();
@@ -1003,12 +997,10 @@ impl GovernanceStore {
         actor: &str,
     ) -> impl Future<Output = Result<(), KipError>> + Send {
         Box::pin(async move {
-            let mut row: DelegationRow = self
-                .delegations
-                .get()
-                .get_as(id)
-                .await
-                .map_err(|_| KipError::not_found_or_not_visible("no such Delegation"))?;
+            let mut row = self
+                .delegation(id)
+                .await?
+                .ok_or_else(|| KipError::not_found_or_not_visible("no such Delegation"))?;
             row.status = status::REVOKED.to_string();
             row.updated_at = time::now();
             row.revoked_at = row.updated_at.clone();
@@ -1029,12 +1021,12 @@ impl GovernanceStore {
 
     /// Looks a Delegation up by row id.
     pub async fn delegation(&self, id: u64) -> Result<Option<DelegationRow>, KipError> {
-        Ok(self.delegations.get().get_as(id).await.ok())
+        optional_row(self.delegations.get().get_as(id).await)
     }
 
     /// Looks a Grant up by row id.
     pub async fn grant(&self, id: u64) -> Result<Option<GrantRow>, KipError> {
-        Ok(self.grants.get().get_as(id).await.ok())
+        optional_row(self.grants.get().get_as(id).await)
     }
 
     /// The active Delegations naming a Principal as delegate in a Space.
@@ -1218,12 +1210,10 @@ impl GovernanceStore {
         note: &str,
     ) -> impl Future<Output = Result<ApprovalRow, KipError>> + Send {
         Box::pin(async move {
-            let mut row: ApprovalRow = self
-                .approvals
-                .get()
-                .get_as(id)
-                .await
-                .map_err(|_| KipError::not_found_or_not_visible("no such Approval"))?;
+            let mut row = self
+                .find_approval(id)
+                .await?
+                .ok_or_else(|| KipError::not_found_or_not_visible("no such Approval"))?;
             if row.status != "pending" {
                 return Err(KipError::requires_approval(format!(
                     "approval {} is {}, not pending",
@@ -1324,7 +1314,7 @@ impl GovernanceStore {
 
     /// Looks an Approval up by row id.
     pub async fn find_approval(&self, id: u64) -> Result<Option<ApprovalRow>, KipError> {
-        Ok(self.approvals.get().get_as(id).await.ok())
+        optional_row(self.approvals.get().get_as(id).await)
     }
 
     // -----------------------------------------------------------------------

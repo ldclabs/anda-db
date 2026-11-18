@@ -401,6 +401,45 @@ async fn run_with(nexus: &CognitiveNexus, command: &str, params: Json) -> anda_k
 }
 
 #[tokio::test]
+async fn a_cursor_keeps_filter_parameters_and_user_fields_named_limit() {
+    let nexus = fresh("cursor_filter_params").await;
+    for name in ["Alice", "Bob"] {
+        let created = run_with(
+            &nexus,
+            r#"CREATE CONCEPT ?c {TYPE "Person" NAME :name SET ATTRIBUTES {limit: 1}}"#,
+            json!({"name": name}),
+        )
+        .await;
+        assert_eq!(created.status, TopLevelStatus::Succeeded, "{created:?}");
+    }
+    let history = "HISTORY SPACE FROM SEQ :n LIMIT :n";
+    let cursor = run_with(&nexus, history, json!({"n": 1}))
+        .await
+        .next_cursor
+        .unwrap();
+    let changed = run_with(
+        &nexus,
+        &format!("{history} CURSOR :cursor"),
+        json!({"n": 2, "cursor": cursor}),
+    )
+    .await;
+    assert_eq!(changed.error.unwrap().code, "CursorMismatch");
+
+    let first = run(
+        &nexus,
+        "FIND(?c.name) WHERE { ?c CONCEPT {attributes: {limit: 1}} } LIMIT 1",
+    )
+    .await;
+    let changed = run_with(
+        &nexus,
+        "FIND(?c.name) WHERE { ?c CONCEPT {attributes: {limit: 2}} } LIMIT 1 CURSOR :cursor",
+        json!({"cursor": first.next_cursor.unwrap()}),
+    )
+    .await;
+    assert_eq!(changed.error.unwrap().code, "CursorMismatch");
+}
+
+#[tokio::test]
 async fn verify_receipt_recomputes_the_digest_and_attests_the_journal() {
     // §69.1 / §33.2: intact is one question, "did this runtime commit it" is
     // another, and the answer says which it is answering.
@@ -529,6 +568,32 @@ async fn search_hits_carry_a_snippet_of_the_matched_text() {
     let snippet = hit["snippet"].as_str().expect("a snippet");
     assert!(snippet.contains("Anderson"), "{snippet}");
     assert!(snippet.chars().count() <= 200);
+}
+
+#[tokio::test]
+async fn a_keyed_no_effect_can_be_looked_up_without_becoming_a_history_transition() {
+    let nexus = seeded("history_no_effect").await;
+    let before = ok(&nexus, "HISTORY SPACE").await;
+    let request = Request::from_value(json!({
+        "kip": "2.0", "execution": {"mode": "independent", "idempotency_key": "merge-retry"},
+        "operations": [{"command": r#"MERGE CONCEPT "C-1" INTO "C-1""#}]
+    }))
+    .unwrap();
+    let parsed = request.operations[0].parse().unwrap();
+    let response = nexus
+        .execute(parsed, &request, &request.operations[0])
+        .await;
+    assert_eq!(
+        response.results[0].status,
+        anda_kip::OperationStatus::NoEffect
+    );
+    let receipt = ok(
+        &nexus,
+        r#"DESCRIBE TRANSACTION BY IDEMPOTENCY KEY "merge-retry""#,
+    )
+    .await;
+    assert_eq!(receipt["status"], "no_effect");
+    assert_eq!(ok(&nexus, "HISTORY SPACE").await, before);
 }
 
 #[tokio::test]

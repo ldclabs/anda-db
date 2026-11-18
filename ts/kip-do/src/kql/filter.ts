@@ -13,7 +13,7 @@
  */
 
 import { errors } from '../errors.js'
-import { isJsonMap, jsonEquals, type Json } from '../json.js'
+import { compareCodePoints, isJsonMap, jsonEquals, type Json } from '../json.js'
 import type {
   ComparisonOperator,
   FilterExpression,
@@ -132,7 +132,7 @@ function compare(left: Json, operator: ComparisonOperator, right: Json): Truth {
     return order(left - right, operator)
   }
   if (typeof left === 'string' && typeof right === 'string') {
-    return order(left < right ? -1 : left > right ? 1 : 0, operator)
+    return order(compareCodePoints(left, right), operator)
   }
   if (typeof left === 'boolean' && typeof right === 'boolean') return order(Number(left) - Number(right), operator)
   throw errors.typeMismatch('ordering requires comparable scalar inputs')

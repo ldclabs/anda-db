@@ -484,8 +484,19 @@ impl ShardStore {
     /// has no backend) and `Err` when PostgreSQL could not be queried, so the
     /// proxy can answer 404 and 503 respectively.
     pub async fn resolve(&self, db_name: &str) -> Result<Option<ResolvedRoute>, sqlx::Error> {
+        self.resolve_or_default(db_name, None).await
+    }
+
+    pub(crate) async fn resolve_or_default(
+        &self,
+        db_name: &str,
+        default: Option<&ResolvedRoute>,
+    ) -> Result<Option<ResolvedRoute>, sqlx::Error> {
         let Some(shard_id) = self.lookup_db_shard(db_name).await? else {
-            return Ok(None);
+            return Ok(default.map(|route| ResolvedRoute {
+                db_name: Some(db_name.to_string()),
+                ..route.clone()
+            }));
         };
         let Some(backend) = self.backend(shard_id) else {
             return Ok(None);
@@ -499,8 +510,7 @@ impl ShardStore {
 
     /// Resolve routing information directly from a shard identifier.
     ///
-    /// This path is used when the client already knows the target shard and
-    /// sends `Shard-ID` or `X-Shard` instead of a database name.
+    /// Used by management operations and extractors that supply a trusted shard ID.
     pub async fn resolve_by_shard(&self, shard_id: u32) -> Option<ResolvedRoute> {
         let backend = self.backend(shard_id)?;
         Some(ResolvedRoute {

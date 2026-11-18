@@ -34,6 +34,7 @@
  */
 
 import type { JsonMap } from '../json.js'
+import type { ChangeEntry } from '../store/rows.js'
 import type { AuthorityConstraints } from './rows.js'
 
 /**
@@ -44,6 +45,19 @@ import type { AuthorityConstraints } from './rows.js'
  * means "name, of a thing you can name back".
  */
 const ALWAYS_VISIBLE = ['id', 'kind', 'space_id']
+
+/** Apply the same field mask to a journal entry as to a live element view. */
+export function redactChange(change: ChangeEntry, fields: readonly string[]): ChangeEntry {
+  if (fields.length === 0) return change
+  const visible = { ...change }
+  if (change.touched) {
+    visible.touched = change.touched.filter(path => fields.includes(path.replace(/^fields\./, '').split('.')[0]!))
+  }
+  delete visible.refs
+  delete visible.planes
+  delete visible.state
+  return visible
+}
 
 /**
  * Narrows a rendered element view to what this decision permits.

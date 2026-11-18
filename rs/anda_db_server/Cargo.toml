@@ -35,7 +35,6 @@ tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
-anda_db = { version = "0.14", path = "../anda_db", features = ["full"] }
 async-trait = { workspace = true }
 http-body-util = { version = "0.1", features = ["channel"] }
 serde_bytes = { workspace = true }

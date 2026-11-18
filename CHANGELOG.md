@@ -4,6 +4,18 @@ All notable changes to this workspace are documented in this file.
 
 ## [Unreleased]
 
+- Rust Nexus propagates storage read failures to callers and keeps idempotent
+  no-effect receipts out of transaction history.
+- The TypeScript engine paginates history after applying visibility, honors
+  history snapshots, and applies field masks to change details. Query sorting
+  and `MIN`/`MAX` use Unicode code point order across both engines.
+- Both engines bind page cursors to filters that reuse a page-size parameter
+  or match fields named `limit` or `cursor`. Restart these traversals if a
+  cursor issued before the upgrade returns `CursorMismatch`.
+- The shard proxy returns `404` when an assigned shard has no registered
+  backend. Unassigned databases may still use the configured default backend.
+- The Python binding is slated for retirement. Its source and build
+  instructions remain available. Python applications can use the Nexus HTTP API.
 - Synced KIP 2.0 through `f63848e`. Rust hosts can pair
   `KIP_VOCABULARY_CARD` with the Recall or Formation card. The Recall card
   includes a paginated query for claims about an entity in either direction.

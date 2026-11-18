@@ -27,7 +27,7 @@ the parsers disagree.
 | `parse_batch(inputs_json)`     | an array of `parse` envelopes for a JSON array of commands                              |
 | `parser_version()`             | the grammar version this module was built from                                          |
 | `error_catalog()`              | the Core Error Registry from `KipErrorCode::ALL`, the source of `kip-do`'s generated table |
-| `parse_to_command_type(input)` | a parse and re-serialization round trip, for AST structure checks                       |
+| `parse_to_command_type(input)` | the command family (`KQL`, `KML` or `META`), or a JSON error envelope                 |
 
 ## Building
 

@@ -12,7 +12,7 @@ import { projectionPolicyAt } from '../control.js'
 import { parseElementId } from '../id.js'
 import { detailed, errors } from '../errors.js'
 import type { AuthContext, EffectiveAuthority } from '../governance/index.js'
-import { canonicalJson, type Json, type JsonMap } from '../json.js'
+import { canonicalJson, compareCodePoints, type Json, type JsonMap } from '../json.js'
 import type {
   AsOf,
   AggregationFunction,
@@ -588,7 +588,7 @@ function reduce(func: AggregationFunction, values: readonly Json[]): Json {
     case 'Count':
       // COUNT over nothing is zero, and zero is not a falsehood: it is the
       // honest answer to "how many", not a claim that nothing exists.
-      return values.filter((value) => value !== null).length
+      return values.length // Aggregate inputs have already been filtered for null.
     case 'Sum':
     case 'Avg': {
       if (values.length === 0) return null
@@ -601,10 +601,16 @@ function reduce(func: AggregationFunction, values: readonly Json[]): Json {
     case 'Min':
     case 'Max': {
       if (values.length === 0) return null
-      const type = typeof values[0]
-      if (!['number', 'string', 'boolean'].includes(type) || values.some((value) => typeof value !== type)) throw errors.typeMismatch(`${func.toUpperCase()} requires mutually comparable scalar inputs`)
-      const sorted = [...values].sort(compareValues)
-      return (func === 'Min' ? sorted[0] : sorted[sorted.length - 1]) ?? null
+      let best: Json = values[0]!
+      const type = typeof best
+      if (!['number', 'string', 'boolean'].includes(type) || values.some(value => typeof value !== type)) {
+        throw errors.typeMismatch(`${func.toUpperCase()} requires mutually comparable scalar inputs`)
+      }
+      for (const value of values) {
+        const order = compareValues(value, best)
+        if (func === 'Min' ? order < 0 : order > 0) best = value
+      }
+      return best
     }
   }
 }
@@ -628,7 +634,13 @@ function sort(
   // Each sort key is read once per solution, not twice per comparison.
   const keyed = solutions.map((solution) => ({
     solution,
-    keys: orderBy.map((item) => readVariable(cx, solution, item.variable.var, item.variable.path)),
+    keys: orderBy.map((item) => {
+      const value = readVariable(cx, solution, item.variable.var, item.variable.path)
+      if (value !== null && typeof value === 'object') {
+        throw errors.typeMismatch('ORDER BY requires comparable scalar values; use an Element field path')
+      }
+      return value
+    }),
   }))
   keyed.sort((a, b) => {
     for (let i = 0; i < orderBy.length; i++) {
@@ -656,20 +668,26 @@ function nullOrder(left: Json, right: Json): number | null {
   return leftNull ? 1 : -1
 }
 
-/** A total order over comparable values; unlike types fall back to their text. */
+/** Scalar order shared with the Rust engine. Null placement is direction-independent. */
 function compareValues(left: Json, right: Json): number {
   if (typeof left === 'number' && typeof right === 'number') {
     return left === right ? 0 : left < right ? -1 : 1
   }
   if (typeof left === 'string' && typeof right === 'string') {
-    return left === right ? 0 : left < right ? -1 : 1
+    return compareCodePoints(left, right)
   }
   if (typeof left === 'boolean' && typeof right === 'boolean') {
     return left === right ? 0 : left ? 1 : -1
   }
-  const a = JSON.stringify(left)
-  const b = JSON.stringify(right)
-  return a === b ? 0 : a < b ? -1 : 1
+  return typeRank(left) - typeRank(right)
+}
+
+function typeRank(value: Json): number {
+  if (typeof value === 'boolean') return 0
+  if (typeof value === 'number') return 1
+  if (typeof value === 'string') return 2
+  if (Array.isArray(value)) return 3
+  return value === null ? 5 : 4
 }
 
 /**

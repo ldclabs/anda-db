@@ -265,7 +265,7 @@ impl<'a> Context<'a> {
             // Current discovery governs the reference, even for a historical
             // Assertion. Admission leaves it null until this check succeeds.
             let repair = match reference.parse::<ElementId>() {
-                Ok(id) if id.kind == ElementKind::Activity => self.store.get_element(id).await.ok(),
+                Ok(id) if id.kind == ElementKind::Activity => self.store.find_element(id).await?,
                 _ => None,
             };
             let discoverable = repair.as_ref().is_some_and(|row| {
@@ -390,7 +390,7 @@ impl<'a> Context<'a> {
         }
         let row = match self.as_of {
             Some(seq) => self.store.element_at(&self.space, id, seq).await?,
-            None => self.store.get_element(id).await.ok(),
+            None => self.store.find_element(id).await?,
         };
         let readable = row.as_ref().is_some_and(|row| {
             self.authority
@@ -416,7 +416,7 @@ impl<'a> Context<'a> {
         }
         let element = match self.as_of {
             Some(seq) => self.store.element_at(&self.space, id, seq).await?,
-            None => self.store.get_element(id).await.ok(),
+            None => self.store.find_element(id).await?,
         };
         let element = self.admit(element);
         self.loaded.insert(id, element.clone());
@@ -682,7 +682,7 @@ impl<'a> Context<'a> {
                 .map(|id| async move {
                     let row = match coordinate {
                         Some(seq) => store.element_at(space, id, seq).await?,
-                        None => store.get_element(id).await.ok(),
+                        None => store.find_element(id).await?,
                     };
                     Ok::<_, KipError>((id, row))
                 })

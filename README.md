@@ -147,7 +147,7 @@ abstraction, [`anda_object_store`](rs/anda_object_store) adds:
 | [`rs/anda_kip_wasm`](rs/anda_kip_wasm)                           | WASM build of the Rust parser, the test oracle for `kip-do`; own workspace | not published |
 | [`rs/cf-tokenizer`](rs/cf-tokenizer)                             | Stateless Jieba tokenizer service for Cloudflare Containers; own workspace | Docker     |
 | [`ts/kip-do`](ts/kip-do)                                         | Independent TypeScript KIP engine on Cloudflare Durable Objects         | npm          |
-| [`py/anda_cognitive_nexus_py`](py/anda_cognitive_nexus_py)       | Python binding for the Rust Nexus; not a default workspace member       | source       |
+| [`py/anda_cognitive_nexus_py`](py/anda_cognitive_nexus_py)       | Python binding for the Rust Nexus (planned retirement)                 | source       |
 | [`fixtures/kip-conformance-2.0`](fixtures/kip-conformance-2.0)   | Vendored KIP engine suite that both engines run                         | —            |
 | [`skills/anda-db`](skills/anda-db)                               | Agent-facing usage guide and API references                             | —            |
 | [`docs`](docs)                                                   | Technical, maintenance and benchmark documents                          | —            |
@@ -381,10 +381,10 @@ not include `rs/anda_kip_wasm`, `rs/cf-tokenizer` (separate workspaces),
 | Formatting and Clippy (rewrites files)       | `make lint`                                                        |
 | Formatting check only                        | `cargo fmt --all -- --check`                                       |
 
-`make test-all` adds format-compatibility checks and KIP fuzzing (nightly and
-`cargo-fuzz`); `make test-full` also runs the TypeScript checks. The Python
-binding is tested with `make test-py` after enabling its workspace member; see
-its [README](py/anda_cognitive_nexus_py/README.md).
+The workspace tests include the format-compatibility fixtures. `make test-all`
+adds KIP fuzzing (nightly and `cargo-fuzz`). `make test-full` also runs the
+TypeScript checks. To run `make test-py`, enable the optional Python workspace
+member as described in its [README](py/anda_cognitive_nexus_py/README.md).
 
 Changes to KIP command strings in Rust sources or tests, to the error
 registry or to the conformance fixtures feed generated TypeScript files: run

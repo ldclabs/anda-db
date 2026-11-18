@@ -4,7 +4,7 @@
 
 For the 0.13.1 protected Watch/wake host APIs, atomicity guarantees, real-time
 lease bounds and remaining host responsibilities, see
-[Durable Watch handoff](../rs/anda_cognitive_nexus/README.md#durable-watch-handoff-0131).
+[Durable Watch handoff](../rs/anda_cognitive_nexus/README.md#durable-watch-handoff).
 
 Session control mutations and transaction descriptions enforce the selected
 Space. Global Principal/Group administration requires a direct system session;

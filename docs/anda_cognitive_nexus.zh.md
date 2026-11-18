@@ -2,7 +2,7 @@
 
 [English](anda_cognitive_nexus.md)
 
-有关 0.13.1 受保护的 Watch/wake 宿主 API、原子性保证、实时租约边界以及其余宿主职责，请参阅[持久化 Watch 移交文档](../rs/anda_cognitive_nexus/README.md#durable-watch-handoff-0131)。
+有关受保护的 Watch/wake 宿主 API、原子性保证、实时租约边界以及其余宿主职责，请参阅[持久化 Watch 移交文档](../rs/anda_cognitive_nexus/README.md#durable-watch-handoff)。
 
 本次运行时修复收紧了 Session 管理接口与事务详情的 Space 边界。全局 Principal/Group 管理需要直接的 system session；可信宿主仍可使用 `nexus.governance()`。显式 `AS OF` 与 `read.snapshot_token` 均要求 `read_history`。
 

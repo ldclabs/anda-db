@@ -137,7 +137,7 @@ requires wasm-pack and the WASM target toolchain. `codegen` does not rebuild
 the oracle, and TypeScript tests use the committed artifact. Rerun
 `make test-ts` after updating it.
 
-`make test-full` combines Rust tests, format-compatibility tests, KIP fuzzing,
+`make test-full` combines Rust tests (including format compatibility), KIP fuzzing,
 and TypeScript checks; it needs pnpm plus cargo-fuzz/nightly. Read
 [testing instructions](../../../docs/testing.md) and the [Makefile](../../../Makefile)
 for the chosen check. Do not assume a default workspace test includes Python,

@@ -65,10 +65,7 @@ export function parse(input) {
 /**
  * Parses a batch of commands in one call.
  *
- * A KIP request may carry a `commands` array (the multi-statement KML form),
- * and each crossing of the JS/WASM boundary costs a string copy in both
- * directions. Batching keeps that cost proportional to the payload rather
- * than to the number of statements.
+ * Parse several independent command strings in one JS/WASM call.
  *
  * Input is a JSON array of strings; output is a JSON array of the same
  * envelopes [`parse`] returns, positionally aligned with the input. A
@@ -98,11 +95,7 @@ export function parse_batch(inputs_json) {
 }
 
 /**
- * Round-trips a command through parse and re-serialization.
- *
- * Used by the conformance harness to assert that the TypeScript AST mirror
- * in `src/kip/ast.ts` stays structurally aligned with the Rust definitions:
- * the harness parses with WASM, reconstructs the value in TS, and compares.
+ * Returns the parsed command's family, or a JSON error envelope on failure.
  * @param {string} input
  * @returns {string}
  */

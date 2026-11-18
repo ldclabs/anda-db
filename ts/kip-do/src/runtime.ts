@@ -19,12 +19,13 @@ import {
   spaceResource,
 } from './governance/index.js'
 import { Context } from './kql/context.js'
+import { redactChange } from './governance/redact.js'
 import { projectionBasis } from './projection/index.js'
 import { normalizeTime, nowTime } from './time.js'
 import { render } from './view.js'
 import { REPAIR_CLASS, REPAIR_FACET } from './recording.js'
 import { exposureCount } from './exposure.js'
-import type { Element, TransactionRow } from './store/rows.js'
+import type { Element } from './store/rows.js'
 import type { Session } from './nexus.js'
 
 import { PROFILE_PREFIX as PROFILE, profileFacet } from './schema/profile-ref.js'
@@ -352,14 +353,7 @@ export function changePage(
     authority,
     session.auth,
   )
-  const rows = store.all<TransactionRow>(
-    'transactions',
-    "SELECT * FROM transactions WHERE space = ? AND seq > ? AND seq <= ? AND status = 'committed' ORDER BY seq LIMIT ?",
-    space,
-    after,
-    target,
-    limit + 1,
-  )
+  const rows = store.transactionsInSpace(space, after + 1, target, limit + 1)
   const floor = Number(
     obj(store.controlAt(space, 'internal/governance')?.value).coverage_floor ??
       0,
@@ -379,19 +373,7 @@ export function changePage(
       const e = store.load(parseElementId(c.id)),
         v = e && authority.mayRead(e, session.auth)
       if (!v?.content) return []
-      if (!v.constraints.fields.length) return [c]
-      const value = {
-        ...c,
-        touched: (c.touched ?? []).filter((p) =>
-          v.constraints.fields.includes(
-            p.replace(/^fields\./, '').split('.')[0]!,
-          ),
-        ),
-      }
-      delete value.refs
-      delete value.planes
-      delete value.state
-      return [value]
+      return [redactChange(c, v.constraints.fields)]
     })
     const controls = (obj(row.result).control_changes ?? []) as Json[]
     if (

@@ -636,7 +636,7 @@ pub struct PageCursor {
 /// The identity of one traversal, for the cursor it issues (§44.8, §88.4).
 ///
 /// The lowered command with its `cursor` and `limit` slots blanked, plus the
-/// parameters those slots did not consume: the same query paged with a
+/// parameters used outside those slots: the same query paged with a
 /// different page size continues the same traversal, and the token that
 /// continues it is not part of the identity it continues.
 pub fn traversal_of<T: serde::Serialize>(
@@ -648,6 +648,7 @@ pub fn traversal_of<T: serde::Serialize>(
     let mut command = serde_json::to_value(command).unwrap_or(anda_kip::Json::Null);
     let mut consumed = Vec::new();
     blank_paging(&mut command, &mut consumed);
+    consumed.retain(|name| !references_parameter(&command, name));
     let strip = |params: Option<&anda_kip::Map<String, anda_kip::Json>>| {
         params.map(|params| {
             let mut params = params.clone();
@@ -666,26 +667,34 @@ pub fn traversal_of<T: serde::Serialize>(
     hex::encode(Sha3_256::digest(canonical.as_bytes()))[..16].to_string()
 }
 
-fn blank_paging(value: &mut anda_kip::Json, consumed: &mut Vec<String>) {
+fn blank_paging(value: &mut Json, consumed: &mut Vec<String>) {
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if map.contains_key("cursor") || map.contains_key("limit") {
+        for slot in ["cursor", "limit"] {
+            if let Some(taken) = map.remove(slot)
+                && let Some(name) = taken.get("Param").and_then(Json::as_str)
+            {
+                consumed.push(name.to_owned());
+            }
+        }
+    } else if map.len() == 1
+        && let Some(body) = map.values_mut().next()
+    {
+        // META commands wrap the paging clause in enum tags, e.g. History/Space.
+        blank_paging(body, consumed);
+    }
+}
+
+fn references_parameter(value: &Json, name: &str) -> bool {
     match value {
-        anda_kip::Json::Object(map) => {
-            for slot in ["cursor", "limit"] {
-                if let Some(taken) = map.remove(slot)
-                    && let Some(name) = taken.get("Param").and_then(anda_kip::Json::as_str)
-                {
-                    consumed.push(name.to_string());
-                }
-            }
-            for child in map.values_mut() {
-                blank_paging(child, consumed);
-            }
+        Json::Object(map) => {
+            map.get("Param").and_then(Json::as_str) == Some(name)
+                || map.values().any(|child| references_parameter(child, name))
         }
-        anda_kip::Json::Array(items) => {
-            for item in items {
-                blank_paging(item, consumed);
-            }
-        }
-        _ => {}
+        Json::Array(items) => items.iter().any(|child| references_parameter(child, name)),
+        _ => false,
     }
 }
 
