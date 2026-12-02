@@ -14,9 +14,11 @@
 export interface Expectation {
   result?: unknown
   result_contains?: unknown
+  result_contains_any?: unknown[]
   /** Successful operation statuses, in request order, independent of the KML summary. */
   operation_statuses?: ('succeeded' | 'no_effect')[]
   error?: string
+  alternative_errors?: string[]
   /** Assert the request's advertised capability gate in both states. */
   check_requires?: boolean
 }
@@ -1075,6 +1077,160 @@ export const FIXTURES: readonly Fixture[] = [
     ]
   },
   {
+    "name": "draft-promotion-and-capsule",
+    "description": "Draft symbol lineage and Capsule portability (SCHEMA-023, Spec §20.16, Capsule §41.7). Stored and exported Propositions retain exact draft references. An import preview must reject unmapped foreign draft symbols and leave the destination vocabulary unchanged.",
+    "setup": [
+      "MUTATE {\n  CREATE CONCEPT ?ada { TYPE \"Person\" NAME \"Ada\" }\n  CREATE CONCEPT ?grace { TYPE \"Person\" NAME \"Grace\" }\n}",
+      {
+        "command": "FIND(?ada.id, ?grace.id) WHERE { ?ada CONCEPT {name: \"Ada\"} ?grace CONCEPT {name: \"Grace\"} }",
+        "capture": {
+          "ada": "/0/0",
+          "grace": "/0/1"
+        }
+      },
+      {
+        "command": "DESCRIBE PRIMER",
+        "capture": {
+          "destination": "/space/id"
+        }
+      }
+    ],
+    "cases": [
+      {
+        "name": "DEFINE creates a Space-local draft Predicate for export testing",
+        "command": "DEFINE PREDICATE \"draft_mentors\" {\n  description: \"Space-local draft mentoring relation.\",\n  subject: {concept_types: [\"Person\"]},\n  object: {concept_types: [\"Person\"]}\n}",
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "result_contains": {
+            "ref": "kip://local/draft@0.0.0/draft_mentors"
+          }
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "assert a claim under the draft Predicate",
+        "command": "ASSERT (:ada, \"draft_mentors\", :grace) { by: :ada, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\" }",
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ]
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "stored Proposition retains exact kip://local/draft@0.0.0/draft_mentors reference",
+        "command": "FIND(?p.predicate_ref) WHERE { ?p PROPOSITION (:ada, \"draft_mentors\", :grace) }",
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "result": [
+            "kip://local/draft@0.0.0/draft_mentors"
+          ]
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "LIST SCHEMA PACKAGES lists the active draft package",
+        "command": "LIST SCHEMA PACKAGES",
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "result_contains": [
+            {
+              "package_ref": "kip://local/draft@0.0.0",
+              "status": "active"
+            }
+          ]
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "EXPORT CAPSULE retains exact draft symbol references without rewriting them",
+        "command": "EXPORT CAPSULE ?p WHERE { ?p PROPOSITION (:ada, \"draft_mentors\", :grace) } WITH {closure: \"referential\"}",
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true,
+            "capsule_export": true
+          }
+        },
+        "expect": {
+          "result_contains": {
+            "format": "KIP-Cognitive-Capsule",
+            "payload": {
+              "records": [
+                {
+                  "kind": "proposition",
+                  "predicate_ref": "kip://local/draft@0.0.0/draft_mentors"
+                }
+              ]
+            }
+          }
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "PREVIEW IMPORT CAPSULE with an unmapped foreign draft symbol fails SchemaPackageUnavailable",
+        "command": "PREVIEW IMPORT CAPSULE :capsule INTO :destination",
+        "params": {
+          "capsule": "{\"format\":\"KIP-Cognitive-Capsule\",\"format_version\":\"2.0-draft\",\"payload\":{\"blobs\":{},\"external_refs\":[],\"handling\":{},\"manifest\":{\"closure\":\"closed\",\"kind\":\"snapshot\",\"roots\":[\"C-1\",\"P-1\"]},\"records\":[{\"_system\":{\"version\":1,\"state\":\"active\",\"origin\":{\"principal_id\":\"foreign-owner\",\"channel\":\"fixture\",\"import_id\":null}},\"id\":\"C-1\",\"kind\":\"concept\",\"name\":\"Source node\",\"schema_ref\":\"kip://local/draft@0.0.0/ForeignNode\",\"space_id\":\"foreign://space\"},{\"_system\":{\"version\":1,\"state\":\"active\",\"origin\":{\"principal_id\":\"foreign-owner\",\"channel\":\"fixture\",\"import_id\":null}},\"id\":\"P-1\",\"kind\":\"proposition\",\"object\":{\"id\":\"C-1\"},\"predicate_ref\":\"kip://local/draft@0.0.0/unmapped_foreign_rel\",\"space_id\":\"foreign://space\",\"subject\":{\"id\":\"C-1\"}}],\"schema_dependencies\":[{\"content_digest\":\"sha256:fb6d55365ea888f8cd3144015188488d9bf9ecb0a37f40a10bb4e36fada9f384\",\"package_ref\":\"kip://local/draft@0.0.0\"}],\"source\":{\"space_id\":\"foreign://space\",\"snapshot_seq\":3}},\"integrity\":{\"content_digest\":\"sha256:1364f8940be1fabfecd20da745dbda2c79878a8bd01d71e9488a6c14be37e42d\",\"digest_profile\":\"kip-jcs-safe-v1\",\"signatures\":[]}}"
+        },
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true,
+            "capsule_import": true
+          }
+        },
+        "expect": {
+          "error": "SchemaPackageUnavailable"
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "failed import preview leaves destination draft vocabulary unchanged",
+        "command": "DESCRIBE PREDICATE \"unmapped_foreign_rel\"",
+        "envelope": {
+          "requires": {
+            "draft_vocabulary": true,
+            "capsule_import": true
+          }
+        },
+        "expect": {
+          "error": "SchemaSymbolNotFound"
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      }
+    ]
+  },
+  {
     "name": "draft-vocabulary",
     "description": "The Space's draft vocabulary (§20.16), for an engine that advertises draft_vocabulary. DEFINE adds a Predicate or a Concept Type at the fixed reference kip://local/draft@0.0.0, and the symbol resolves for the next operation: it is listed and described with its package, elements persist its exact reference, and a draft Predicate projects like any other. DEFINE only adds — a name of the same kind that already resolves fails SchemaSymbolConflict — never runs inside MUTATE, needs a description, and never claims authority over the data: no closed world, no exclusive-value completeness, no required attribute or Facet, no member outside its definition. Parameters bind before the checks. Every case requires draft_vocabulary through the request envelope (§71), so an engine without it skips the whole chain.",
     "setup": [
@@ -1803,6 +1959,180 @@ export const FIXTURES: readonly Fixture[] = [
             ]
           ]
         }
+      }
+    ]
+  },
+  {
+    "name": "exposure-log",
+    "description": "Exposure log non-cognition contract (RT-035, Spec §59.1, §66.8, Invariant 49): reads and search exposures allocate no space_seq, emit no Change Envelopes, create no Evidence or Activity elements, and never implicitly alter MnemonicState memory_strength or utility. Reinforcement reaches MnemonicState only through an explicit guarded mutation.",
+    "setup": [
+      "MUTATE {\n  CREATE CONCEPT ?alice {\n    TYPE \"Person\"\n    NAME \"Alice\"\n    SET FACET \"MnemonicState\" {\n      memory_strength: 0.5,\n      salience: 0.5,\n      utility: 0.4,\n      last_metabolized_at: \"2026-09-01T00:00:00.000Z\"\n    }\n  }\n}",
+      {
+        "command": "FIND(?alice.id) WHERE { ?alice CONCEPT {name: \"Alice\"} }",
+        "capture": {
+          "alice": "/0"
+        }
+      },
+      {
+        "command": "DESCRIBE PRIMER",
+        "capture": {
+          "before_reads": "/space/seq"
+        }
+      }
+    ],
+    "cases": [
+      {
+        "name": "reading a Concept returns its stored MnemonicState without mutating it",
+        "command": "FIND(?c.name, ?c.facets[\"MnemonicState\"].memory_strength, ?c.facets[\"MnemonicState\"].utility) WHERE { ?c CONCEPT {id: :alice} }",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result": [
+            [
+              "Alice",
+              0.5,
+              0.4
+            ]
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "keyword SEARCH retrieval is read-only under exposure_log",
+        "command": "SEARCH CONCEPT \"Alice\" WITH TYPE \"Person\" MODE \"keyword\" LIMIT 5",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result_contains_any": [
+            {
+              "hits": [
+                {
+                  "kind": "concept"
+                }
+              ]
+            },
+            [
+              {
+                "kind": "concept"
+              }
+            ]
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "reads and exposures emit zero Change Stream envelopes and allocate no space_seq",
+        "command": "CHANGES AFTER SEQ :before_reads",
+        "envelope": {
+          "requires": {
+            "exposure_log": true,
+            "change_stream": true
+          }
+        },
+        "expect": {
+          "result": []
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "exposure records never appear as Evidence elements",
+        "command": "FIND(COUNT(?e)) WHERE { ?e EVIDENCE {} }",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result": [
+            0
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "exposure records never appear as Activity elements",
+        "command": "FIND(COUNT(?a)) WHERE { ?a ACTIVITY {} }",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result": [
+            0
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "MnemonicState strength and utility remain unchanged after repeated reads",
+        "command": "FIND(?c.facets[\"MnemonicState\"].memory_strength, ?c.facets[\"MnemonicState\"].utility) WHERE { ?c CONCEPT {id: :alice} }",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result": [
+            [
+              0.5,
+              0.4
+            ]
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "explicit guarded maintenance mutation updates MnemonicState",
+        "command": "UPDATE ?c SET FACET \"MnemonicState\" { memory_strength: 0.6 } WHERE { ?c CONCEPT {id: :alice} } EXPECT VERSION 1 OF FACET \"MnemonicState\"",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "the explicit guarded reinforcement is persisted",
+        "command": "FIND(?c.facets[\"MnemonicState\"].memory_strength) WHERE { ?c CONCEPT {id: :alice} }",
+        "envelope": {
+          "requires": {
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result": [
+            0.6
+          ]
+        },
+        "vectors": [
+          "RT-035"
+        ]
       }
     ]
   },
@@ -3190,6 +3520,324 @@ export const FIXTURES: readonly Fixture[] = [
             }
           }
         }
+      }
+    ]
+  },
+  {
+    "name": "preview-and-search",
+    "status": "pending_engine",
+    "description": "Executable cases for protocol introspection (META-001, META-003), side-effect-free PREVIEW (META-015, Invariant 26), KQL Search Pattern composition, §66.4 Proposition literal-object grounding and placement bans (KQL-032, KQL-033, META-007, Invariant 48), and KML truth-neutral ENSURE / safe UPSERT boundaries (KML-003, KML-004).",
+    "packages": [
+      {
+        "format": "KIP-Schema-Package",
+        "manifest": {
+          "package_id": "kip://conformance/options",
+          "version": "1.0.0"
+        },
+        "definitions": {
+          "concept_types": {
+            "Option": {
+              "kind": "ConceptType",
+              "description": "A preference option used by these fixtures."
+            }
+          },
+          "predicates": {
+            "note": {
+              "kind": "PredicateType",
+              "description": "A short literal annotation recorded on a Person.",
+              "subject": {
+                "concept_types": [
+                  "kip://profiles/cognitive-memory@2.0.0/Person"
+                ]
+              },
+              "object": {
+                "literal_types": [
+                  "string"
+                ]
+              }
+            }
+          }
+        }
+      }
+    ],
+    "setup": [
+      "MUTATE {\n  CREATE CONCEPT ?alice { TYPE \"Person\" NAME \"Alice\" SET FIELDS {key: \"person:alice\"} }\n  CREATE CONCEPT ?dark { TYPE \"Option\" NAME \"Dark\" }\n  ASSERT (?alice, \"prefers\", ?dark) { by: ?alice, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\" }\n}",
+      {
+        "command": "FIND(?alice.id) WHERE { ?alice CONCEPT {name: \"Alice\"} }",
+        "capture": {
+          "alice": "/0"
+        }
+      },
+      {
+        "command": "DESCRIBE PRIMER",
+        "capture": {
+          "primer_space": "/space/id",
+          "before_preview": "/space/seq"
+        }
+      }
+    ],
+    "cases": [
+      {
+        "name": "DESCRIBE PROTOCOL reports KIP 2.0",
+        "command": "DESCRIBE PROTOCOL",
+        "expect": {
+          "result_contains": {
+            "kip": "2.0"
+          }
+        },
+        "vectors": [
+          "META-003"
+        ]
+      },
+      {
+        "name": "DESCRIBE PRIMER exposes the active Space coordinates",
+        "command": "DESCRIBE PRIMER MODE \"full\"",
+        "expect": {
+          "result_contains": {
+            "space": {},
+            "protocol": {
+              "kip": "2.0"
+            },
+            "schema": {
+              "types": [
+                "kip://conformance/options@1.0.0/Option"
+              ]
+            }
+          }
+        },
+        "vectors": [
+          "META-001"
+        ]
+      },
+      {
+        "name": "PREVIEW KML simulates a mutation without committing",
+        "command": "PREVIEW KML :cmd",
+        "params": {
+          "cmd": "CREATE CONCEPT ?ghost { TYPE \"Person\" NAME \"Ghost\" CLIENT KEY \"preview:ghost\" }"
+        },
+        "expect": {
+          "result_contains_any": [
+            {
+              "changes": [
+                {
+                  "op": "create",
+                  "kind": "concept"
+                }
+              ]
+            },
+            {
+              "would_commit": true,
+              "effect": {
+                "changes": [
+                  {
+                    "op": "create",
+                    "kind": "concept"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "vectors": [
+          "META-015"
+        ]
+      },
+      {
+        "name": "a previewed Concept never appears in committed state",
+        "command": "FIND(COUNT(?c)) WHERE { ?c CONCEPT {name: \"Ghost\"} }",
+        "expect": {
+          "result": [
+            0
+          ]
+        },
+        "vectors": [
+          "META-015"
+        ]
+      },
+      {
+        "name": "preview produces no committed Change Envelope",
+        "command": "CHANGES AFTER SEQ :before_preview",
+        "envelope": {
+          "requires": {
+            "change_stream": true
+          }
+        },
+        "expect": {
+          "result": []
+        },
+        "vectors": [
+          "META-015"
+        ]
+      },
+      {
+        "name": "a previewed CLIENT KEY is never reserved",
+        "command": "CREATE CONCEPT ?real { TYPE \"Person\" NAME \"Real Ghost\" CLIENT KEY \"preview:ghost\" }",
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ]
+        },
+        "vectors": [
+          "META-015"
+        ]
+      },
+      {
+        "name": "Search Pattern composes associative retrieval with BELIEF in one query",
+        "command": "FIND(?person.name, ?b.status) WHERE { ?person SEARCH CONCEPT \"Alice\" WITH TYPE \"Person\" MODE \"keyword\" LIMIT 5 ?opt CONCEPT {type: \"Option\"} ?b BELIEF (?person, \"prefers\", ?opt) } FOR TIME \"2026-09-10T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\"}",
+        "expect": {
+          "result": [
+            [
+              "Alice",
+              "accepted"
+            ]
+          ]
+        },
+        "vectors": [
+          "KQL-032"
+        ]
+      },
+      {
+        "name": "Search Pattern requires an explicit LIMIT",
+        "command": "FIND(?person.name) WHERE { ?person SEARCH CONCEPT \"Alice\" WITH TYPE \"Person\" }",
+        "expect": {
+          "error": "InvalidSyntax"
+        },
+        "vectors": [
+          "KQL-032"
+        ]
+      },
+      {
+        "name": "Search Pattern is forbidden inside NOT (a search miss never proves absence)",
+        "command": "FIND(?opt.name) WHERE { ?opt CONCEPT {type: \"Option\"} NOT { ?person SEARCH CONCEPT \"Alice\" WITH TYPE \"Person\" LIMIT 5 } }",
+        "expect": {
+          "error": "InvalidSyntax"
+        },
+        "vectors": [
+          "KQL-033"
+        ]
+      },
+      {
+        "name": "Search Pattern is forbidden inside a mutation WHERE selection",
+        "command": "UPDATE ?person SET ATTRIBUTES {display_name: \"A\"} WHERE { ?person SEARCH CONCEPT \"Alice\" WITH TYPE \"Person\" LIMIT 5 }",
+        "expect": {
+          "error": "InvalidSyntax"
+        },
+        "vectors": [
+          "KQL-033"
+        ]
+      },
+      {
+        "name": "ENSURE PROPOSITION creates the Proposition without creating any Assertion",
+        "command": "MUTATE {\n  CREATE CONCEPT ?bob { TYPE \"Person\" NAME \"Bob\" }\n  CREATE CONCEPT ?light { TYPE \"Option\" NAME \"Light\" }\n  ENSURE PROPOSITION ?p (?bob, \"prefers\", ?light)\n}",
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ]
+        },
+        "vectors": [
+          "KML-004"
+        ]
+      },
+      {
+        "name": "the ensured Proposition exists in the graph",
+        "command": "FIND(COUNT(?p)) WHERE { ?bob CONCEPT {name: \"Bob\"} ?light CONCEPT {name: \"Light\"} ?p PROPOSITION (?bob, \"prefers\", ?light) }",
+        "expect": {
+          "result": [
+            1
+          ]
+        },
+        "vectors": [
+          "KML-004"
+        ]
+      },
+      {
+        "name": "the ensured Proposition has zero Assertions",
+        "command": "FIND(COUNT(?a)) WHERE { ?bob CONCEPT {name: \"Bob\"} ?light CONCEPT {name: \"Light\"} ?p PROPOSITION (?bob, \"prefers\", ?light) ?a ASSERTION {proposition: ?p} }",
+        "expect": {
+          "result": [
+            0
+          ]
+        },
+        "vectors": [
+          "KML-004"
+        ]
+      },
+      {
+        "name": "the ensured Proposition has no Assertion and projects as insufficient",
+        "command": "FIND(?b.status) WHERE { ?bob CONCEPT {name: \"Bob\"} ?light CONCEPT {name: \"Light\"} ?b BELIEF (?bob, \"prefers\", ?light) } WITH EPISTEMIC {policy: \"kip:memory-default\"}",
+        "expect": {
+          "result": [
+            "insufficient"
+          ]
+        },
+        "vectors": [
+          "KML-004"
+        ]
+      },
+      {
+        "name": "name-only native UPSERT CONCEPT is rejected",
+        "command": "UPSERT CONCEPT ?c { MATCH {type: \"Person\", name: \"Charlie\"} SET FIELDS {name: \"Charlie B\"} }",
+        "expect": {
+          "error": "InvalidSyntax",
+          "alternative_errors": [
+            "NameIdentityForbidden",
+            "IdentitySelectorRequired"
+          ]
+        },
+        "vectors": [
+          "KML-003"
+        ]
+      },
+      {
+        "name": "assert a literal-object Proposition for §66.4 keyword grounding",
+        "command": "ASSERT (:alice, \"note\", \"prefers quiet Kyoto cafes\") { by: :alice, mode: \"stated\", at: \"2026-09-02T00:00:00.000Z\" }",
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ]
+        },
+        "vectors": [
+          "META-007"
+        ]
+      },
+      {
+        "name": "SEARCH PROPOSITION keyword grounding matches visible string literal object text (§66.4)",
+        "command": "SEARCH PROPOSITION \"Kyoto\" WITH PREDICATE \"note\" MODE \"keyword\" LIMIT 5",
+        "expect": {
+          "result_contains_any": [
+            {
+              "hits": [
+                {
+                  "kind": "proposition"
+                }
+              ]
+            },
+            [
+              {
+                "kind": "proposition"
+              }
+            ]
+          ]
+        },
+        "vectors": [
+          "META-007"
+        ]
+      },
+      {
+        "name": "Search Pattern over Proposition literal object composes with BELIEF (§66.4)",
+        "command": "FIND(?p.object, ?b.status) WHERE { ?p SEARCH PROPOSITION \"Kyoto\" WITH PREDICATE \"note\" MODE \"keyword\" LIMIT 5 ?b BELIEF (?p) } FOR TIME \"2026-09-10T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\"}",
+        "expect": {
+          "result": [
+            [
+              "prefers quiet Kyoto cafes",
+              "accepted"
+            ]
+          ]
+        },
+        "vectors": [
+          "KQL-032",
+          "META-007"
+        ]
       }
     ]
   },
@@ -6123,4 +6771,4 @@ export const FIXTURES: readonly Fixture[] = [
 ] as unknown as Fixture[]
 
 /** The total number of cases, so a silent shrink is visible. */
-export const CASE_COUNT = 434
+export const CASE_COUNT = 467

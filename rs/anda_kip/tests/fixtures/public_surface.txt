@@ -170,6 +170,7 @@ memory.rs: const COGNITIVE_CONSISTENCY
 memory.rs: const COGNITIVE_RECORDS_SCHEMA
 memory.rs: const COMMON_SCHEMA
 memory.rs: const ELEMENT_SCHEMA
+memory.rs: const KIP_BASIC_VOCABULARY_CARD
 memory.rs: const KIP_FORMATION_CARD
 memory.rs: const KIP_MAINTENANCE_CARD
 memory.rs: const KIP_RECALL_CARD

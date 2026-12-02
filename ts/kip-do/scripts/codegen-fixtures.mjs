@@ -43,9 +43,11 @@ const out = `/**
 export interface Expectation {
   result?: unknown
   result_contains?: unknown
+  result_contains_any?: unknown[]
   /** Successful operation statuses, in request order, independent of the KML summary. */
   operation_statuses?: ('succeeded' | 'no_effect')[]
   error?: string
+  alternative_errors?: string[]
   /** Assert the request's advertised capability gate in both states. */
   check_requires?: boolean
 }

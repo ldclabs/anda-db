@@ -3,8 +3,8 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_cognitive_nexus.svg)](https://crates.io/crates/anda_cognitive_nexus)
 [![Docs.rs](https://docs.rs/anda_cognitive_nexus/badge.svg)](https://docs.rs/anda_cognitive_nexus)
 
-Tracks KIP at `f63848e`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
+Tracks KIP at `70ba8f8`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
 The reference **KIP 2.0** Cognitive Nexus — a persistent memory brain for AI
@@ -64,8 +64,8 @@ by the last writer — and to get the reference KIP engine rather than write an
 
 ```toml
 [dependencies]
-anda_cognitive_nexus = "0.15"
-anda_kip = "0.15"
+anda_cognitive_nexus = "0.16"
+anda_kip = "0.16"
 anda_db = "0.14"
 object_store = "0.14"
 tokio = { version = "1", features = ["full"] }
@@ -310,7 +310,7 @@ trust suggestions. The Brain host owns those decisions and must keep them opt-in
 The non-default `simulation` feature exposes a Rust host-only session builder:
 
 ```toml
-anda_cognitive_nexus = { version = "0.15", features = ["simulation"] }
+anda_cognitive_nexus = { version = "0.16", features = ["simulation"] }
 ```
 
 ```rust
@@ -367,6 +367,9 @@ observations. Ordinary sessions still reject future cutoffs.
   `cognitive-memory@2.0.0` and `general@1.0.0` revisions earlier releases
   bundled with the current ones (the draft revised them in place). Do not
   reopen the store with 0.14.4 or earlier.
+- **To 0.16.** Upgrade `anda_cognitive_nexus` and `anda_kip` together.
+  On first open, Nexus upgrades the bundled schema packages and indexes
+  existing Proposition string objects. Reopen the store with 0.16 or later.
 - **To 0.15.** Upgrade `anda_kip` and `anda_cognitive_nexus` together.
   The Rust time helpers use `jiff::civil::DateTime` in UTC. Protocol
   timestamps use `YYYY-MM-DDTHH:mm:ss.SSSZ`.

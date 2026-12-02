@@ -110,11 +110,14 @@ struct Expectation {
     /// A partial match: members and rows the answer must contain.
     #[serde(default, deserialize_with = "present_json")]
     result_contains: Option<Json>,
+    /// Alternative partial result layouts accepted by the portable runner.
+    result_contains_any: Option<Vec<Json>>,
     /// Successful operation statuses, in request order. Independent of the payload.
     operation_statuses: Option<Vec<OperationStatus>>,
     /// The registry code this case must fail with.
     #[serde(default)]
     error: Option<String>,
+    alternative_errors: Option<Vec<String>>,
 }
 
 // An explicit null is an expectation, while an omitted member makes no assertion.
@@ -420,6 +423,27 @@ async fn run_case(
     } else {
         case.expect.error.as_deref()
     };
+    let alternatives = case
+        .expect
+        .alternative_errors
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        case.expect.alternative_errors.is_none()
+            || (case.expect.error.is_some()
+                && !case.expect.check_requires
+                && alternatives.iter().all(|code| !code.is_empty())),
+        "{}: alternative_errors requires an explicit expected error",
+        case.name
+    );
+    assert!(
+        case.expect
+            .result_contains_any
+            .as_ref()
+            .is_none_or(|shapes| !shapes.is_empty()),
+        "{}: result_contains_any must contain a partial result",
+        case.name
+    );
     let with_captured = |command: &str, params: &Map<String, Json>| {
         let mut merged = captured.clone();
         merged.extend(params.clone());
@@ -450,7 +474,9 @@ async fn run_case(
     }
     let success = match execute(nexus, operations, &case.envelope).await {
         Ok(success) => success,
-        Err(error) if expected_error == Some(error.as_str()) => return Outcome::Pass,
+        Err(error) if expected_error == Some(error.as_str()) || alternatives.contains(&error) => {
+            return Outcome::Pass;
+        }
         Err(error) if error == "UnsupportedCapability" && missing => return Outcome::Skip(error),
         Err(error) => {
             return Outcome::Fail(format!(
@@ -497,6 +523,11 @@ async fn run_case(
             serde_json::to_string(expected).unwrap(),
             serde_json::to_string(&actual).unwrap(),
         ));
+    }
+    if let Some(shapes) = &case.expect.result_contains_any
+        && !shapes.iter().any(|shape| contains(&result, shape))
+    {
+        return Outcome::Fail(format!("expected one of {shapes:?}, got {actual}"));
     }
     Outcome::Pass
 }

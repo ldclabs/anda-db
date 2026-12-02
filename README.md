@@ -26,8 +26,8 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
 
 | Package                                                                  | Version |
 | ------------------------------------------------------------------------ | ------- |
-| `anda_cognitive_nexus`, `anda_kip`                                       | 0.15.0  |
-| `@ldclabs/kip-do` (npm)                                                  | 0.14.6  |
+| `anda_cognitive_nexus`, `anda_kip`                                       | 0.16.0  |
+| `@ldclabs/kip-do` (npm)                                                  | 0.15.0  |
 | `anda_db`                                                                | 0.14.3  |
 | `anda_db_btree`, `anda_db_tfs`                                             | 0.14.2  |
 | `anda_db_hnsw`, `anda_db_shard_proxy`, `anda_kip_wasm`, `anda_object_store` | 0.14.1  |
@@ -36,14 +36,16 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
 | `cf-tokenizer` (standalone service, own versioning)                      | 1.0.0   |
 
 - Rust 1.95 or newer is required (edition 2024).
-- The workspace tracks KIP `f63848e` for protocol version `2.0`, with the
+- The workspace tracks KIP `70ba8f8` for protocol version `2.0`, with the
   bundled `kip://profiles/cognitive-memory@2.0.0` draft Schema Package. KIP
   protocol versions are independent of package versions.
 - Upgrading from 0.13 is breaking for KIP clients and for Spaces activated
   under the earlier CognitiveMemory draft. The first open of a Nexus store by
   0.14.1 or newer upgrades its collection schemas; do not reopen it with
   0.14.0 afterwards. The first open by 0.14.5 or newer replaces the bundled
-  package revisions 0.14.0–0.14.4 installed. Reopen the store with 0.14.5 or newer.
+  package revisions 0.14.0–0.14.4 installed. Rust Nexus 0.16.0 and
+  `kip-do` 0.15.0 install the KIP `70ba8f8` revisions and rebuild the
+  Proposition search index. Use these engine versions or later to reopen an upgraded store.
 
 Read the [changelog](CHANGELOG.md) before upgrading. KIP 1.x stores migrate
 through the [v1 migration guide](docs/kip-v1-migration.md).

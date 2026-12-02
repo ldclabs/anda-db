@@ -292,7 +292,7 @@ pub struct CapsuleIntegrity {
     pub proofs: Vec<CapsuleProof>,
 }
 
-/// A proof object whose members are defined by its cryptographic suite.
+/// The common `SignatureProof` wire envelope (Spec §37.8), retained for round trips.
 pub type CapsuleProof = Map<String, Json>;
 
 // ---------------------------------------------------------------------------
@@ -556,10 +556,11 @@ mod tests {
         let mut capsule = snapshot();
         let before = capsule.canonical_payload();
         capsule.integrity.proofs.push(
-            serde_json::json!({"type":"signature","signature":"sig"})
-                .as_object()
-                .unwrap()
-                .clone(),
+            serde_json::json!({"algorithm":"ed25519","key_id":"test-key","signer":"test-signer",
+                "covered_digest": capsule.integrity.content_digest, "signature":"AA".repeat(43)})
+            .as_object()
+            .unwrap()
+            .clone(),
         );
         assert_eq!(capsule.canonical_payload(), before);
 

@@ -312,8 +312,11 @@ fn exhaustive_response() -> Value {
         "result_digest": "sha256:cc",
         "schema_environment_version": 3,
         "change_summary": { "created": 2 },
-        "proofs": [{ "type": "signature" }],
-        "receipt_digest": "sha256:dd",
+        "proofs": [{
+          "algorithm": "ed25519", "key_id": "key-1", "signer": "principal-1",
+          "covered_digest": format!("sha256:{}", "d".repeat(64)), "signature": "AA".repeat(43)
+        }],
+        "receipt_digest": format!("sha256:{}", "d".repeat(64)),
         "origin": {
           "principal_id": "principal-1",
           "actor_binding_id": "binding-1",

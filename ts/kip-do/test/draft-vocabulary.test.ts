@@ -86,6 +86,24 @@ describe('the draft vocabulary', () => {
     })
   })
 
+  it('exports the current draft package digest beside the exact symbol reference', async () => {
+    await withNexus('export', nexus => {
+      nexus.execute(DEFINE_MENTORS)
+      nexus.execute('MUTATE { CREATE CONCEPT ?a {TYPE "Person"} ENSURE PROPOSITION ?p (?a, "mentors", ?a) }')
+      const snapshot = () => nexus.describe('EXPORT CAPSULE ?p WHERE { ?p PROPOSITION (?s, "mentors", ?o) }') as JsonMap
+      const ref = 'kip://local/draft@0.0.0'
+      const pin = () => ({ package_ref: ref, content_digest: (nexus.describe(`DESCRIBE PACKAGE "${ref}"`) as JsonMap).content_digest })
+      const first = snapshot()
+      const before = pin()
+      expect((first.payload as JsonMap).schema_dependencies).toContainEqual(before)
+      nexus.execute('DEFINE CONCEPT TYPE "Instrument" {description:"A musical instrument."}')
+      const after = pin()
+      expect(after.content_digest).not.toBe(before.content_digest)
+      expect((snapshot().payload as JsonMap).schema_dependencies).toContainEqual(after)
+      expect((first.payload as JsonMap).schema_dependencies).toContainEqual(before)
+    })
+  })
+
   it('survives the activation of other packages', async () => {
     await withNexus('activation', (nexus) => {
       nexus.execute(DEFINE_MENTORS)

@@ -1,3 +1,4 @@
+import releasedBundles from '../../../fixtures/kip-bundled-revisions.json'
 import { env, runInDurableObject } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import { CognitiveNexus } from '../src/nexus.js'
@@ -75,33 +76,22 @@ describe('immutable Schema Environments', () => {
     expect(resolved.state(PROFILE)).toBe('active')
   })
 
-  it('upgrades the bundled revisions an earlier release installed', async () => {
-    // The draft revises the bundled packages without a version bump. An object
-    // 0.14.0 bootstrapped holds the old bytes, and every construction installs
-    // the bundle again, so without the upgrade that object never constructs.
+  it.each(releasedBundles)('upgrades the bundled packages from KIP $kip', async (release) => {
     const GENERAL = BUNDLED_PACKAGES.find((p) => p.manifest?.package_id === 'kip://domains/general')!
-    const RELEASED = 'sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3'
-    // 0.14.0's revision: the current bytes without three explicit
-    // `temporal_conflict` defaults and with that revision's schema pins.
-    const releasedProfile = JSON.parse(JSON.stringify(COGNITIVE_MEMORY))
-    for (const name of ['prefers', 'caused_by', 'same_as']) {
-      delete releasedProfile.definitions.predicates[name].temporal_conflict
+    const releasedProfile = structuredClone(COGNITIVE_MEMORY)
+    for (const name of release.omit_temporal_conflict) {
+      delete releasedProfile.definitions!.predicates![name]!.temporal_conflict
     }
-    const pins: Record<string, string> = {
-      'urn:kip:2.0:schema:projection': 'sha256:e6db68772133abd5f5685b710d407a88cf11155c323db798378309f18fdfee68',
-      'urn:kip:2.0:schema:cognitive-records': 'sha256:3a844f410f19f7cae6c81253d46260f0e17d7c4a097d1f40ed79cb2f95b7c8c1',
-      'urn:kip:2.0:schema:schema-package': 'sha256:226e45427d6498bdeab706999688fbd13a7f2dc35fdc0c7873f4dbb9e2920fcd',
-    }
-    for (const pin of releasedProfile.manifest.validation_schemas) {
+    const pins: Record<string, string | undefined> = release.schema_pins
+    for (const pin of releasedProfile.manifest!.validation_schemas as { id: string; content_digest: string }[]) {
       pin.content_digest = pins[pin.id] ?? pin.content_digest
     }
-    releasedProfile.integrity.content_digest = RELEASED
-    const releasedGeneral = JSON.parse(JSON.stringify(GENERAL))
-    releasedGeneral.dependencies[1].content_digest = RELEASED
-    releasedGeneral.integrity.content_digest =
-      'sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87'
+    releasedProfile.integrity!.content_digest = release.memory
+    const releasedGeneral = structuredClone(GENERAL)
+    releasedGeneral.dependencies![1]!.content_digest = release.memory
+    releasedGeneral.integrity!.content_digest = release.general
 
-    await runInDurableObject(env.KIP_DB.getByName('bundled-upgrade'), (_instance, state) => {
+    await runInDurableObject(env.KIP_DB.getByName(`bundled-upgrade-${release.kip}`), (_instance, state) => {
       // The test object bootstrapped the current bundle on construction; put
       // the released rows in its place.
       const GENERAL_REF = 'kip://domains/general@1.0.0'

@@ -2,10 +2,13 @@
 
 [中文版](anda_kip.zh.md)
 
-Tracks KIP at `f63848e`, including the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`) and the strict
+Tracks KIP at `70ba8f8`, including the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`) and the strict
 UTC millisecond timestamp contract (§6.5). See the
 [Cognitive Nexus documentation](anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
+
+`MemoryBundle.symbols` exposes each level's cumulative symbol allowlist.
+`KIP_BASIC_VOCABULARY_CARD` contains the [basic vocabulary card](../rs/anda_kip/brain/KIPVocabulary-basic.md).
 
 `anda_kip` is the protocol layer of the AndaDB workspace: it turns KIP 2.0
 command text into a closed, executable AST, models the runtime envelope, and

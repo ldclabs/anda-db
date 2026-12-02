@@ -278,6 +278,15 @@ async fn search_grounds_and_says_what_its_score_is_not() {
     );
     assert!(result["search_context"]["index_seq"].is_number());
 
+    // This term occurs only in the visible `prefers` schema description.
+    let description = ok(&nexus, r#"SEARCH PROPOSITION "partitions""#).await;
+    assert_eq!(description["hits"].as_array().unwrap().len(), 1);
+    assert!(
+        description["hits"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("partitions")
+    );
     // Narrowing by type still resolves the local name to its exact symbol.
     let typed = ok(&nexus, r#"SEARCH CONCEPT "Dark" WITH TYPE "Option""#).await;
     assert_eq!(typed["hits"].as_array().unwrap().len(), 1);

@@ -145,6 +145,9 @@ describe('SEARCH', () => {
       const predicate = nexus.describe('SEARCH PROPOSITION "prefers"') as unknown as Answer
       expect(predicate.hits).toHaveLength(1)
       expect(predicate.hits[0]?.kind).toBe('proposition')
+      const byDescription = nexus.describe('SEARCH PROPOSITION "partitions"') as unknown as Answer
+      expect(byDescription.hits.map(hit => hit.id)).toEqual(predicate.hits.map(hit => hit.id))
+      expect(byDescription.hits[0]?.snippet).toContain('partitions')
 
       const evidence = nexus.describe('SEARCH EVIDENCE "深色模式"') as unknown as Answer
       expect(evidence.hits).toHaveLength(1)
@@ -457,6 +460,32 @@ describe('SEARCH', () => {
 
 })
 
+const DEFINE_NOTE = 'DEFINE PREDICATE "attached_note" { description: "An orthographic annotation.", object: {literal_types:["string"]} }'
+const WRITE_NOTE = 'MUTATE { CREATE CONCEPT ?s {TYPE "Person"} ENSURE PROPOSITION ?p (?s, "attached_note", "jasmine") }'
+
+it('backfills string objects from the previous SQLite search index', async () => {
+  await runInDurableObject(env.KIP_DB.getByName('proposition-fts-upgrade'), (_instance, state) => {
+    const nexus = CognitiveNexus.connect(state.storage)
+    nexus.activatePackages([COGNITIVE_MEMORY])
+    nexus.execute(DEFINE_NOTE)
+    const id = nexus.execute(WRITE_NOTE).handles.p
+    const before = nexus.store.space(nexus.space)!.seq
+    const sql = state.storage.sql
+    sql.exec('DROP TABLE fts_propositions')
+    sql.exec('CREATE VIRTUAL TABLE fts_propositions USING fts5(predicate_ref)')
+    sql.exec("DELETE FROM kip_meta WHERE k = 'schema_fingerprint'")
+    sql.exec("UPDATE kip_meta SET v = '9' WHERE k = 'schema_version'")
+    sql.exec("UPDATE kip_meta SET v = ? WHERE k = 'fts_segmenter'", `${segmenterMark()};docs`)
+
+    const reopened = CognitiveNexus.connect(state.storage)
+    const search = reopened.describe('SEARCH PROPOSITION "jasmine"') as unknown as Answer
+    expect(search.hits.map(hit => hit.id)).toEqual([id])
+    expect(search.hits[0]?.snippet).toContain('jasmine')
+    expect(reopened.query('FIND(?p.object, ?p.canonical_object) WHERE { ?p SEARCH PROPOSITION "jasmine" LIMIT 1 }')).toEqual([['jasmine', 'jasmine']])
+    expect(reopened.store.space(reopened.space)!.seq).toBe(before)
+  })
+})
+
 it('applies search-specific masks and result limits in addition to read grants', async () => {
   await withNexus('search-own-constraints', (nexus) => {
     const owner = nexus.systemSession()
@@ -464,6 +493,9 @@ it('applies search-specific masks and result limits in addition to read grants',
       const id = nexus.execute(`CREATE CONCEPT ?c {TYPE "Person" NAME "Visible Note ${i}" SET ATTRIBUTES {display_name:"maskedword"}}`).handles.c!
       owner.classify(parseElementId(id), 'public')
     }
+    nexus.execute(DEFINE_NOTE)
+    const note = nexus.execute(WRITE_NOTE).handles.p!
+    owner.classify(parseElementId(note), 'public')
     const principal = 'kip:principal:search-mask-reader'
     const gov = nexus.store.governance
     gov.ensurePrincipal({principal_id: principal})
@@ -473,6 +505,10 @@ it('applies search-specific masks and result limits in addition to read grants',
       actions: ['search'], constraints: {max_classification: 'public', fields: ['name', 'schema_ref'], max_results: 1}}, SYSTEM_PRINCIPAL)
     const reader = nexus.session(principalAuth(principal))
     expect((reader.describe('SEARCH CONCEPT "maskedword"') as unknown as Answer).hits).toEqual([])
+    for (const word of ['jasmine', 'orthographic']) {
+      expect((nexus.describe(`SEARCH PROPOSITION "${word}"`) as unknown as Answer).hits).toHaveLength(1)
+      expect((reader.describe(`SEARCH PROPOSITION "${word}"`) as unknown as Answer).hits).toEqual([])
+    }
     const page = reader.describePage('SEARCH CONCEPT "Note" LIMIT 10')
     expect((page.result as unknown as Answer).hits).toHaveLength(1)
     expect(page.nextCursor).not.toBeNull()

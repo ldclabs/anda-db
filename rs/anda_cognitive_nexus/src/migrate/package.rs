@@ -71,6 +71,9 @@ pub struct Vocabulary {
     adopted_predicates: BTreeMap<String, String>,
     #[serde(default)]
     predicate_overrides: BTreeMap<String, String>,
+    /// Legacy rows whose generic option cannot identify a native preference slot.
+    #[serde(default)]
+    pub preference_insights: BTreeMap<u64, String>,
 }
 
 impl Vocabulary {
@@ -222,6 +225,10 @@ impl Vocabulary {
             .iter()
             .filter_map(|row| Some((row.legacy_id, self.concept_ref(row.doc["type"].as_str()?)?)))
             .collect();
+        let names: BTreeMap<_, _> = concepts
+            .iter()
+            .filter_map(|row| Some((format!("C:{}", row.legacy_id), row.doc["name"].as_str()?)))
+            .collect();
         let endpoint = |value: &Json| -> EndpointFacts {
             let reference = value.as_str().unwrap_or("");
             if let Some(id) = reference
@@ -266,7 +273,29 @@ impl Vocabulary {
                         Intent::Write,
                     )
                     .is_ok_and(|(_, v)| v.is_valid());
-                if valid {
+                let ambiguous = reference == cognitive_memory!("prefers")
+                    && matches!(endpoint(&row.doc["object"]), EndpointFacts::Element { schema_ref: Some(ref ty), .. }
+                        if matches!(ty.rsplit('/').next(), Some("Preference" | "Topic" | "Option" | "PreferenceOption" | "LegacyPreferenceOption" | "LegacyTopic")));
+                if ambiguous {
+                    let label = |ep: &Json| {
+                        let key = ep.as_str().unwrap_or_default();
+                        names
+                            .get(key)
+                            .copied()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(key)
+                            .to_string()
+                    };
+                    self.preference_insights.insert(
+                        row.legacy_id,
+                        format!(
+                            "{} preferred {} (KIP 1.x).",
+                            label(&row.doc["subject"]),
+                            label(&row.doc["object"])
+                        ),
+                    );
+                }
+                if valid && !ambiguous {
                     continue;
                 }
                 let reference = aliases.entry(name.to_string()).or_insert_with(|| {

@@ -27,7 +27,6 @@ import {
   KIP_SPEC_REVISION,
   KipSyntaxError,
   checkBatchBudget,
-  checkBudget,
   lower,
   lowerAll,
   parse,
@@ -79,7 +78,6 @@ function toKipError(err: unknown): KipError {
 
 /** Parses to a syntax tree, raising the first error diagnostic. */
 function parseProgram(source: string): Program {
-  checkBudget(source)
   const { ast, diagnostics } = parse(source)
   const fatal = diagnostics.find((d) => d.severity === 'error')
   if (fatal) {

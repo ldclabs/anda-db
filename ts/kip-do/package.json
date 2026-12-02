@@ -1,7 +1,7 @@
 {
   "name": "@ldclabs/kip-do",
-  "version": "0.14.6",
-  "description": "KIP 2.0 (Knowledge Interaction Protocol) Cognitive Nexus on SQLite-backed Cloudflare Durable Objects \u2014 one Nexus per Durable Object.",
+  "version": "0.15.0",
+  "description": "KIP 2.0 (Knowledge Interaction Protocol) Cognitive Nexus on SQLite-backed Cloudflare Durable Objects — one Nexus per Durable Object.",
   "keywords": [
     "kip",
     "knowledge-graph",
@@ -55,17 +55,17 @@
     "codegen:contracts": "node scripts/codegen-contracts.mjs"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.22.0",
-    "@cloudflare/workers-types": "^5.20260924.1",
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^5.20261129.1",
     "typescript": "^7.0.2",
     "vitest": "^4.1.0",
-    "wrangler": "^4.137.0"
+    "wrangler": "^4.169.1"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
-    "@ldclabs/kip-lang": "^2.4.3",
+    "@ldclabs/kip-lang": "^2.5.0",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1"
   }

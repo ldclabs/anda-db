@@ -29,10 +29,14 @@ does not bypass it. Historical reads choose a small version range or per-element
 lookups, charge the visited versions/candidates, and reuse reconstruction per
 kind within one query. See the [paired benchmarks](benchmarks/anda_nexus_2026-09-23/README.md).
 
-Tracks KIP at `f63848e`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
+Tracks KIP at `70ba8f8`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
 [KIP reference](anda_kip.md) and the
 [Anda Brain host-contract guide](anda-brain-nexus-contracts.zh.md).
+
+Both engines ground Proposition keyword search in the predicate reference, its
+discoverable description and the visible string literal object. Use Concept
+search for endpoint display names. META search and KQL search use the same fields.
 
 World time and belief follow the 2.0 draft at that commit. A claim with no
 `from` holds from `{latest: asserted_at}`; `valid_time` endpoints may be

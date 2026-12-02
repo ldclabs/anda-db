@@ -23,7 +23,7 @@ fn capsule_wire() -> Json {
             "external_refs":[],"blobs":{},"handling":{"requirements":[],"source_classification":null,"vendor/note":null},
             "changes":[{"space_id":"s","space_seq":1,"tx_id":"tx1","committed_at":"2026-09-01T00:00:00.000Z","changes":[]}]
         },
-        "integrity":{"digest_profile":"kip-jcs-safe-v1","content_digest":format!("sha256:{}","0".repeat(64)),"covers":"artifact","signatures":[{"suite":"custom","vendor/key":"proof"}]}
+        "integrity":{"digest_profile":"kip-jcs-safe-v1","content_digest":format!("sha256:{}","0".repeat(64)),"covers":"artifact","signatures":[{"algorithm":"ed25519","key_id":"k1","signer":"p","covered_digest":format!("sha256:{}","0".repeat(64)),"signature":"AA".repeat(43)}]}
     })
 }
 

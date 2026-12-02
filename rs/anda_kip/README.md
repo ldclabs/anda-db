@@ -3,8 +3,8 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_kip.svg)](https://crates.io/crates/anda_kip)
 [![Docs.rs](https://docs.rs/anda_kip/badge.svg)](https://docs.rs/anda_kip)
 
-Tracks KIP at `f63848e`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
+Tracks KIP at `70ba8f8`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
 `anda_kip` is the protocol SDK of the [AndaDB](https://github.com/ldclabs/anda-db)
@@ -87,7 +87,7 @@ deliberate change to that file.
 
 ```toml
 [dependencies]
-anda_kip = "0.15"
+anda_kip = "0.16"
 ```
 
 ```rust
@@ -199,7 +199,7 @@ also rebuild the WASM oracle with `pnpm run build:oracle-wasm`.
 ## Vendored KIP documents
 
 The Specification, syntax card, companions, grammars, schemas, profile and
-`brain/` cards are copies of KIP `f63848e`, byte for byte except:
+`brain/` cards are copies of KIP `70ba8f8`, byte for byte except:
 
 - file names drop the `KIP-2.0-` prefix (`KIP-2.0-Memory-Interface.md` →
   `Memory-Interface.md`, `grammar/KIP-2.0-KQL.ebnf` → `grammar/KQL.ebnf`,
@@ -221,6 +221,7 @@ live in `anda_cognitive_nexus/profiles/`.
 - [`Capsule-Specification.md`](./Capsule-Specification.md) — its §37–§41 and §95, the Cognitive Capsule, carried in a companion under the same numbering
 - [`Optional-Profiles-and-Migration.md`](./Optional-Profiles-and-Migration.md) — its §100, §101, §103 and Appendix I: the optional Historical and High-Assurance profiles, and KIP 1.x migration
 - [`Invariants.md`](./Invariants.md) — the invariant registry: the 49 Core invariants and the Cognitive Memory Profile's 49, one list
+- [`brain/KIPVocabulary-basic.md`](./brain/KIPVocabulary-basic.md) — the prompt card for `memory_basic` and the general domain, exposed as `KIP_BASIC_VOCABULARY_CARD`
 - [`Memory-Interface.md`](./Memory-Interface.md) — the optional Agent-to-Brain binding
 - [`grammar/`](./grammar) and [`schemas/`](./schemas) — the normative EBNF grammars and the request / response / change-envelope wire schemas
 - [`KIPSyntax.md`](./KIPSyntax.md) — the LLM-facing syntax reference

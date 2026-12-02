@@ -1216,10 +1216,10 @@ impl<'a> Context<'a> {
                 mode: pattern.mode.as_ref(),
                 threshold: pattern.threshold.as_ref(),
             };
-            let (hits, cap) = crate::meta::inspect::rank(self, &spec, limit).await?;
-            let limit = cap.map_or(limit, |cap| cap.min(limit));
+            let ranked = crate::meta::inspect::rank(self, &spec, limit).await?;
+            let limit = ranked.cap.map_or(limit, |cap| cap.min(limit));
             let mut rows = Vec::new();
-            for (score, id, _) in hits.into_iter().take(limit) {
+            for (score, id, _) in ranked.hits.into_iter().take(limit) {
                 if let Some(view) = self.views.get_mut(&id) {
                     let mut view = view.as_ref().clone();
                     view["retrieval"] = serde_json::json!({"score": score, "mode": "keyword"});

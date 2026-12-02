@@ -4627,6 +4627,15 @@ async fn search_enforces_its_own_field_mask_and_result_limit() {
             .await
             .unwrap();
     }
+    let defined = run_as(&owner, r#"DEFINE PREDICATE "attached_note" { description: "An orthographic annotation.", object: {literal_types:["string"]} }"#).await;
+    assert_eq!(defined.status, TopLevelStatus::Succeeded);
+    let note = run_as(&owner, r#"MUTATE { CREATE CONCEPT ?s {TYPE "Person"} ENSURE PROPOSITION ?p (?s, "attached_note", "jasmine") }"#).await;
+    let id: ElementId = note.first_result().unwrap()["handles"]["p"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    owner.classify(DEFAULT_SPACE, id, "public").await.unwrap();
     let reader = agent(nexus.governance(), "kip:principal:search-mask-reader").await;
     for (actions, fields, max_results) in [
         (vec!["read".into(), "discover".into()], vec![], None),
@@ -4657,6 +4666,22 @@ async fn search_enforces_its_own_field_mask_and_result_limit() {
             .unwrap();
     }
     let session = nexus.session(AuthContext::principal(&reader));
+    for word in ["jasmine", "orthographic"] {
+        let command = format!(r#"SEARCH PROPOSITION "{word}""#);
+        let full = run_as(&owner, &command).await;
+        assert_eq!(
+            full.first_result().unwrap()["hits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let masked = run_as(&session, &command).await;
+        assert_eq!(
+            masked.first_result().unwrap()["hits"],
+            serde_json::json!([])
+        );
+    }
     let masked = run_as(&session, r#"SEARCH CONCEPT "maskedword""#).await;
     assert_eq!(
         masked.first_result().unwrap()["hits"],

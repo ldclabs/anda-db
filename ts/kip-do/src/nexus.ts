@@ -195,9 +195,14 @@ const BUNDLED_BY_REF = new Map<string, SchemaPackage>(
  * integrity failure.
  */
 const SUPERSEDED_BUNDLED = new Map<string, readonly string[]>([
-  // 0.14.0 (KIP 11a82ec)
-  ['kip://profiles/cognitive-memory@2.0.0', ['sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3']],
-  ['kip://domains/general@1.0.0', ['sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87']],
+  ['kip://profiles/cognitive-memory@2.0.0', [
+    'sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3',
+    'sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c',
+  ]],
+  ['kip://domains/general@1.0.0', [
+    'sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87',
+    'sha256:ef27799f6aa0b4960103af8a61334ed40e5452ce69eca1bdcba89d390782253f',
+  ]],
 ])
 
 /** Content digests of the bundled artifacts, each checked once per isolate. */

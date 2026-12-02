@@ -42,6 +42,8 @@ pub const KIP_FORMATION_CARD: &str = include_str!("../brain/KIPFormation.md");
 pub const KIP_MAINTENANCE_CARD: &str = include_str!("../brain/KIPMaintenance.md");
 /// The compact vocabulary of the standard Schema Packages, for use with a role card.
 pub const KIP_VOCABULARY_CARD: &str = include_str!("../brain/KIPVocabulary.md");
+/// The vocabulary card for the `memory_basic` level and the general domain.
+pub const KIP_BASIC_VOCABULARY_CARD: &str = include_str!("../brain/KIPVocabulary-basic.md");
 
 /// Every vendored JSON Schema, keyed by its `$id` and parsed once.
 ///
@@ -115,6 +117,9 @@ pub fn schema_validator(
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct MemoryBundle {
     pub requires: Vec<String>,
+    /// Cumulative vocabulary allowlist, keyed by the package definition kind.
+    #[serde(default)]
+    pub symbols: BTreeMap<String, Vec<String>>,
     /// The Nexus conformance level the binding runs on (§89).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nexus_level: Option<String>,

@@ -1403,12 +1403,12 @@ function search(command: SearchCommand, cx: MetaContext, b: ReadBindings): Json 
 
   const context = reader(cx)
   // One past the page: enough to know whether another page remains.
-  const { hits, cap } = rank(context, command, b, offset + limit + 1)
+  const { hits, cap, descriptions } = rank(context, command, b, offset + limit + 1)
   const searchLimit = cap === null ? limit : Math.min(limit, cap)
   const scored = hits.map(({ score, id, kind, view }) => ({ score, hit: {
     id: formatElementId(id), kind: kind.toLowerCase(), score,
     retrieval: {score, mode: 'keyword'},
-    snippet: snippetOf(kind, view, term), element: view,
+    snippet: snippetOf(kind, view, term, descriptions.get(String(view.predicate_ref ?? ''))), element: view,
   } as JsonMap }))
 
   const total = scored.length
@@ -1615,8 +1615,9 @@ const SNIPPET_WIDTH = 200
  * windowed around the first occurrence of the term. Character based, and the
  * same algorithm as the reference engine, so the two produce the same snippet.
  */
-function snippetOf(kind: ElementKind, view: JsonMap, term: string): string {
-  return windowOf(groundingText(kind, view), term, SNIPPET_WIDTH)
+function snippetOf(kind: ElementKind, view: JsonMap, term: string, description?: string): string {
+  const text = groundingText(kind, view)
+  return windowOf(description ? `${text} ${description}` : text, term, SNIPPET_WIDTH)
 }
 
 function windowOf(text: string, term: string, width: number): string {

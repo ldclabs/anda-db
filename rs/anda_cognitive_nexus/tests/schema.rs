@@ -15,7 +15,8 @@ use anda_cognitive_nexus::{
 };
 use anda_db::database::{AndaDB, DBConfig};
 use object_store::memory::InMemory;
-use std::sync::Arc;
+use serde_json::{Value as Json, json};
+use std::{collections::BTreeMap, sync::Arc};
 
 const SPACE: &str = "space-test";
 const COGNITIVE_MEMORY: &str = anda_cognitive_nexus::profiles::COGNITIVE_MEMORY;
@@ -397,60 +398,52 @@ async fn the_schema_registries_survive_a_reopen() {
     assert!(store.install_package(&tampered, "test").await.is_err());
 }
 
-/// The `cognitive-memory@2.0.0` revision 0.14.0–0.14.4 bundled (KIP 11a82ec):
-/// the current bytes without three explicit `temporal_conflict` defaults and
-/// with the schema pins of that revision.
-fn released_profile() -> SchemaPackage {
-    let mut artifact: serde_json::Value = serde_json::from_str(COGNITIVE_MEMORY).unwrap();
-    for name in ["prefers", "caused_by", "same_as"] {
-        let predicate = artifact["definitions"]["predicates"][name]
-            .as_object_mut()
-            .unwrap();
-        assert!(predicate.remove("temporal_conflict").is_some());
-    }
-    for pin in artifact["manifest"]["validation_schemas"]
-        .as_array_mut()
-        .unwrap()
-    {
-        pin["content_digest"] = match pin["id"].as_str().unwrap() {
-            "urn:kip:2.0:schema:projection" => {
-                "sha256:e6db68772133abd5f5685b710d407a88cf11155c323db798378309f18fdfee68"
-            }
-            "urn:kip:2.0:schema:cognitive-records" => {
-                "sha256:3a844f410f19f7cae6c81253d46260f0e17d7c4a097d1f40ed79cb2f95b7c8c1"
-            }
-            "urn:kip:2.0:schema:schema-package" => {
-                "sha256:226e45427d6498bdeab706999688fbd13a7f2dc35fdc0c7873f4dbb9e2920fcd"
-            }
-            _ => continue,
-        }
-        .into();
-    }
-    artifact["integrity"]["content_digest"] =
-        "sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3".into();
-    SchemaPackage::parse(&artifact.to_string()).unwrap()
-}
-
-/// The `general@1.0.0` revision released beside it, which pinned that profile.
-fn released_general() -> SchemaPackage {
-    let mut artifact: serde_json::Value = serde_json::from_str(GENERAL_DOMAIN).unwrap();
-    artifact["dependencies"][1]["content_digest"] =
-        "sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3".into();
-    artifact["integrity"]["content_digest"] =
-        "sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87".into();
-    SchemaPackage::parse(&artifact.to_string()).unwrap()
+/// Reconstruct the released bytes from their recorded differences. Installation
+/// checks the digest of each reconstructed package before the upgrade runs.
+#[derive(serde::Deserialize)]
+struct ReleasedBundle {
+    kip: String,
+    memory: String,
+    general: String,
+    omit_temporal_conflict: Vec<String>,
+    schema_pins: BTreeMap<String, String>,
 }
 
 #[tokio::test]
 async fn opening_upgrades_the_bundled_revisions_an_earlier_release_installed() {
-    // The draft revises the bundled packages without a version bump. A store
-    // an earlier release bootstrapped holds the old bytes, and every host start
-    // re-installs the bundle, so without the upgrade that store never opens.
+    let releases: Vec<ReleasedBundle> =
+        serde_json::from_str(include_str!("../../../fixtures/kip-bundled-revisions.json")).unwrap();
+    for released in releases {
+        check_bundled_upgrade(released).await;
+    }
+}
+
+async fn check_bundled_upgrade(released: ReleasedBundle) {
+    let mut profile: Json = serde_json::from_str(COGNITIVE_MEMORY).unwrap();
+    for predicate in released.omit_temporal_conflict {
+        profile["definitions"]["predicates"][predicate]
+            .as_object_mut()
+            .unwrap()
+            .remove("temporal_conflict")
+            .unwrap();
+    }
+    for pin in profile["manifest"]["validation_schemas"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if let Some(digest) = released.schema_pins.get(pin["id"].as_str().unwrap()) {
+            pin["content_digest"] = json!(digest);
+        }
+    }
+    profile["integrity"]["content_digest"] = json!(released.memory);
+    let mut general: Json = serde_json::from_str(GENERAL_DOMAIN).unwrap();
+    general["dependencies"][1]["content_digest"] = json!(released.memory);
+    general["integrity"]["content_digest"] = json!(released.general);
     let db = Arc::new(
         AndaDB::connect(
             Arc::new(InMemory::new()),
             DBConfig {
-                name: "bundled_upgrade".to_string(),
+                name: format!("bundled_upgrade_{}", released.kip),
                 description: "schema tests".to_string(),
                 ..Default::default()
             },
@@ -462,11 +455,17 @@ async fn opening_upgrades_the_bundled_revisions_an_earlier_release_installed() {
     // Installing verifies each declared digest against the bytes, so these
     // are the released revisions, not look-alikes.
     store
-        .install_package(&released_profile(), "bundled")
+        .install_package(
+            &SchemaPackage::parse(&profile.to_string()).unwrap(),
+            "bundled",
+        )
         .await
         .unwrap();
     store
-        .install_package(&released_general(), "bundled")
+        .install_package(
+            &SchemaPackage::parse(&general.to_string()).unwrap(),
+            "bundled",
+        )
         .await
         .unwrap();
     let current = SchemaPackage::parse(COGNITIVE_MEMORY).unwrap();
@@ -499,7 +498,7 @@ async fn opening_upgrades_the_bundled_revisions_an_earlier_release_installed() {
     );
     assert_eq!(
         digest("kip://domains/general@1.0.0"),
-        "sha256:ef27799f6aa0b4960103af8a61334ed40e5452ce69eca1bdcba89d390782253f"
+        "sha256:fb3b3d9f4dc043515f4f327c7a459548bafd5854c7fee8bee11b9fdd2eac2c04"
     );
 }
 

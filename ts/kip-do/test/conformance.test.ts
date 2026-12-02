@@ -184,6 +184,16 @@ async function runCase(
     throw new Error('check_requires needs a true request requirement')
   const missing = required.some(([name]) => !Object.hasOwn(capabilities, name) || capabilities[name] === false)
   const expectedError = testCase.expect.check_requires && missing ? 'UnsupportedCapability' : testCase.expect.error
+  const alternatives = testCase.expect.alternative_errors ?? []
+  if (testCase.expect.alternative_errors !== undefined &&
+      (!testCase.expect.error || testCase.expect.check_requires || !Array.isArray(alternatives) ||
+       !alternatives.every(code => typeof code === 'string' && code.length > 0))) {
+    throw new Error('alternative_errors requires an explicit expected error and a list of codes')
+  }
+  const shapes = testCase.expect.result_contains_any
+  if (shapes !== undefined && (!Array.isArray(shapes) || shapes.length === 0)) {
+    throw new Error('result_contains_any requires a nonempty list of partial results')
+  }
   const operations = testCase.operations ?? [{ command: testCase.command!, params: testCase.params }]
   const expectedStatuses = testCase.expect.operation_statuses
   if (expectedStatuses !== undefined && (!Array.isArray(expectedStatuses) ||
@@ -197,6 +207,9 @@ async function runCase(
   })), testCase.envelope)
 
   if ('error' in outcome) {
+    if (outcome.error.code === expectedError || alternatives.includes(outcome.error.code)) {
+      return { kind: 'pass', name: testCase.name }
+    }
     // A capability this engine has not built is a different fact from a wrong
     // answer, and the summary keeps them apart.
     if (
@@ -216,13 +229,11 @@ async function runCase(
         detail: `expected a result, got ${outcome.error.code}: ${outcome.error.message}`,
       }
     }
-    return outcome.error.code === expectedError
-      ? { kind: 'pass', name: testCase.name }
-      : {
-          kind: 'fail',
-          name: testCase.name,
-          detail: `expected ${expectedError}, got ${outcome.error.code}: ${outcome.error.message}`,
-        }
+    return {
+      kind: 'fail',
+      name: testCase.name,
+      detail: `expected ${[expectedError, ...alternatives].join(' or ')}, got ${outcome.error.code}: ${outcome.error.message}`,
+    }
   }
 
   if (expectedError !== undefined) {
@@ -240,7 +251,8 @@ async function runCase(
     (testCase.expect.result === undefined ||
       sameResult(outcome.result, testCase.expect.result as Json, testCase.ordered === true)) &&
     (testCase.expect.result_contains === undefined ||
-      contains(outcome.result, testCase.expect.result_contains))
+      contains(outcome.result, testCase.expect.result_contains)) &&
+    (shapes === undefined || shapes.some(shape => contains(outcome.result, shape)))
   return pass
     ? { kind: 'pass', name: testCase.name }
     : {
@@ -275,8 +287,8 @@ describe.sequential('KIP 2.0 conformance', () => {
   it('runs the same fixtures the reference engine runs', () => {
     // A shrinking suite is a silent loss of coverage; the generator reads the
     // fixture directory, so a bad path shows up here first.
-    expect(FIXTURES.length).toBeGreaterThanOrEqual(22)
-    expect(CASE_COUNT).toBeGreaterThanOrEqual(388)
+    expect(FIXTURES.length).toBeGreaterThanOrEqual(29)
+    expect(CASE_COUNT).toBeGreaterThanOrEqual(467)
   })
 
   for (const fixture of FIXTURES) {
@@ -317,6 +329,9 @@ describe.sequential('KIP 2.0 conformance', () => {
 
     // The list rather than a count, so a *new* gap cannot hide inside a number
     // that happens to match.
-    expect(UNBUILT).toEqual([])
+    expect(UNBUILT).toEqual([
+      'draft-promotion-and-capsule / PREVIEW IMPORT CAPSULE with an unmapped foreign draft symbol fails SchemaPackageUnavailable',
+      'draft-promotion-and-capsule / failed import preview leaves destination draft vocabulary unchanged',
+    ])
   })
 })

@@ -45,6 +45,17 @@ provenance, not independent Evidence or permission.
 - Tuples whose endpoints satisfy the host predicate keep it. Incompatible old
   tuples use a distinct legacy predicate; compatible tuples are not moved away
   from the vocabulary normal host queries use.
+- With the memory profile active, a `prefers` edge to a generic option such as
+  `Preference` or `Topic` becomes an Insight with a migration warning and the
+  source row identity. The compatibility predicate retains the original edge
+  for higher-order references. Concrete option types keep the native predicate.
+- New migrations freeze the source Nexus name, migration timestamp and snapshot
+  digest before writing claims. The digest is SHA-256 over canonical JSON lines
+  `[kind, legacy_id, document]`, Concepts then Propositions in ascending ID,
+  with a final newline per record. Each imported Assertion cites its source row
+  and the shared snapshot as document Evidence. A completed schema migration
+  Activity links the snapshot and migration actor. Previously frozen migration
+  plans finish with their original immutable claim payloads.
 - Imported claims preserve recorded confidence and resolvable attribution.
   Unknown attribution uses the migration actor and retains the original text.
   Nothing creates authenticated ActorBindings, source trust or an observation

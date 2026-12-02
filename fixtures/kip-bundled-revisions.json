@@ -1,0 +1,31 @@
+[
+  {
+    "kip": "11a82ec",
+    "memory": "sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3",
+    "general": "sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87",
+    "omit_temporal_conflict": [
+      "prefers",
+      "caused_by",
+      "same_as"
+    ],
+    "schema_pins": {
+      "urn:kip:2.0:schema:projection": "sha256:e6db68772133abd5f5685b710d407a88cf11155c323db798378309f18fdfee68",
+      "urn:kip:2.0:schema:cognitive-records": "sha256:3a844f410f19f7cae6c81253d46260f0e17d7c4a097d1f40ed79cb2f95b7c8c1",
+      "urn:kip:2.0:schema:capsule": "sha256:474d03b74ed04fbaa7b513510bdc84c07807128bea3664f94f4fe0ea502217d3",
+      "urn:kip:2.0:schema:schema-package": "sha256:226e45427d6498bdeab706999688fbd13a7f2dc35fdc0c7873f4dbb9e2920fcd",
+      "urn:kip:2.0:schema:common": "sha256:74a98cb23df9d6d4ebee5b95cab53b09f15f6a55a854be408005a1113e68a7c1"
+    }
+  },
+  {
+    "kip": "f63848e",
+    "memory": "sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c",
+    "general": "sha256:ef27799f6aa0b4960103af8a61334ed40e5452ce69eca1bdcba89d390782253f",
+    "omit_temporal_conflict": [],
+    "schema_pins": {
+      "urn:kip:2.0:schema:cognitive-records": "sha256:8faaa376bde5d4cb5657a45d778ac8a5c73e4f1d6ee4b139b46e2d3fbf20efb0",
+      "urn:kip:2.0:schema:capsule": "sha256:474d03b74ed04fbaa7b513510bdc84c07807128bea3664f94f4fe0ea502217d3",
+      "urn:kip:2.0:schema:schema-package": "sha256:db975ecda981f3eb9e7662d69befa0e136802ee1c1c54ff0350e3218452a31ed",
+      "urn:kip:2.0:schema:common": "sha256:74a98cb23df9d6d4ebee5b95cab53b09f15f6a55a854be408005a1113e68a7c1"
+    }
+  }
+]

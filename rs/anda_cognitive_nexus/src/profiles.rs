@@ -43,7 +43,7 @@ pub const COGNITIVE_MEMORY_REF: &str = cognitive_memory!();
 
 /// The content digest of the bundled [`COGNITIVE_MEMORY`] revision.
 pub const COGNITIVE_MEMORY_DIGEST: &str =
-    "sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c";
+    "sha256:d9ac14b97268297c5c6718e2a88f21ff3dea36697329bd83c13226fe9216b32e";
 
 /// The minimal general domain package, `kip://domains/general@1.0.0`: places,
 /// organizations, topics and everyday relations. Optional; a host installs it
@@ -68,12 +68,17 @@ pub const GENERAL_DOMAIN_VERSION: &str = "1.0.0";
 pub(crate) const SUPERSEDED_BUNDLED: &[(&str, &[&str])] = &[
     (
         COGNITIVE_MEMORY,
-        // 0.14.0–0.14.4 (KIP 11a82ec)
-        &["sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3"],
+        &[
+            "sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3",
+            "sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c",
+        ],
     ),
     (
         GENERAL_DOMAIN,
-        &["sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87"],
+        &[
+            "sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87",
+            "sha256:ef27799f6aa0b4960103af8a61334ed40e5452ce69eca1bdcba89d390782253f",
+        ],
     ),
 ];
 

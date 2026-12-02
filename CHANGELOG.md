@@ -2,6 +2,22 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_kip 0.16.0 / anda_cognitive_nexus 0.16.0 / @ldclabs/kip-do 0.15.0] — 2026-12-02
+
+- Synced KIP 2.0 at `70ba8f8`, including the memory-level vocabulary, signature
+  proof schemas, bundled package pins and the 467-case engine suite.
+- Both engines search visible Proposition string objects and discoverable
+  predicate descriptions. SQLite Capsule exports pin the Space's draft
+  vocabulary. Existing stores rebuild the affected search index on open.
+- Rust hosts constructing `MemoryBundle` literals can supply the new `symbols`
+  field or use `..Default::default()`. The SDK's `schema_validator` now returns
+  a `jsonschema` 0.64 validator. Upgrade the SDK and Nexus together.
+- `kip-do` now uses `@ldclabs/kip-lang` 2.5 and the updated Cloudflare
+  development tools. Query projections return Proposition literal objects
+  as bare JSON values.
+- New Rust 1.x imports cite a frozen source snapshot. Generic preference options
+  produce an Insight with a migration warning when the memory profile is active.
+
 ## [anda_kip 0.15.0 / anda_cognitive_nexus 0.15.0 / anda_object_store 0.14.1] — 2026-11-19
 
 - Replaced direct Chrono dependencies with Jiff. The public KIP timestamp

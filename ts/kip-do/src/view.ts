@@ -109,7 +109,7 @@ function concept(id: ElementId, row: ConceptRow): JsonMap {
 }
 
 function proposition(id: ElementId, row: PropositionRow): JsonMap {
-  return {
+  const view: JsonMap = {
     ...envelope(id, row),
     ...present({
       subject: row.subject,
@@ -117,6 +117,9 @@ function proposition(id: ElementId, row: PropositionRow): JsonMap {
       object: row.object,
     }),
   }
+  // §9.2 exposes the bare literal, including false, zero and the empty string.
+  if (isJsonMap(row.object) && Object.hasOwn(row.object, 'value')) view.object = row.object.value!
+  return view
 }
 
 function assertion(id: ElementId, row: AssertionRow): JsonMap {

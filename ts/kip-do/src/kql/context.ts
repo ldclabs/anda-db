@@ -382,7 +382,7 @@ export class Context {
       // coordinate, so a coordinate before the merge resolves nothing through
       // it (§48.1).
       view.canonical_subject = this.canonicalEndpoint(element.row.subject as Json)
-      view.canonical_object = this.canonicalEndpoint(element.row.object as Json)
+      if (view.object !== undefined) view.canonical_object = this.canonicalEndpoint(view.object)
     }
     if (visibility.content) {
       redactView(view, constraints, this.readOrigin)

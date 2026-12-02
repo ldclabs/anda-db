@@ -60,6 +60,49 @@ const BATCH: usize = 16;
 struct FrozenPlan {
     vocabulary: Vocabulary,
     package: Json,
+    // Older interrupted migrations must replay the same immutable Assertions.
+    #[serde(default)]
+    source: Option<MigrationSource>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MigrationSource {
+    source_nexus: String,
+    snapshot_digest: String,
+    migrated_at: String,
+}
+
+impl MigrationSource {
+    fn freeze(
+        nexus: &str,
+        concepts: &[LegacyRow],
+        propositions: &[LegacyRow],
+    ) -> Result<Self, KipError> {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        // Canonical JSON Lines, Concepts then Propositions in ascending legacy id.
+        for row in concepts.iter().chain(propositions) {
+            let entry = json!([row.kind, row.legacy_id, row.doc]);
+            hasher.update(anda_kip::try_canonical_json(&entry)?.as_bytes());
+            hasher.update(b"\n");
+        }
+        Ok(Self {
+            source_nexus: nexus.to_string(),
+            snapshot_digest: format!("sha256:{}", hex::encode(hasher.finalize())),
+            migrated_at: crate::time::now(),
+        })
+    }
+
+    async fn evidence(&self, nexus: &CognitiveNexus) -> Result<String, KipError> {
+        let handles = mutate_handles(nexus,
+            r#"MUTATE { CREATE EVIDENCE ?snapshot { CLIENT KEY "kip:migrate:v1:snapshot" SET FIELDS {evidence_class: "document", payload: :source, observed_at: :at} } }"#,
+            Map::from_iter([("source".into(), json!(self)), ("at".into(), json!(self.migrated_at))]),
+        ).await?;
+        handles
+            .get("snapshot")
+            .cloned()
+            .ok_or_else(|| internal("missing snapshot Evidence"))
+    }
 }
 
 fn internal(message: impl std::fmt::Display) -> KipError {
@@ -141,9 +184,17 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
             if let Some(frozen) = staging.get_extension_as::<FrozenPlan>("migration_plan_v1") {
                 frozen
             } else {
-                let mut vocabulary = if let Some(vocabulary) =
-                    staging.get_extension_as::<Vocabulary>("migration_vocabulary_v2")
-                {
+                let previous = staging.get_extension_as::<Vocabulary>("migration_vocabulary_v2");
+                let source = if previous.is_none() {
+                    Some(MigrationSource::freeze(
+                        nexus.store.db.name(),
+                        &concepts,
+                        &propositions,
+                    )?)
+                } else {
+                    None
+                };
+                let mut vocabulary = if let Some(vocabulary) = previous {
                     vocabulary
                 } else {
                     let mut vocabulary = Vocabulary::scan(&concepts, &propositions);
@@ -169,6 +220,7 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
                 let frozen = FrozenPlan {
                     package: vocabulary.artifact()?,
                     vocabulary,
+                    source,
                 };
                 staging
                     .save_extension_from("migration_plan_v1".to_string(), &frozen)
@@ -182,16 +234,19 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
         let actor = ensure_actor(nexus, &vocabulary).await?;
         let concept_ids = load_concepts(nexus, &concepts, &vocabulary).await?;
         let speakers = unambiguous_speakers(&concepts, &concept_ids);
-        let claims = load_propositions(
-            nexus,
-            &propositions,
-            &vocabulary,
-            &concept_ids,
-            &actor,
-            &speakers,
-            &durable_relations(&concepts, &propositions),
-        )
-        .await?;
+        let snapshot_evidence = match &frozen.source {
+            Some(source) if !propositions.is_empty() => Some(source.evidence(nexus).await?),
+            _ => None,
+        };
+        let durable = durable_relations(&concepts, &propositions);
+        let context = ClaimContext {
+            vocabulary: &vocabulary,
+            actor: &actor,
+            speakers: &speakers,
+            durable: &durable,
+            snapshot: frozen.source.as_ref().zip(snapshot_evidence.as_deref()),
+        };
+        let claims = load_propositions(nexus, &propositions, &concept_ids, &context).await?;
         for row in &concepts {
             let metadata = super::values::lifecycle(&row.doc["metadata"], durable_concept(row));
             if super::values::archive(&metadata, &crate::time::now()) {
@@ -204,6 +259,19 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
             }
         }
 
+        if let Some((source, snapshot)) = context.snapshot {
+            let mapping = json!({"package_ref": vocabulary.package_ref(), "preference_warnings": vocabulary.preference_insights});
+            run(nexus, r#"CREATE ACTIVITY ?migration {
+                CLIENT KEY "kip:migrate:v1:activity"
+                SET FIELDS {activity_class: "schema_migration", status: "completed", started_at: :at, parameters_digest: :mapping}
+                SET STRUCTURAL {("inputs", :snapshot) ("associated_actors", :actor)}
+            }"#, Map::from_iter([
+                ("at".into(), json!(source.migrated_at)),
+                ("mapping".into(), json!(crate::schema::contracts::digest(&mapping)?)),
+                ("snapshot".into(), json!({"id": snapshot})),
+                ("actor".into(), json!({"id": actor})),
+            ])).await?;
+        }
         stage::mark_complete(
             &staging,
             json!({
@@ -212,6 +280,7 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
                 "assertions": claims,
                 "package": vocabulary.package_ref(),
                 "actor": actor,
+                "preference_insights": vocabulary.preference_insights.len(),
             }),
         )
         .await?;
@@ -731,6 +800,14 @@ fn endpoint(
     None
 }
 
+struct ClaimContext<'a> {
+    vocabulary: &'a Vocabulary,
+    actor: &'a str,
+    speakers: &'a BTreeMap<String, String>,
+    durable: &'a BTreeSet<u64>,
+    snapshot: Option<(&'a MigrationSource, &'a str)>,
+}
+
 /// Creates the Propositions and their imported Assertions.
 ///
 /// Repeated in passes because a 1.x Proposition could point at another one, and
@@ -740,11 +817,8 @@ fn endpoint(
 async fn load_propositions(
     nexus: &CognitiveNexus,
     rows: &[LegacyRow],
-    vocabulary: &Vocabulary,
     concepts: &BTreeMap<u64, String>,
-    actor: &str,
-    speakers: &BTreeMap<String, String>,
-    durable: &BTreeSet<u64>,
+    context: &ClaimContext<'_>,
 ) -> Result<usize, KipError> {
     let mut created: BTreeMap<String, String> = BTreeMap::new();
     let mut claims = BTreeMap::new();
@@ -807,34 +881,28 @@ async fn load_propositions(
         }
 
         for chunk in ready.chunks(BATCH) {
-            assertions += write_batch(
-                nexus,
-                chunk,
-                vocabulary,
-                actor,
-                speakers,
-                durable,
-                &mut created,
-                &mut claims,
-            )
-            .await?;
+            assertions += write_batch(nexus, chunk, context, &mut created, &mut claims).await?;
         }
         outstanding = deferred;
     }
-    finalize_claims(nexus, rows, &claims, &created, speakers, durable).await?;
+    finalize_claims(
+        nexus,
+        rows,
+        &claims,
+        &created,
+        context.speakers,
+        context.durable,
+    )
+    .await?;
     Ok(assertions)
 }
 
 type Ready = (u64, String, Json, String, String);
 
-#[allow(clippy::too_many_arguments)]
 async fn write_batch(
     nexus: &CognitiveNexus,
     chunk: &[Ready],
-    vocabulary: &Vocabulary,
-    actor: &str,
-    speakers: &BTreeMap<String, String>,
-    durable: &BTreeSet<u64>,
+    context: &ClaimContext<'_>,
     created: &mut BTreeMap<String, String>,
     claims: &mut BTreeMap<String, String>,
 ) -> Result<usize, KipError> {
@@ -842,7 +910,12 @@ async fn write_batch(
     let mut parameters = Map::new();
     let mut assertions = 0usize;
 
-    parameters.insert("actor".to_string(), json!({"id": actor}));
+    let vocabulary = context.vocabulary;
+    parameters.insert("actor".to_string(), json!({"id": context.actor}));
+    if let Some((source, snapshot)) = context.snapshot {
+        parameters.insert("snapshot".into(), json!({"id": snapshot}));
+        parameters.insert("migrated".into(), json!(source.migrated_at));
+    }
 
     for (index, (legacy_id, predicate, properties, subject, object)) in chunk.iter().enumerate() {
         let symbol = vocabulary
@@ -881,7 +954,7 @@ async fn write_batch(
             format!("ret{index}"),
             super::values::retention(&super::values::lifecycle(
                 metadata,
-                durable.contains(legacy_id),
+                context.durable.contains(legacy_id),
             )),
         );
         // A legacy `author` that names exactly one migrated Concept is a
@@ -890,7 +963,7 @@ async fn write_batch(
         let speaker = metadata
             .get("author")
             .and_then(Json::as_str)
-            .and_then(|author| speakers.get(author))
+            .and_then(|author| context.speakers.get(author))
             .cloned();
         let by = match speaker {
             Some(id) => {
@@ -906,11 +979,44 @@ async fn write_batch(
             }
             None => String::new(),
         };
+        let mut evidence = String::new();
+        if let Some((source, _)) = context.snapshot {
+            let mut anchor = json!(source);
+            anchor["legacy_proposition_id"] = json!(format!("P:{legacy_id}"));
+            parameters.insert(format!("anchor{index}"), anchor);
+            parameters.insert(
+                format!("ek{index}"),
+                json!(format!("{MIGRATION_KEY_PREFIX}source:P:{legacy_id}")),
+            );
+            clauses.push(format!(
+                r#"CREATE EVIDENCE ?e{index} {{ CLIENT KEY :ek{index} SET FIELDS {{evidence_class: "document", payload: :anchor{index}, observed_at: :migrated}} SET STRUCTURAL {{("source", :snapshot)}} }}"#
+            ));
+            // The shared snapshot also keeps rows from one import in one corroboration group.
+            evidence = format!(
+                r#" SET STRUCTURAL {{("evidence", ?e{index}) {{role: "support"}} ("evidence", :snapshot) {{role: "support"}}}}"#
+            );
+        }
+        if predicate == "prefers"
+            && let Some(summary) = vocabulary.preference_insights.get(legacy_id)
+        {
+            parameters.insert(
+                format!("ik{index}"),
+                json!(format!("{MIGRATION_KEY_PREFIX}insight:P:{legacy_id}")),
+            );
+            parameters.insert(format!("summary{index}"), json!(summary));
+            let record = json!({"legacy_proposition_id": format!("P:{legacy_id}"), "predicate": predicate,
+                "subject": subject, "object": object, "properties": properties});
+            parameters.insert(format!("pref{index}"), record);
+            clauses.push(format!(
+                r#"CREATE CONCEPT ?i{index} {{ TYPE "{}" CLIENT KEY :ik{index} SET ATTRIBUTES {{summary: :summary{index}, migration_warning: "Unclassified legacy preference option"}} SET FACET "{}/LegacyRecord" {{record: :pref{index}}} }}"#,
+                cognitive_memory!("Insight"), vocabulary.package_ref()
+            ));
+        }
         clauses.push(format!(
             "CREATE ASSERTION ?a{index} {{ CLIENT KEY :ak{index} SET FIELDS {{ \
              proposition: ?p{index}, asserted_by: {by}, stance: \"support\", \
              mode: \"imported\"{confidence_clause}, valid_time: :time{index}, retention: :ret{index} }} \
-             SET FACET \"{}/LegacyRecord\" {{ record: :raw{index} }} }}", vocabulary.package_ref()
+             SET FACET \"{}/LegacyRecord\" {{ record: :raw{index} }}{evidence} }}", vocabulary.package_ref()
         ));
         assertions += 1;
     }

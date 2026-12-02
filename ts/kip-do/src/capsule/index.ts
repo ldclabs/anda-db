@@ -28,6 +28,7 @@ import {
   type JsonMap,
 } from '../json.js'
 import { stripStrength } from '../projection/strength.js'
+import { DRAFT_PACKAGE_REF } from '../schema/draft.js'
 import type { ExportCapsuleCommand } from '../kip/ast.js'
 import { boundValue } from '../kml/value.js'
 import { Context } from '../kql/context.js'
@@ -337,6 +338,12 @@ function schemaDependencies(cx: MetaContext, refs: ReadonlySet<string>): Json {
     if (slash !== -1) packages.add(symbol.slice(0, slash))
   }
   return [...packages].sort().map((reference) => {
+    if (reference === DRAFT_PACKAGE_REF) {
+      // DEFINE stores the draft in the Space's Schema Environment at this snapshot.
+      const digest = cx.env.artifact(reference)?.integrity?.content_digest
+      if (!digest) throw errors.schemaPackageUnavailable(reference)
+      return { package_ref: reference, content_digest: digest }
+    }
     const row = cx.store.packageByRef(reference)
     if (row === null) {
       if (reference === 'kip://core@2.0.0') return { package_ref: reference }
@@ -344,7 +351,6 @@ function schemaDependencies(cx: MetaContext, refs: ReadonlySet<string>): Json {
     }
     const { integrity: _integrity, ...covered } = row.artifact
     return { package_ref: reference, content_digest: 'sha256:' + sha256Text(canonicalJson(covered)) }
-
   }) as Json
 }
 

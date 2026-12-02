@@ -10,7 +10,7 @@
  */
 
 import { errors } from '../errors.js'
-import { isPermitted, redactView, resourceOfElement } from '../governance/index.js'
+import { isPermitted, redactView, resourceOfElement, spaceResource } from '../governance/index.js'
 import { elementId, formatElementId, type ElementId, type ElementKind } from '../id.js'
 import type { JsonMap } from '../json.js'
 import type { Scalar, SearchTarget } from '../kip/ast.js'
@@ -41,6 +41,23 @@ export interface SearchSpec {
   threshold: Scalar | null
 }
 
+function matchingDescriptions(cx: Context, tokens: readonly string[]): Map<string, string> {
+  const descriptions = new Map<string, string>()
+  if (!isPermitted(cx.authority.authorize('discover', spaceResource(), cx.auth).decision)) return descriptions
+  const wanted = new Set(tokens)
+  for (const [id, version] of Object.entries(cx.env.lock.packages)) {
+    if (cx.env.state(id) === 'quarantined') continue
+    const ref = `${id}@${version}`
+    const predicates = cx.env.artifact(ref)?.definitions?.predicates ?? {}
+    for (const [name, def] of Object.entries(predicates)) {
+      if (def.description && segment(def.description).some(token => wanted.has(token))) {
+        descriptions.set(`${ref}/${name}`, def.description)
+      }
+    }
+  }
+  return descriptions
+}
+
 /**
  * Ranks the authorized, redacted corpus for one search, best first. `cap` is
  * the tightest `max_results` a Grant placed on the hits.
@@ -55,7 +72,7 @@ export function rank(
   spec: SearchSpec,
   b: ReadBindings,
   want = Number.POSITIVE_INFINITY,
-): { hits: Hit[]; cap: number | null } {
+): { hits: Hit[]; cap: number | null; descriptions: Map<string, string> } {
   const term = readText(spec.term, b, 'SEARCH')
   if (spec.mode !== null) {
     const mode = readText(spec.mode, b, 'MODE')
@@ -113,9 +130,10 @@ export function rank(
 
   let cap: number | null = null
   const queryTokens = [...new Set(segment(term, MAX_QUERY_TOKENS))]
-  if (!context.historical && context.authority.searchesWholeSpace(context.auth)) {
+  const descriptions = kind === 'Proposition' ? matchingDescriptions(context, queryTokens) : new Map<string, string>()
+  if (descriptions.size === 0 && !context.historical && context.authority.searchesWholeSpace(context.auth)) {
     const hits = rankIndexed(context, kind, queryTokens, withType ?? withPredicate, threshold, want)
-    if (hits !== null) return { hits, cap: null }
+    if (hits !== null) return { hits, cap: null, descriptions }
   }
   // Authorize and redact BEFORE building corpus statistics. Global FTS5 BM25
   // scores leak hidden text, even when the final hit itself is readable.
@@ -139,6 +157,8 @@ export function rank(
     if (withType !== null && lineageText(String(view.schema_ref ?? '')) !== withType) continue
     if (withPredicate !== null && lineageText(String(view.predicate_ref ?? '')) !== withPredicate) continue
     const tokens = searchTokens(kind, view)
+    const description = descriptions.get(String(view.predicate_ref ?? ''))
+    if (description) tokens.push(...segment(description))
     if (tokens.length > 0) documents.push({ id, view, tokens })
   }
   const avgLength = documents.reduce((n, doc) => n + doc.tokens.length, 0) / (documents.length || 1)
@@ -154,7 +174,7 @@ export function rank(
     hits.push({ score, id: doc.id, kind, view: doc.view })
   }
   hits.sort(byRank)
-  return { hits, cap }
+  return { hits, cap, descriptions }
 }
 
 /** The statistics one corpus scores its documents with. */

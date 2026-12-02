@@ -2,8 +2,8 @@
 
 [![npm](https://img.shields.io/npm/v/@ldclabs/kip-do.svg)](https://www.npmjs.com/package/@ldclabs/kip-do)
 
-Tracks KIP at `f63848e`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:6639aa46…`). See the
+Tracks KIP at `70ba8f8`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
 [Anda Brain host-contract guide](../../docs/anda-brain-nexus-contracts.zh.md) for implemented contracts and capability boundaries.
 
 A [KIP](https://github.com/ldclabs/KIP) Cognitive Nexus running inside a
@@ -20,8 +20,10 @@ grammar's behaviour by a differential test.
 npm install @ldclabs/kip-do
 ```
 
-The package version (0.14.6) follows the AndaDB release family and the protocol
-it speaks is KIP `2.0`.
+Version 0.15.0 implements KIP `2.0`. On first open, it upgrades the bundled
+schema packages and rebuilds the Proposition keyword index. Reopen upgraded
+objects with 0.15.0 or later. Queries now return literal `?p.object` and
+`?p.canonical_object` as their JSON values.
 
 ## Timestamp inputs
 
@@ -160,7 +162,7 @@ The oracle currently reports no divergences in either direction across the
 whole corpus. The four it found on the way — the worst of which rounded an
 out-of-range integer instead of refusing it, so a command executed with a
 different number than it said — were fixed upstream in
-`@ldclabs/kip-lang@2.0.1`. The package now depends on `@ldclabs/kip-lang@^2.4.3` for KIP 2.0.
+`@ldclabs/kip-lang@2.0.1`. The package now depends on `@ldclabs/kip-lang@^2.5.0` for KIP 2.0.
 
 ### The error registry
 

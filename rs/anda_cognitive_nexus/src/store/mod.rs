@@ -58,7 +58,7 @@ use anda_db::{
     collection::{Collection, CollectionConfig},
     database::AndaDB,
     error::DBError,
-    index::{BTree, DefaultIndexHooks, IndexHooks},
+    index::{BM25, BTree, DefaultIndexHooks, IndexHooks},
     query::{Filter, RangeQuery},
 };
 use anda_db_schema::{Document, Fv};
@@ -323,6 +323,23 @@ where
 struct SparseIndexHooks;
 
 impl IndexHooks for SparseIndexHooks {
+    fn bm25_index_value<'a>(&self, index: &BM25, doc: &'a Document) -> Option<Cow<'a, str>> {
+        if index.name() != "predicate_ref-object" {
+            return DefaultIndexHooks.bm25_index_value(index, doc);
+        }
+        let Some(Fv::Text(predicate)) = doc.get_field("predicate_ref") else {
+            return None;
+        };
+        let literal = match doc.get_field("object") {
+            Some(Fv::Json(object)) => object.as_str().or_else(|| object.get("value")?.as_str()),
+            _ => None,
+        };
+        Some(match literal {
+            Some(text) => Cow::Owned(format!("{predicate} {text}")),
+            None => Cow::Borrowed(predicate),
+        })
+    }
+
     fn btree_index_depends_on(&self, index: &BTree, field: &str) -> bool {
         match index.name() {
             "query_keys" => matches!(
@@ -541,11 +558,9 @@ async fn init_propositions(c: &mut Collection) -> Result<(), DBError> {
     c.create_btree_index_nx(&["subject_key"]).await?;
     c.create_btree_index_nx(&["object_key"]).await?;
     c.create_btree_index_nx(&["predicate_ref"]).await?;
-    // A Proposition's whole content is its tuple (§12.2), so the only text it
-    // has of its own is the predicate it was written under. The endpoints
-    // carry the words, and they are Concepts and Literals a search reaches on
-    // their own terms.
-    c.create_bm25_index_nx(&["predicate_ref"]).await?;
+    // Creating the new index also backfills existing rows through SparseIndexHooks.
+    c.create_bm25_index_nx(&["predicate_ref", "object"]).await?;
+    c.remove_bm25_index(&["predicate_ref"]).await?;
     Ok(())
 }
 

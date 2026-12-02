@@ -4,8 +4,10 @@ These fixtures are KIP's executable engine suite —
 [`conformance/engine-suite/`](https://github.com/ldclabs/KIP/tree/main/conformance/engine-suite)
 in the KIP repository — copied **byte for byte**. KIP owns them; this
 directory is a pinned copy, not a second suite. The copy was taken at KIP
-`f63848e`, the protocol baseline too, and `manifest.json` records its
-provenance and every revision made on import.
+`70ba8f8`, the protocol baseline too, and `manifest.json` records its
+upstream provenance. At this revision Rust passes all 467 cases. The Durable
+Object passes 465 and skips the two cases requiring `capsule_import`. The
+manifest retains the earlier results recorded by KIP for AndaDB `e9c4959`.
 
 ```bash
 make sync-kip-conformance KIP_REPO=/path/to/KIP   # copy the suite from a KIP checkout
@@ -41,6 +43,8 @@ Both harnesses reproduce KIP's runner (`conformance/engine-runner.mjs`):
   later steps and to every case of the fixture;
 - `expect.result` is compared exactly after normalization; `expect.result_contains`
   matches objects member by member and arrays row by row, allowing extras;
+  `result_contains_any` accepts any one of the declared partial results.
+  `alternative_errors` adds allowed error codes to an explicit error expectation;
   an empty `expect` passes on any result;
 - an explicit `UnsupportedCapability` expectation passes on that error.
   With `expect.check_requires`, the engine must produce the expected result

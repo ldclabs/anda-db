@@ -54,16 +54,12 @@ const CONCEPT: SearchableKind = {
 const PROPOSITION: SearchableKind = {
   fts: 'fts_propositions',
   table: 'propositions',
-  // A Proposition's whole content is its tuple (§12.2), so the only text it
-  // has of its own is the predicate it was written under. The endpoints carry
-  // the words, and they are Concepts and Literals a search reaches on their
-  // own terms.
-  columns: ['predicate_ref'],
-  // The exact symbol, segmented like anything else: `unicode61` splits it at
-  // the scheme and path separators, so `SEARCH PROPOSITION "prefers"` finds
-  // tuples under `kip://profiles/cognitive-memory@2.0.0/prefers` without the
-  // caller having to know the package it came from.
-  textOf: ([predicate]) => [segmentToText(typeof predicate === 'string' ? predicate : '')],
+  columns: ['predicate_ref', 'object'],
+  textOf: ([predicate, object]) => {
+    // Stored literals carry a value wrapper. A rendered literal is its bare scalar.
+    const literal = isJsonMap(object) ? object.value : object
+    return [predicate, literal].map(value => segmentToText(typeof value === 'string' ? value : ''))
+  },
 }
 
 const EVIDENCE: SearchableKind = {
@@ -75,6 +71,9 @@ const EVIDENCE: SearchableKind = {
 
 /** The indexed content in a redacted view, shared by ranking and snippets. */
 export function searchValues(kind: ElementKind, view: Record<string, unknown>): unknown[] {
+  if (kind === 'Proposition') {
+    return [view.predicate_ref, typeof view.object === 'string' ? view.object : undefined]
+  }
   if (kind === 'Evidence') {
     // payload_inline is exposed inside a wrapper; mode and content_ref are
     // not indexed content, and a masked inline member contributes no text.

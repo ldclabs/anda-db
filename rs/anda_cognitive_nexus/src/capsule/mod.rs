@@ -791,10 +791,11 @@ mod tests {
             },
         );
         capsule.integrity.proofs.push(
-            serde_json::json!({"type":"signature","signature":"..."})
-                .as_object()
-                .unwrap()
-                .clone(),
+            serde_json::json!({"algorithm":"ed25519","key_id":"test-key","signer":"test-signer",
+                "covered_digest": digest, "signature":"AA".repeat(43)})
+            .as_object()
+            .unwrap()
+            .clone(),
         );
         assert_eq!(payload_digest(&capsule.payload).unwrap(), digest);
     }

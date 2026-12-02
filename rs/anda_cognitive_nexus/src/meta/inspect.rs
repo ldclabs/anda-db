@@ -27,9 +27,55 @@ use super::describe::{scalar_json, scalar_str, scalar_usize};
 use crate::id::ElementId;
 use crate::kql::Context;
 use crate::store::history::CursorFamily;
+use std::collections::BTreeMap;
 
 /// One ranked, authorized hit: relevance score, element, redacted view.
 pub(crate) type Hit = (f64, ElementId, std::sync::Arc<Json>);
+
+pub(crate) struct Ranked {
+    pub hits: Vec<Hit>,
+    pub cap: Option<usize>,
+    descriptions: BTreeMap<String, String>,
+}
+
+/// Descriptions belong to the snapshot's Schema Environment. Keep the persistent
+/// row index for queries that only match tuple text.
+fn matching_descriptions(cx: &Context<'_>, term: &str) -> BTreeMap<String, String> {
+    let mut matches = BTreeMap::new();
+    if !cx
+        .authority
+        .authorize(
+            crate::governance::Permission::Discover,
+            &Default::default(),
+            cx.auth,
+        )
+        .is_permitted()
+    {
+        return matches;
+    }
+    let mut tokenizer = anda_db_tfs::jieba_tokenizer();
+    let tokens = anda_db_tfs::collect_tokens(&mut tokenizer, term, None);
+    for (id, version) in &cx.env.lock.packages {
+        if !cx.env.state(id).allows_read() {
+            continue;
+        }
+        let reference = format!("{id}@{version}");
+        if let Some(package) = cx.env.artifact(&reference) {
+            for (name, predicate) in &package.definitions.predicates {
+                if !anda_db_tfs::collect_tokens(
+                    &mut tokenizer,
+                    &predicate.description,
+                    Some(&tokens),
+                )
+                .is_empty()
+                {
+                    matches.insert(format!("{reference}/{name}"), predicate.description.clone());
+                }
+            }
+        }
+    }
+    matches
+}
 
 const SEARCH_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const SEARCH_CACHE_ENTRIES: usize = 4;
@@ -108,7 +154,7 @@ pub(crate) fn rank(
     cx: &mut Context<'_>,
     spec: &SearchSpec<'_>,
     want: usize,
-) -> impl Future<Output = Result<(Vec<Hit>, Option<usize>), KipError>> + Send {
+) -> impl Future<Output = Result<Ranked, KipError>> + Send {
     Box::pin(async move {
         let SearchSpec {
             target,
@@ -201,7 +247,13 @@ pub(crate) fn rank(
             }
         };
 
-        if !cx.is_historical()
+        let descriptions = if kind == ElementKind::Proposition {
+            matching_descriptions(cx, &term)
+        } else {
+            BTreeMap::new()
+        };
+        if descriptions.is_empty()
+            && !cx.is_historical()
             && cx.authority.searches_whole_space(cx.auth)
             && let Some(hits) = rank_indexed(
                 cx,
@@ -213,7 +265,11 @@ pub(crate) fn rank(
             )
             .await?
         {
-            return Ok((hits, None));
+            return Ok(Ranked {
+                hits,
+                cap: None,
+                descriptions,
+            });
         }
 
         // A cache contains only searchable text, never time-dependent rendered
@@ -227,6 +283,7 @@ pub(crate) fn rank(
             kind.to_string(),
             with_type,
             with_predicate,
+            descriptions.keys().collect::<Vec<_>>(),
             format!("{:?}:{:?}", cx.authority, cx.auth),
             cx.policy,
             cx.read_origin
@@ -272,7 +329,11 @@ pub(crate) fn rank(
                     );
                     hits.push((score, id, std::sync::Arc::new(view)));
                 }
-                return Ok((hits, corpus.cap));
+                return Ok(Ranked {
+                    hits,
+                    cap: corpus.cap,
+                    descriptions,
+                });
             }
         }
 
@@ -361,7 +422,7 @@ pub(crate) fn rank(
             {
                 continue;
             }
-            let text = grounding_text(kind, rendered.as_ref());
+            let text = grounding_text(kind, rendered.as_ref(), &descriptions);
             corpus_weight = corpus_weight
                 .saturating_add(text.len().saturating_mul(16))
                 .saturating_add(512);
@@ -397,7 +458,11 @@ pub(crate) fn rank(
                 |corpus| corpus.weight,
             );
         }
-        Ok((hits, cap))
+        Ok(Ranked {
+            hits,
+            cap,
+            descriptions,
+        })
     })
 }
 
@@ -443,7 +508,7 @@ fn rank_indexed(
         let collection = cx.store.elements(kind);
         let (fields, symbol_column): (&[&str], &str) = match kind {
             ElementKind::Concept => (&["name", "aliases", "attributes"], "schema_ref"),
-            ElementKind::Proposition => (&["predicate_ref"], "predicate_ref"),
+            ElementKind::Proposition => (&["predicate_ref", "object"], "predicate_ref"),
             _ => (&["payload_inline"], ""),
         };
         let mut filters = vec![
@@ -582,7 +647,11 @@ pub fn search(
             threshold: command.threshold.as_ref(),
         };
         // One past the page: enough to know whether another page remains.
-        let (ranked, cap) = rank(cx, &spec, offset + limit + 1).await?;
+        let Ranked {
+            hits: ranked,
+            cap,
+            descriptions,
+        } = rank(cx, &spec, offset + limit + 1).await?;
         let search_limit = cap.map_or(limit, |cap| cap.min(limit));
         let hits: Vec<(f64, Json)> = ranked
             .into_iter()
@@ -593,7 +662,7 @@ pub fn search(
                         "id": id.to_string(), "kind": id.kind.to_string(),
                         "score": score,
                         "retrieval": {"score": score, "mode": "keyword"},
-                        "snippet": snippet_of(id.kind, rendered.as_ref(), &term),
+                        "snippet": window(&grounding_text(id.kind, rendered.as_ref(), &descriptions), &term, SNIPPET_WIDTH),
                         "element": rendered.as_ref(),
                     }),
                 )
@@ -1110,17 +1179,28 @@ fn declared_package_digest(covered: &Json) -> String {
 /// The characters a search snippet shows.
 const SNIPPET_WIDTH: usize = 200;
 
-/// A safe snippet for a search hit (§66.4): the text the index matched on,
-/// read from the **redacted** view so a masked field stays masked (§88.5),
-/// windowed around the first occurrence of the term.
-fn snippet_of(kind: ElementKind, view: &Json, term: &str) -> String {
-    window(&grounding_text(kind, view), term, SNIPPET_WIDTH)
-}
-
-fn grounding_text(kind: ElementKind, view: &Json) -> String {
+/// Searchable text from the redacted view (§66.4), shared by ranking and snippets.
+fn grounding_text(
+    kind: ElementKind,
+    view: &Json,
+    descriptions: &BTreeMap<String, String>,
+) -> String {
+    if kind == ElementKind::Proposition {
+        let predicate = view["predicate_ref"].as_str();
+        return [
+            predicate,
+            view["object"].as_str(),
+            predicate
+                .and_then(|r| descriptions.get(r))
+                .map(String::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    }
     let fields: &[&Json] = match kind {
         ElementKind::Concept => &[&view["name"], &view["aliases"], &view["attributes"]],
-        ElementKind::Proposition => &[&view["predicate_ref"]],
         // The persistent index holds payload_inline, without the view's
         // mode/content_ref wrapper. Read the same content after redaction.
         ElementKind::Evidence => &[&view["payload"]["inline"]],

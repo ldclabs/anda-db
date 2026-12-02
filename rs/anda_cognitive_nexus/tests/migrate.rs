@@ -252,6 +252,51 @@ async fn a_1_x_database_migrates_on_the_first_2_0_start() {
     .await;
     assert_eq!(dark, json!(["kip://legacy/nexus@1.1.0/Preference"]));
 
+    let insights = query(&nexus, r#"FIND(?i.attributes.summary, ?i.attributes.migration_warning) WHERE { ?i CONCEPT {type: "Insight"} }"#).await;
+    assert_eq!(
+        insights,
+        json!([[
+            "Alice preferred Dark mode (KIP 1.x).",
+            "Unclassified legacy preference option"
+        ]])
+    );
+    assert_eq!(
+        query(
+            &nexus,
+            r#"FIND(COUNT(?p)) WHERE { ?p PROPOSITION (?who, "prefers", ?what) }"#
+        )
+        .await,
+        json!([0])
+    );
+    let sources = query(&nexus, r#"FIND(?e.id, ?e.payload.inline, ?e.observed_at) WHERE { ?e EVIDENCE {evidence_class: "document"} }"#).await;
+    let rows = sources.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "one snapshot and one anchor per legacy edge");
+    let snapshot = rows
+        .iter()
+        .find(|e| e[1].get("legacy_proposition_id").is_none())
+        .unwrap();
+    let source = &snapshot[1];
+    assert_eq!(source["source_nexus"], "migrate_basic");
+    assert_eq!(source["snapshot_digest"].as_str().unwrap().len(), 71);
+    for row in rows {
+        assert_eq!(row[1]["snapshot_digest"], source["snapshot_digest"]);
+        assert_eq!(row[2], source["migrated_at"]);
+    }
+    let activities = query(
+        &nexus,
+        r#"FIND(?x.status, ?x.inputs) WHERE { ?x ACTIVITY {activity_class: "schema_migration"} }"#,
+    )
+    .await;
+    assert_eq!(activities[0][0], "completed");
+    assert_eq!(activities[0][1][0]["id"], snapshot[0]);
+    let citations = query(&nexus, r#"FIND(?a.evidence) WHERE { ?a ASSERTION {} }"#).await;
+    for assertion in citations.as_array().unwrap() {
+        let refs = assertion.as_array().unwrap();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|r| r["role"] == "support"));
+        assert!(refs.iter().any(|r| r["id"] == snapshot[0]));
+    }
+
     // The multi-predicate row fanned out, and each tuple kept its own
     // confidence — the reason the fan-out cannot be collapsed.
     let claims = query(
@@ -500,7 +545,11 @@ async fn a_dry_run_reports_the_plan_and_writes_nothing() {
     // The real migration still runs afterwards, unaffected by having been asked.
     let nexus = open_v2(store, "migrate_dry_run").await;
     let count = query(&nexus, r#"FIND(COUNT(?c)) WHERE { ?c CONCEPT {} }"#).await;
-    assert_eq!(count, json!([4]), "3 migrated concepts plus the actor");
+    assert_eq!(
+        count,
+        json!([5]),
+        "3 source Concepts, the actor and the preference Insight"
+    );
 }
 
 #[tokio::test]
@@ -796,7 +845,7 @@ async fn migration_preserves_large_collections_through_restart() {
     db.close().await.unwrap();
     drop(db);
     let nexus = open_v2(store.clone(), name).await;
-    assert_eq!(nexus.store.concepts().len(), expected.0 + 1); // migration actor
+    assert_eq!(nexus.store.concepts().len(), expected.0 + 2); // migration actor and preference Insight
     assert_eq!(nexus.store.propositions().len(), tuples);
     assert_eq!(nexus.store.assertions().len(), tuples);
     let staging = nexus
@@ -809,7 +858,7 @@ async fn migration_preserves_large_collections_through_restart() {
     nexus.close().await.unwrap();
     drop(nexus);
     let nexus = open_v2(store, name).await;
-    assert_eq!(nexus.store.concepts().len(), expected.0 + 1);
+    assert_eq!(nexus.store.concepts().len(), expected.0 + 2);
     assert_eq!(nexus.store.propositions().len(), tuples);
     assert_eq!(nexus.store.assertions().len(), tuples);
     nexus.close().await.unwrap();

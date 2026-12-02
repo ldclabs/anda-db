@@ -71,8 +71,9 @@ import { rebuildSearch } from './search.js'
  *
  * 9 — `search_docs`, the per-document token counts SEARCH scopes its
  * statistics with. Additive; the full-text rebuild fills it once.
+ * 10 — include string literal objects in the Proposition full-text index.
  */
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 /**
  * The `_system` envelope every element table repeats.
@@ -466,7 +467,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
      name, aliases, attributes, tokenize='unicode61'
    )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS fts_propositions USING fts5(
-     predicate_ref, tokenize='unicode61'
+     predicate_ref, object, tokenize='unicode61'
    )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS fts_evidence USING fts5(
      payload_inline, tokenize='unicode61'
@@ -848,6 +849,10 @@ export function applySchema(sql: SqlStorage): void {
   for (const statement of RUNTIME_STATEMENTS) sql.exec(statement)
   // Before the `CREATE`s, which would otherwise skip the stale definition.
   dropRedefinedIndexes(sql)
+  const ftsColumns = sql.exec<{ name: string }>('PRAGMA table_info(fts_propositions)').toArray()
+  if (ftsColumns.length && !ftsColumns.some(row => row.name === 'object')) {
+    sql.exec('DROP TABLE fts_propositions')
+  }
   // The tables first, then any column a later revision added, then the
   // indexes: an index over a column the table does not have yet cannot be
   // created, and `CREATE TABLE IF NOT EXISTS` does nothing to an old table.
@@ -893,7 +898,7 @@ export function applySchema(sql: SqlStorage): void {
 function rebuildSearchIfStale(sql: SqlStorage): void {
   // The layout suffix names what a rebuild fills beyond the FTS rows, so a
   // database built before `search_docs` existed is rebuilt once.
-  const mark = `${segmenterMark()};docs`
+  const mark = `${segmenterMark()};docs;proposition-object`
   if (metaGet(sql, 'fts_segmenter') === mark) return
   rebuildSearch(sql)
   metaSet(sql, 'fts_segmenter', mark)
