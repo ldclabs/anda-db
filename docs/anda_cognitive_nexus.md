@@ -35,7 +35,9 @@ Tracks KIP at `70ba8f8`, with the draft memory package
 [Anda Brain host-contract guide](anda-brain-nexus-contracts.zh.md).
 
 Both engines ground Proposition keyword search in the predicate reference, its
-discoverable description and the visible string literal object. Use Concept
+discoverable description and the visible string literal object. A predicate's
+current description also matches tuples written under earlier package versions
+or a draft promoted to that predicate. Use Concept
 search for endpoint display names. META search and KQL search use the same fields.
 
 World time and belief follow the 2.0 draft at that commit. A claim with no

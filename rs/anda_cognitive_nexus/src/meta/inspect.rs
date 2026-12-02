@@ -69,9 +69,19 @@ fn matching_descriptions(cx: &Context<'_>, term: &str) -> BTreeMap<String, Strin
                 )
                 .is_empty()
                 {
-                    matches.insert(format!("{reference}/{name}"), predicate.description.clone());
+                    matches.insert(format!("{id}/{name}"), predicate.description.clone());
                 }
             }
+        }
+    }
+    // A tuple keeps its exact draft ref after promotion. A matching description
+    // from the promoted predicate also applies when the draft text didn't match.
+    for promotion in &cx.env.lock.lineage_maps {
+        if promotion.kind == "PredicateType"
+            && !matches.contains_key(&promotion.from)
+            && let Some(description) = matches.get(&promotion.to).cloned()
+        {
+            matches.insert(promotion.from.clone(), description);
         }
     }
     matches
@@ -283,7 +293,7 @@ pub(crate) fn rank(
             kind.to_string(),
             with_type,
             with_predicate,
-            descriptions.keys().collect::<Vec<_>>(),
+            descriptions,
             format!("{:?}:{:?}", cx.authority, cx.auth),
             cx.policy,
             cx.read_origin
@@ -1191,7 +1201,8 @@ fn grounding_text(
             predicate,
             view["object"].as_str(),
             predicate
-                .and_then(|r| descriptions.get(r))
+                .filter(|_| !descriptions.is_empty())
+                .and_then(|r| descriptions.get(&crate::schema::lineage_of(r)))
                 .map(String::as_str),
         ]
         .into_iter()

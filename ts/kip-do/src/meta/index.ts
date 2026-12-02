@@ -104,7 +104,7 @@ import {
   type TransactionRow,
 } from '../store/index.js'
 import { normalizeTime } from '../time.js'
-import { groundingText, rank } from '../kql/search.js'
+import { groundingText, predicateDescription, rank } from '../kql/search.js'
 import {
   capabilities,
   KIP_VERSION,
@@ -1408,7 +1408,7 @@ function search(command: SearchCommand, cx: MetaContext, b: ReadBindings): Json 
   const scored = hits.map(({ score, id, kind, view }) => ({ score, hit: {
     id: formatElementId(id), kind: kind.toLowerCase(), score,
     retrieval: {score, mode: 'keyword'},
-    snippet: snippetOf(kind, view, term, descriptions.get(String(view.predicate_ref ?? ''))), element: view,
+    snippet: snippetOf(kind, view, term, predicateDescription(view, descriptions)), element: view,
   } as JsonMap }))
 
   const total = scored.length

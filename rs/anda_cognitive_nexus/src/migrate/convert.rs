@@ -235,8 +235,8 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
         let concept_ids = load_concepts(nexus, &concepts, &vocabulary).await?;
         let speakers = unambiguous_speakers(&concepts, &concept_ids);
         let snapshot_evidence = match &frozen.source {
-            Some(source) if !propositions.is_empty() => Some(source.evidence(nexus).await?),
-            _ => None,
+            Some(source) => Some(source.evidence(nexus).await?),
+            None => None,
         };
         let durable = durable_relations(&concepts, &propositions);
         let context = ClaimContext {
@@ -950,13 +950,8 @@ async fn write_batch(
             json!({"legacy_id":legacy_id,"predicate":predicate,"properties":properties}),
         );
         parameters.insert(format!("time{index}"), super::values::valid_time(metadata));
-        parameters.insert(
-            format!("ret{index}"),
-            super::values::retention(&super::values::lifecycle(
-                metadata,
-                context.durable.contains(legacy_id),
-            )),
-        );
+        let lifecycle = super::values::lifecycle(metadata, context.durable.contains(legacy_id));
+        parameters.insert(format!("ret{index}"), super::values::retention(&lifecycle));
         // A legacy `author` that names exactly one migrated Concept is a
         // speaker the old system really did record; anything else stays the
         // migration actor, and the string stays an attribute (§12).
@@ -1008,9 +1003,12 @@ async fn write_batch(
                 "subject": subject, "object": object, "properties": properties});
             parameters.insert(format!("pref{index}"), record);
             clauses.push(format!(
-                r#"CREATE CONCEPT ?i{index} {{ TYPE "{}" CLIENT KEY :ik{index} SET ATTRIBUTES {{summary: :summary{index}, migration_warning: "Unclassified legacy preference option"}} SET FACET "{}/LegacyRecord" {{record: :pref{index}}} }}"#,
+                r#"CREATE CONCEPT ?i{index} {{ TYPE "{}" CLIENT KEY :ik{index} SET FIELDS {{retention: :ret{index}}} SET ATTRIBUTES {{summary: :summary{index}, migration_warning: "Unclassified legacy preference option"}} SET FACET "{}/LegacyRecord" {{record: :pref{index}}} }}"#,
                 cognitive_memory!("Insight"), vocabulary.package_ref()
             ));
+            if super::values::archive(&lifecycle, &crate::time::now()) {
+                clauses.push(format!(r#"TRANSITION ?i{index} TO "archived""#));
+            }
         }
         clauses.push(format!(
             "CREATE ASSERTION ?a{index} {{ CLIENT KEY :ak{index} SET FIELDS {{ \

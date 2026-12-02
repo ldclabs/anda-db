@@ -211,6 +211,67 @@ fn now_ms() -> u64 {
 }
 
 #[tokio::test]
+async fn a_concept_only_migration_records_its_snapshot() {
+    let name = "migrate_concepts_only";
+    let store = write_v1(name).await;
+    let db = open_raw(store.clone(), name).await;
+    db.delete_collection("propositions").await.unwrap();
+    db.close().await.unwrap();
+
+    for _ in 0..2 {
+        let nexus = open_v2(store.clone(), name).await;
+        let sources = query(
+            &nexus,
+            r#"FIND(?e.id) WHERE { ?e EVIDENCE {evidence_class: "document"} }"#,
+        )
+        .await;
+        assert_eq!(sources.as_array().unwrap().len(), 1);
+        let activities = query(&nexus, r#"FIND(?x.status, ?x.inputs) WHERE { ?x ACTIVITY {activity_class: "schema_migration"} }"#).await;
+        assert_eq!(activities, json!([["completed", [{"id": sources[0]}]]]));
+        assert_eq!(nexus.store.assertions().len(), 0);
+        nexus.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_retracted_preference_keeps_its_insight_out_of_recall() {
+    let name = "migrate_retracted_preference";
+    let store = write_v1(name).await;
+    let db = open_raw(store.clone(), name).await;
+    let propositions = db
+        .open_collection("propositions".into(), async |_| Ok(()))
+        .await
+        .unwrap();
+    let mut row: V1Proposition = propositions.get_as(1).await.unwrap();
+    row.properties["prefers"]["metadata"] =
+        json!({"author": "Alice", "status": "retracted", "pinned": true});
+    propositions
+        .update(
+            1,
+            std::collections::BTreeMap::from([(
+                "properties".into(),
+                anda_db::schema::Fv::Json(row.properties),
+            )]),
+        )
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+
+    let nexus = open_v2(store, name).await;
+    let active = query(
+        &nexus,
+        r#"FIND(?i.id) WHERE { ?i CONCEPT {type: "Insight"} }"#,
+    )
+    .await;
+    assert_eq!(active, json!([]));
+    let archived = query(&nexus, r#"FIND(?i.attributes.summary, ?i.retention.retention_class) WHERE { ?i CONCEPT {type: "Insight", state: "archived"} }"#).await;
+    assert_eq!(
+        archived,
+        json!([["Alice preferred Dark mode (KIP 1.x).", "pinned"]])
+    );
+}
+
+#[tokio::test]
 async fn a_1_x_database_migrates_on_the_first_2_0_start() {
     let store = write_v1("migrate_basic").await;
     let nexus = open_v2(store, "migrate_basic").await;

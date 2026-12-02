@@ -202,6 +202,16 @@ describe('the draft vocabulary', () => {
       expect(
         nexus.query('FIND(?o.name) WHERE { ?s CONCEPT {name: "Ada"} ?p (?s, "mentors", ?o) }'),
       ).toEqual(['Grace'])
+      nexus.execute('MUTATE { CREATE CONCEPT ?p {TYPE "Person"} ENSURE PROPOSITION ?m (?p, "mentors", ?p) }')
+      const updated = structuredClone(MUSIC)
+      updated.manifest!.version = '1.1.0'
+      updated.definitions!.predicates!.mentors!.description = 'Apprenticeship guidance.'
+      nexus.activatePackages([COGNITIVE_MEMORY, updated])
+      const found = nexus.describe('SEARCH PROPOSITION "apprenticeship" WITH PREDICATE "mentors"') as { hits: JsonMap[] }
+      expect(found.hits).toHaveLength(2)
+      for (const hit of found.hits) expect(hit.snippet).toContain('Apprenticeship')
+      expect(nexus.query('FIND(?p.predicate_ref) WHERE { ?p SEARCH PROPOSITION "apprenticeship" WITH PREDICATE "mentors" LIMIT 5 } ORDER BY ?p.predicate_ref'))
+        .toEqual(['kip://local/draft@0.0.0/mentors', 'kip://test/music@1.0.0/mentors'])
       const past = nexus.describe(`DESCRIBE SCHEMA ENVIRONMENT AS OF SEQ ${unpromoted}`) as JsonMap
       expect(past.lineage_maps).toEqual([])
     })

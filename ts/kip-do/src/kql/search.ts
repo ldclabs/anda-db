@@ -14,7 +14,7 @@ import { isPermitted, redactView, resourceOfElement, spaceResource } from '../go
 import { elementId, formatElementId, type ElementId, type ElementKind } from '../id.js'
 import type { JsonMap } from '../json.js'
 import type { Scalar, SearchTarget } from '../kip/ast.js'
-import { lineageOfSymbol, lineageText } from '../schema/index.js'
+import { lineageText } from '../schema/index.js'
 import { TABLES } from '../store/index.js'
 import { searchCorpus, searchTokens, searchValues, termCounts } from '../store/search.js'
 import { MAX_QUERY_TOKENS, segment } from '../tokenizer.js'
@@ -51,11 +51,23 @@ function matchingDescriptions(cx: Context, tokens: readonly string[]): Map<strin
     const predicates = cx.env.artifact(ref)?.definitions?.predicates ?? {}
     for (const [name, def] of Object.entries(predicates)) {
       if (def.description && segment(def.description).some(token => wanted.has(token))) {
-        descriptions.set(`${ref}/${name}`, def.description)
+        descriptions.set(`${id}/${name}`, def.description)
       }
     }
   }
+  for (const promotion of cx.env.lock.lineage_maps ?? []) {
+    const description = descriptions.get(promotion.to)
+    if (promotion.kind === 'PredicateType' && description && !descriptions.has(promotion.from)) {
+      descriptions.set(promotion.from, description)
+    }
+  }
   return descriptions
+}
+
+/** The visible description for this tuple, including earlier versions of its predicate. */
+export function predicateDescription(view: JsonMap, descriptions: ReadonlyMap<string, string>): string | undefined {
+  if (descriptions.size === 0 || typeof view.predicate_ref !== 'string') return undefined
+  return descriptions.get(lineageText(view.predicate_ref))
 }
 
 /**
@@ -93,22 +105,12 @@ export function rank(
   }
   // §20.14: a symbol in a search narrows to its lineage, so a hit written
   // under an earlier package version is still a hit.
-  const withType =
-    spec.with_type === null
-      ? null
-      : lineageOfSymbol(
-          context.env.resolveSymbol('ConceptType', readText(spec.with_type, b, 'WITH TYPE'), 'read'),
-        )
-  const withPredicate =
-    spec.with_predicate === null
-      ? null
-      : lineageOfSymbol(
-          context.env.resolveSymbol(
-            'PredicateType',
-            readText(spec.with_predicate, b, 'WITH PREDICATE'),
-            'read',
-          ),
-        )
+  const withType = spec.with_type === null ? null : new Set(context.env.identityLineages(
+    'ConceptType', context.env.resolveSymbolText('ConceptType', readText(spec.with_type, b, 'WITH TYPE'), 'read'),
+  ))
+  const withPredicate = spec.with_predicate === null ? null : new Set(context.env.identityLineages(
+    'PredicateType', context.env.resolveSymbolText('PredicateType', readText(spec.with_predicate, b, 'WITH PREDICATE'), 'read'),
+  ))
 
   let kind: ElementKind
   switch (spec.target) {
@@ -154,10 +156,10 @@ export function rank(
     if (readable === null) continue
     const view = structuredClone(readable)
     redactView(view, decision.constraints, context.readOrigin)
-    if (withType !== null && lineageText(String(view.schema_ref ?? '')) !== withType) continue
-    if (withPredicate !== null && lineageText(String(view.predicate_ref ?? '')) !== withPredicate) continue
+    if (withType !== null && !withType.has(lineageText(String(view.schema_ref ?? '')))) continue
+    if (withPredicate !== null && !withPredicate.has(lineageText(String(view.predicate_ref ?? '')))) continue
     const tokens = searchTokens(kind, view)
-    const description = descriptions.get(String(view.predicate_ref ?? ''))
+    const description = predicateDescription(view, descriptions)
     if (description) tokens.push(...segment(description))
     if (tokens.length > 0) documents.push({ id, view, tokens })
   }
@@ -225,7 +227,7 @@ function rankIndexed(
   context: Context,
   kind: ElementKind,
   queryTokens: readonly string[],
-  lineage: string | null,
+  lineages: ReadonlySet<string> | null,
   threshold: number,
   want: number,
 ): Hit[] | null {
@@ -233,7 +235,7 @@ function rankIndexed(
   const lengths = new Map<number, number>()
   let total = 0
   for (const doc of searchCorpus(context.store.sql, kind, context.space)) {
-    if (lineage !== null && lineageText(doc.symbol) !== lineage) continue
+    if (lineages !== null && !lineages.has(lineageText(doc.symbol))) continue
     lengths.set(doc.id, doc.len)
     total += doc.len
   }

@@ -419,6 +419,51 @@ async fn a_promotion_joins_the_lineages_and_keeps_exact_references() {
     )
     .await;
     assert_eq!(mentored, json!(["Grace"]));
+
+    // A new package description also grounds tuples written under the draft or v1.
+    ok(
+        &nexus,
+        r#"MUTATE { CREATE CONCEPT ?p {TYPE "Person"} ENSURE PROPOSITION ?m (?p, "mentors", ?p) }"#,
+    )
+    .await;
+    let mut updated = SchemaPackage::parse(MUSIC).unwrap();
+    updated.manifest.version = "1.1.0".into();
+    updated
+        .definitions
+        .predicates
+        .get_mut("mentors")
+        .unwrap()
+        .description = "Apprenticeship guidance.".into();
+    nexus.install_package(&updated, "test").await.unwrap();
+    let mut lock = nexus
+        .store
+        .schema_environment(DEFAULT_SPACE)
+        .await
+        .unwrap()
+        .lock;
+    lock.packages
+        .insert("kip://test/music".into(), "1.1.0".into());
+    nexus.activate_schema(DEFAULT_SPACE, lock).await.unwrap();
+    let hits = ok(
+        &nexus,
+        r#"SEARCH PROPOSITION "apprenticeship" WITH PREDICATE "mentors""#,
+    )
+    .await;
+    let hits = hits["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .all(|hit| hit["snippet"].as_str().unwrap().contains("Apprenticeship"))
+    );
+    let refs = ok(&nexus, r#"FIND(?p.predicate_ref) WHERE { ?p SEARCH PROPOSITION "apprenticeship" WITH PREDICATE "mentors" LIMIT 5 } ORDER BY ?p.predicate_ref"#).await;
+    assert_eq!(
+        refs,
+        json!([
+            "kip://local/draft@0.0.0/mentors",
+            "kip://test/music@1.0.0/mentors"
+        ])
+    );
+
     // A read before the promotion does not see the mapping.
     let past = ok(
         &nexus,

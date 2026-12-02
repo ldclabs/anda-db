@@ -6,9 +6,9 @@ description: Build and maintain Rust applications using AndaDB, including schema
 # AndaDB
 
 Use the checked-out source as the authority for API signatures and behavior.
-This skill targets the workspace's 0.14 release family (Rust edition 2024,
-MSRV 1.95). Crate patch versions can diverge; check each `Cargo.toml` when
-pinning versions. Examples use the public `anda_db` re-exports.
+The workspace uses Rust edition 2024 with MSRV 1.95. Crates are versioned
+independently. Check each crate's `Cargo.toml` when pinning a dependency.
+Examples use the public `anda_db` re-exports.
 
 ## Choose the relevant reference
 
