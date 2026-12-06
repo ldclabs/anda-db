@@ -2,6 +2,96 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_kip 0.16.1 / anda_cognitive_nexus 0.16.1 / @ldclabs/kip-do 0.15.1 / anda_db 0.14.4] — 2026-12-06
+
+Format-compatible hardening, throughput, and memory-reduction release across
+the Rust workspace, standalone services, and TypeScript engine (`anda_db_btree`
+0.14.3, `anda_db_tfs` 0.14.3, `anda_db_hnsw` 0.14.2, `anda_object_store` 0.14.2,
+`anda_db_schema` 0.14.1, `anda_kip_wasm` 0.14.2, `anda_cognitive_nexus_server`
+0.14.2, `anda_db_server` 0.14.2, `anda_db_shard_proxy` 0.14.2, `cf-tokenizer`
+1.0.1). Existing `0.14` stores and checked-in format fixtures remain readable
+without migration.
+
+- `anda_object_store` (0.14.2): fixed legacy GET preconditions so absent ETags
+  no longer match `*`; avoided extra copies for single-segment `PutPayload`
+  writes; enforced `WHOLE_READ_BYTES` before buffering encrypted downloads;
+  detected stripped auth tags when `committed_at_ms` is present; compacted
+  upload ciphertext tails only when at least 75% of the backing buffer is dead.
+- `anda_db_schema` (0.14.1): added a direct `serde` serializer/deserializer for
+  `Document` and `FieldValue` that skips intermediate `cbor2::Value` DOM trees
+  while preserving CBOR major types, integer struct-key handling, fixed-length
+  sequence checks, non-human-readable map keys, and automatic fallback for
+  `@@`-prefixed `cbor2` marker types.
+- `anda_db_btree` (0.14.3), `anda_db_tfs` (0.14.3): deduplicated stored keys
+  and tokens behind `Arc` wrappers (`SharedKey` / `SharedToken`); omitted the
+  per-posting position hash map for strictly monotonic B-Tree posting lists;
+  added bounded concurrent bucket load and flush APIs; clamped
+  `BM25Config::bucket_overload_size` to at least 64, added a legacy bucket ID
+  cap and explicit `legacy_format` tracking, used saturating arithmetic, and
+  collapsed scoped BM25 scoring to a single pass.
+- `anda_db_hnsw` (0.14.2): removed `papaya` in favor of a compact `u32` slot
+  graph, dense layer-0 reverse edges, and unified `structural_lock -> graph ->
+  entry_point` lock ordering; added NEON and runtime-detected AVX2+FMA distance
+  kernels with a zero-distance duplicate fast path; retained bounded
+  generation-stamped visited scratch with a sparse overflow set above 1M slots;
+  preserved document-ID tie-breaking; released the graph lock before
+  `get_vector_with` callbacks; and computed per-node upper size bounds during
+  flush preflight while resolving wire adjacency one upload at a time.
+- `anda_db` (0.14.4): shared one object cache per database with per-handle
+  ownership checks so reopened collections never serve stale bytes after an
+  unacknowledged `PUT`; enforced hard cumulative byte bounds on streaming reads
+  and CBOR encoding; fixed short-chunk zstd header sniffing and `BoundedReader`
+  pointer invariants; reused thread-local zstd contexts; decoded concatenated
+  data and skippable zstd frames under a single plaintext budget while
+  rejecting trailing garbage and truncated follow-up frame headers consistently
+  across `fetch_bytes` and `stream_reader`; switched document ID allocation to
+  checked CAS; skipped full document clones, unique-key leases, and mutation
+  intents when an update touches no indexed fields while preserving read-back
+  legacy field values on indexed updates; and wired concurrent B-Tree/BM25 I/O.
+- `anda_kip` (0.16.1), `anda_kip_wasm` (0.14.2): added ASCII keyword fast-path
+  dispatch to `parse_kip` (preserving fallback error wording), zero-allocation
+  AST number validation, stack-allocated nesting checks, and depth/node budgets
+  (with iterative `contains_search` and `KipValue` walks) across transported
+  ASTs including `WhereClause::Filter`; replaced intermediate `serde_json::json!`
+  envelopes in `anda_kip_wasm` and rebuilt the vendored parser oracle and error
+  registry.
+- `anda_cognitive_nexus` (0.16.1), `@ldclabs/kip-do` (0.15.1): hardened the
+  Rust `REGEX` cache (pattern byte limit, NFA/DFA size limits, out-of-lock
+  compilation, bounded LRU); prepared column indices, folded constants, and
+  precompiled constant regexes once per `apply_filter` with recursion depth
+  guards; aligned KQL string ordering (`FILTER`, `ORDER BY`, `MIN`, `MAX`) to
+  Unicode NFC (§9.6) in both engines; switched `Binding::eq` and `value_key` to
+  zero-DOM iterative paths, boxed `Binding::Virtual`, deduplicated
+  `elements_of` directly by `ElementId`, and indexed `left_join_bounded` /
+  `anti_join` once; bounded the `Arc<SchemaEnvironment>` LRU cache (keeping
+  owned snapshots on public `Store::schema_environment(_at)`), loaded
+  projection policies lazily on query/META paths, cached `Arc<Element>` rows
+  with `FxHashMap`, finished all sibling collection opens/reopens before
+  returning errors (`futures::join!`), serialized writes per MemorySpace with
+  LIFO `space_lock -> lock` ordering and post-space-lock recovery checks, and
+  took exclusive Nexus access for `PREVIEW` (including `PREVIEW IMPORT CAPSULE`)
+  and cross-Space catalog reads. Also includes the prior migration and lineage
+  fixes: Concept-only 1.x imports record their frozen source snapshot,
+  preference Insights preserve source claim retention/archival state, and
+  predicate description search matches across package versions and draft
+  promotions in both engines.
+- Low-level internal modules (`anda_cognitive_nexus::kql` and `tx`): callers
+  inspecting `Context.env`, `Transaction.env`, `Context::load`, or
+  `Binding::Virtual` now receive `Arc<SchemaEnvironment>`,
+  `Option<Arc<Element>>`, and `Binding::Virtual(Box<VirtualBinding>)`.
+- Servers, proxy, and tokenizer: built `anda_cognitive_nexus_server` (0.14.2)
+  with `--profile release-speed` in its Dockerfile, refreshed its tracked
+  `Cargo.lock`, bounded `truncate_request` termination, reopened poisoned
+  `kip_logs` handles, and used SHA3-256 + `black_box` constant-time key checks;
+  added `--cache-max-bytes` (`CACHE_MAX_BYTES`, default 64 MiB) and fixed-width
+  32-byte digest comparisons to `anda_db_server` (0.14.2); added
+  `--shutdown-timeout-secs`, multi-header `X-Forwarded-For` merging, generic
+  HTTP 500 error responses (logging raw `sqlx` errors server-side), and
+  SHA3-256 constant-time key checks to `anda_db_shard_proxy` (0.14.2); and
+  added explicit `opt-level = 3`, bounded `spawn_blocking` concurrency,
+  `oneshot`-based `SIGINT`/`SIGTERM` drain shutdown, truncated error echo for
+  unknown `mode`, and borrowed deduplication keys to `cf-tokenizer` (1.0.1).
+
 ## [anda_kip 0.16.0 / anda_cognitive_nexus 0.16.0 / @ldclabs/kip-do 0.15.0] — 2026-12-02
 
 - Synced KIP 2.0 at `70ba8f8`, including the memory-level vocabulary, signature

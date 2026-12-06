@@ -1985,11 +1985,12 @@ fn streaming_decompress_with_ctx(
             return Err(format!("decompressed output exceeds max_size {max_size}"));
         }
 
-        // zstd is ready for the next frame at a frame boundary, including a
-        // skippable frame between two data frames.
+        // zstd resets cleanly at each frame boundary (including skippable
+        // frames). Require consuming the full input so trailing garbage or a
+        // truncated follow-up frame header fails identically to
+        // `stream_reader` (`multiple_members(true)`) and `find_decompressed_size`.
         if hint == 0 {
-            let rest = &data[in_buf.pos()..];
-            if !zstd_compressed(rest) && !matches!(rest, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]) {
+            if in_buf.pos() == data.len() {
                 return Ok(out);
             }
             continue;
@@ -2523,6 +2524,63 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn buffered_and_streamed_reads_reject_trailing_bytes_after_unknown_size_zstd_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let storage = create_test_storage().await;
+        let payload = vec![b'z'; 4096];
+        let mut encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
+        encoder.write_all(&payload).await.unwrap();
+        encoder.shutdown().await.unwrap();
+        let unknown_size_frame = encoder.into_inner();
+        assert_eq!(
+            zstd_safe::find_decompressed_size(&unknown_size_frame).unwrap(),
+            None,
+            "stream-encoded frame must exercise streaming_decompress_with_ctx"
+        );
+
+        storage
+            .inner
+            .object_store
+            .put(
+                &storage.full_path("unknown_ok"),
+                unknown_size_frame.clone().into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.fetch_bytes("unknown_ok").await.unwrap().0.as_ref(),
+            payload
+        );
+
+        for (name, suffix) in [
+            ("trailing_garbage", b"garbage".as_slice()),
+            ("truncated_magic", &[0x28, 0xb5]),
+        ] {
+            let mut bad = unknown_size_frame.clone();
+            bad.extend_from_slice(suffix);
+            storage
+                .inner
+                .object_store
+                .put(&storage.full_path(name), bad.into())
+                .await
+                .unwrap();
+            assert!(
+                storage.fetch_bytes(name).await.is_err(),
+                "fetch_bytes must reject {name}"
+            );
+            let mut out = Vec::new();
+            let streamed = storage
+                .stream_reader(name)
+                .await
+                .unwrap()
+                .read_to_end(&mut out)
+                .await;
+            assert!(streamed.is_err(), "stream_reader must reject {name}");
+        }
     }
 
     #[tokio::test]

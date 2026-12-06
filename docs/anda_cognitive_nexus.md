@@ -288,7 +288,7 @@ receipt rather than claiming a transition that did not happen.
 **`CognitiveNexus` serializes writes within each MemorySpace.** A reader
 waits for the preceding writer in its Space and completes any pending recovery
 before reading. Transactions in different Spaces can proceed concurrently.
-Recovery and cross-Space catalog reads take exclusive access to the Nexus.
+Recovery, previews, and cross-Space catalog reads take exclusive access to the Nexus.
 These guarantees apply to a single live writer instance per database.
 
 ---

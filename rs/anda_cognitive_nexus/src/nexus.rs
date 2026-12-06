@@ -48,22 +48,24 @@ use crate::store::space::SpaceDraft;
 /// The default MemorySpace a request runs against when it names none.
 pub const DEFAULT_SPACE: &str = "kip:space:default";
 
-/// Shared guard over the global Nexus lock and one MemorySpace's lock.
+/// Shared guard over one MemorySpace's lock and the global Nexus lock.
 ///
-/// Field declaration order guarantees the space lock drops before the global lock.
+/// Field declaration order guarantees the global lock drops before the Space
+/// lock (reverse of the `space_lock -> lock` acquisition order).
 pub(crate) struct SpaceReadGuard<'a> {
-    _space: OwnedRwLockReadGuard<()>,
     _global: RwLockReadGuard<'a, ()>,
+    _space: OwnedRwLockReadGuard<()>,
 }
 
-/// Shared global guard plus an exclusive lock over one MemorySpace.
+/// Exclusive lock over one MemorySpace paired with a shared global guard.
 ///
 /// Allows single-space KML transactions on disjoint spaces to execute
 /// concurrently while global operations (`flush`, governance, `DEFINE`, poison
-/// recovery) acquire `lock.write()` exclusively.
+/// recovery) acquire `lock.write()` exclusively. Field declaration order drops
+/// the global lock before the Space lock.
 pub(crate) struct SpaceWriteGuard<'a> {
-    _space: OwnedRwLockWriteGuard<()>,
     _global: RwLockReadGuard<'a, ()>,
+    _space: OwnedRwLockWriteGuard<()>,
 }
 
 /// A KIP 2.0 Cognitive Nexus backed by Anda DB.
@@ -122,8 +124,8 @@ impl CognitiveNexus {
         })
     }
 
-    /// Recover a prepared commit before a read can observe any after-images,
-    /// then lock the target Space shared so disjoint spaces may write in parallel.
+    /// Lock the target Space shared so disjoint spaces may write in parallel,
+    /// then recover any prepared commit left by an earlier writer before reading.
     pub(crate) fn read_guard<'a>(
         &'a self,
         space: &str,
@@ -133,14 +135,14 @@ impl CognitiveNexus {
             let space_guard = space_lock.read_owned().await;
             let global = self.healthy_global_read().await?;
             Ok(SpaceReadGuard {
-                _space: space_guard,
                 _global: global,
+                _space: space_guard,
             })
         })
     }
 
-    /// Acquires shared global access and an exclusive lock over one Space for
-    /// single-space KML writes.
+    /// Acquires an exclusive lock over one Space and shared global access
+    /// (completing any pending recovery) for single-space KML writes.
     pub(crate) fn space_write_guard<'a>(
         &'a self,
         space: &str,
@@ -150,8 +152,8 @@ impl CognitiveNexus {
             let space_guard = space_lock.write_owned().await;
             let global = self.healthy_global_read().await?;
             Ok(SpaceWriteGuard {
-                _space: space_guard,
                 _global: global,
+                _space: space_guard,
             })
         })
     }
@@ -1609,12 +1611,14 @@ impl Session {
     /// approval settlement; previews do not consume approvals (§63.2).
     fn run_read(&self, call: &Call<'_>, read: Read<'_>) -> impl Future<Output = Response> + Send {
         Box::pin(async move {
-            // KML previews write temporary shells. Space catalog reads may observe
-            // sequence updates in a Space other than the request's own.
+            // KML previews write temporary shells, and capsule import previews
+            // read the destination Space (which may differ from `call.space`).
+            // Space catalog reads may likewise observe sequence updates in
+            // another Space.
             let _write_guard = if matches!(
                 read,
                 Read::Meta(
-                    anda_kip::MetaCommand::Preview(anda_kip::PreviewCommand::Kml(_))
+                    anda_kip::MetaCommand::Preview(_)
                         | anda_kip::MetaCommand::List(anda_kip::ListCommand {
                             target: anda_kip::ListTarget::Spaces,
                             ..
@@ -2165,5 +2169,41 @@ mod tests {
             queued.await;
             assert!(!nexus.store.has_pending_commit_recovery());
         }
+    }
+
+    #[tokio::test]
+    async fn preview_import_capsule_waits_for_concurrent_writer_in_target_space() {
+        let db = Arc::new(
+            AndaDB::connect(
+                Arc::new(object_store::memory::InMemory::new()),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let nexus = CognitiveNexus::connect(db).await.unwrap();
+        let writer = nexus.space_write_guard("kip:space:other").await.unwrap();
+        let session = nexus.system_session();
+        let request = Request::default();
+        let operation = Operation::default();
+        let auth = AuthContext::system();
+        let call = Call {
+            space: DEFAULT_SPACE,
+            request: &request,
+            operation: &operation,
+            auth: &auth,
+        };
+        let preview_cmd = anda_kip::MetaCommand::Preview(anda_kip::PreviewCommand::ImportCapsule {
+            capsule: anda_kip::Scalar::Literal(anda_kip::KipValue::String("{}".into())),
+            into: anda_kip::Scalar::Literal(anda_kip::KipValue::String("kip:space:other".into())),
+        });
+        let mut preview = std::pin::pin!(session.run_read(&call, Read::Meta(&preview_cmd)));
+        assert!(
+            futures::poll!(&mut preview).is_pending(),
+            "PREVIEW IMPORT CAPSULE must serialize against writers in the target Space"
+        );
+        drop(writer);
+        let response = preview.await;
+        assert_ne!(response.status, anda_kip::TopLevelStatus::Succeeded);
     }
 }

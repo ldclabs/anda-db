@@ -24,16 +24,17 @@ Durable Objects.
 
 Rust crates are independently versioned. See each crate's `Cargo.toml` for its version.
 
-| Package                                                                  | Version |
-| ------------------------------------------------------------------------ | ------- |
-| `anda_cognitive_nexus`, `anda_kip`                                       | 0.16.0  |
-| `@ldclabs/kip-do` (npm)                                                  | 0.15.0  |
-| `anda_db`                                                                | 0.14.3  |
-| `anda_db_btree`, `anda_db_tfs`                                             | 0.14.2  |
-| `anda_db_hnsw`, `anda_db_shard_proxy`, `anda_kip_wasm`, `anda_object_store` | 0.14.1  |
-| `anda_cognitive_nexus_server`, `anda_db_server`, `anda_cognitive_nexus_py` | 0.14.1  |
-| other Rust crates                                                        | 0.14.0  |
-| `cf-tokenizer` (standalone service, own versioning)                      | 1.0.0   |
+| Package                                                                     | Version |
+| --------------------------------------------------------------------------- | ------- |
+| `anda_cognitive_nexus`, `anda_kip`                                          | 0.16.1  |
+| `@ldclabs/kip-do` (npm)                                                     | 0.15.1  |
+| `anda_db`                                                                   | 0.14.4  |
+| `anda_db_btree`, `anda_db_tfs`                                              | 0.14.3  |
+| `anda_db_hnsw`, `anda_db_shard_proxy`, `anda_kip_wasm`, `anda_object_store` | 0.14.2  |
+| `anda_cognitive_nexus_server`, `anda_db_server`                             | 0.14.2  |
+| `anda_db_schema`, `anda_cognitive_nexus_py`                                 | 0.14.1  |
+| `anda_db_derive`, `anda_db_utils`                                           | 0.14.0  |
+| `cf-tokenizer` (standalone service, own versioning)                         | 1.0.1   |
 
 - Rust 1.95 or newer is required (edition 2024).
 - The workspace tracks KIP `70ba8f8` for protocol version `2.0`, with the
