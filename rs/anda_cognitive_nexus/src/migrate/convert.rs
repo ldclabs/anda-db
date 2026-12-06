@@ -201,7 +201,7 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
                     // Hand every name the Space can already resolve to whoever declares it, so
                     // a 1.x `Person` becomes the host's `Person` rather than a second symbol
                     // spelled the same way. What is left has no owner and is declared below.
-                    let env = nexus.store.schema_environment(DEFAULT_SPACE).await?;
+                    let env = nexus.store.shared_schema_environment(DEFAULT_SPACE).await?;
                     vocabulary.resolve(&env);
                     vocabulary.resolve_legacy_endpoints(&env, &concepts, &propositions);
                     // The actor every migrated Assertion is attributed to needs a type, and no
@@ -522,7 +522,7 @@ fn activate_legacy_package(
 
         let mut lock = nexus
             .store
-            .schema_environment(DEFAULT_SPACE)
+            .shared_schema_environment(DEFAULT_SPACE)
             .await?
             .lock
             .clone();
@@ -636,7 +636,7 @@ fn load_concepts(
     vocabulary: &Vocabulary,
 ) -> impl Future<Output = Result<BTreeMap<u64, String>, KipError>> + Send {
     Box::pin(async move {
-        let environment = nexus.store.schema_environment(DEFAULT_SPACE).await?;
+        let environment = nexus.store.shared_schema_environment(DEFAULT_SPACE).await?;
         let mnemonic = environment
             .resolve_symbol(
                 crate::schema::SymbolKind::Facet,

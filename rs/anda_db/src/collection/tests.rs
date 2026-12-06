@@ -3469,6 +3469,32 @@ async fn test_foreign_metadata_writer_poisons_handle() -> Result<(), DBError> {
     Ok(())
 }
 
+#[tokio::test]
+async fn reopened_collection_reads_a_committed_update_after_lost_ack() -> Result<(), DBError> {
+    let (store, faults) = fault_store();
+    let db = AndaDB::connect(store, DBConfig::default()).await?;
+    let collection = create_test_collection(&db, async |_| Ok(())).await?;
+    let id = collection
+        .add_from(&create_test_doc(0, "before", 20, vec![]))
+        .await?;
+    collection.flush(unix_ms()).await?;
+    assert_eq!(collection.get_as::<TestDoc>(id).await?.name, "before");
+    faults.push_rule(FaultRule {
+        kind: FaultKind::ErrorAfter,
+        ..FaultRule::fail_once(FaultOp::Put, Collection::doc_path(id))
+    });
+    let rename = |name: &str| BTreeMap::from([("name".into(), Fv::Text(name.into()))]);
+    assert!(collection.update(id, rename("committed")).await.is_err());
+    assert!(collection.is_poisoned());
+
+    let reopened = db
+        .open_collection(collection.name().to_string(), async |_| Ok(()))
+        .await?;
+    assert_eq!(reopened.get_as::<TestDoc>(id).await?.name, "committed");
+    reopened.update(id, rename("next")).await?;
+    db.close().await
+}
+
 /// An object-store PUT may commit before the caller observes its result.
 /// Cancelling `add` in that interval poisons the handle; the durable WAL
 /// intent makes the reopened generation recover the committed document
@@ -5091,6 +5117,26 @@ async fn oversized_legacy_history_can_reindex_and_update_status_but_not_be_newly
     let read: History = collection.get_as(id).await?;
     assert_eq!(read.status, "completed");
     assert_eq!(read.messages, messages);
+    collection
+        .update(
+            id,
+            BTreeMap::from([
+                ("messages".into(), Fv::Json(serde_json::json!([]))),
+                ("status".into(), Fv::Text("archived".into())),
+            ]),
+        )
+        .await?;
+    let archived: History = collection.get_as(id).await?;
+    assert_eq!(archived.messages, serde_json::json!([]));
+    assert_eq!(
+        collection
+            .query_all_ids(Filter::Field((
+                "status".into(),
+                RangeQuery::Eq(Fv::Text("archived".into())),
+            )))
+            .await?,
+        vec![id]
+    );
     db.close().await?;
     Ok(())
 }

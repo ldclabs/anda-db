@@ -192,6 +192,14 @@ fn test_config_validation_normalization_and_accessors() {
             .unwrap(),
         vec![1.0, 2.0]
     );
+    index
+        .get_vector_with(42, |_| {
+            assert!(
+                index.graph.try_write().is_some(),
+                "callback must run outside the graph lock"
+            );
+        })
+        .unwrap();
 }
 
 #[test]

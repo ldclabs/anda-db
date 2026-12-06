@@ -113,10 +113,7 @@ pub(crate) struct EnvironmentCache {
 
 impl EnvironmentCache {
     pub(crate) fn get(&mut self, space_id: &str, version: u64) -> Option<Arc<SchemaEnvironment>> {
-        let (_, (env, last_used)) = self
-            .entries
-            .iter_mut()
-            .find(|((space, ver), _)| *ver == version && space == space_id)?;
+        let (env, last_used) = self.entries.get_mut(&(space_id.to_owned(), version))?;
         self.tick = self.tick.wrapping_add(1);
         *last_used = self.tick;
         Some(Arc::clone(env))
@@ -262,16 +259,18 @@ macro_rules! collections {
                     let governance_fut = Box::pin(
                         crate::governance::store::GovernanceStore::open(db.clone()),
                     );
-                    let ($($field,)* governance) = futures::try_join!($($field,)* governance_fut)?;
+                    // An open can already be publishing a collection or an index
+                    // when a sibling fails. Let every started operation finish.
+                    let ($($field,)* governance) = futures::join!($($field,)* governance_fut);
                     let opened = Self {
                         db,
-                        governance,
+                        governance: governance?,
                         evaluation_rules: crate::evaluation::EvaluationRules::default(),
                         host_capabilities: Arc::new(parking_lot::RwLock::new(Default::default())),
                         issued_cursors: Arc::new(parking_lot::Mutex::new(Default::default())),
                         search_scopes: Arc::new(parking_lot::Mutex::new(Default::default())),
                         search_corpora: Arc::new(parking_lot::Mutex::new(Default::default())),
-                        $($field,)*
+                        $($field: $field?,)*
                         environments: Arc::new(parking_lot::Mutex::new(EnvironmentCache::default())),
                         active_commit_rows: Arc::new(AtomicUsize::new(0)),
                         commit_recovery_needed: Arc::new(AtomicBool::new(false)),
@@ -298,7 +297,9 @@ macro_rules! collections {
                         let $field = Box::pin(self.reload($name, $init));
                     )*
                     let governance_fut = Box::pin(self.governance.reopen());
-                    let ($($field,)* ()) = futures::try_join!($($field,)* governance_fut)?;
+                    let ($($field,)* governance) = futures::join!($($field,)* governance_fut);
+                    governance?;
+                    $(let $field = $field?;)*
                     $(self.$field.set($field);)*
                     Ok(())
                 })
@@ -1555,6 +1556,34 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_parallel_open_leaves_other_collections_retryable() {
+        use anda_object_store::fault::{FaultGate, FaultKind, FaultOp, FaultRule, FaultStore};
+        let (backend, faults) = FaultStore::wrap(object_store::memory::InMemory::new());
+        let db = Arc::new(
+            AndaDB::connect(Arc::new(backend), Default::default())
+                .await
+                .unwrap(),
+        );
+        let gate = FaultGate::new();
+        faults.push_rule(FaultRule {
+            kind: FaultKind::PauseAfter(gate.clone()),
+            ..FaultRule::fail_once(FaultOp::Put, format!("{CONCEPTS}/ids.cbor"))
+        });
+        faults.push_rule(FaultRule::fail_once(
+            FaultOp::Put,
+            format!("{PROPOSITIONS}/ids.cbor"),
+        ));
+        let mut opening = std::pin::pin!(Store::open(db.clone()));
+        tokio::select! {
+            _ = &mut opening => panic!("open returned while another collection was being created"),
+            _ = gate.wait_entered() => {}
+        }
+        gate.release();
+        assert!(opening.await.is_err());
+        Store::open(db).await.unwrap();
+    }
 
     #[test]
     fn every_element_kind_reaches_its_own_collection() {

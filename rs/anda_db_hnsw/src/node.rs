@@ -123,6 +123,26 @@ impl GraphNode {
             })
     }
 
+    /// Upper bound without computing a distance or expanding slot adjacency.
+    pub fn encoded_size_bound(&self, generation: u64) -> Result<usize, crate::HnswError> {
+        let empty = NodeRef {
+            vec: &[],
+            ..self.wire(&[], generation)
+        };
+        let base =
+            cbor2::serialized_size(&empty).map_err(|source| crate::HnswError::Serialization {
+                name: "node".into(),
+                source: source.into(),
+            })? as usize;
+        // Both outer CBOR array headers can grow by at most 8 bytes. Each
+        // vector component is a u16 and each edge is a pair of a u64 and u16.
+        let base = (base + 16).saturating_add(self.vector.len().saturating_mul(3));
+        Ok(self.neighbors.iter().fold(base, |size, layer| {
+            size.saturating_add(9)
+                .saturating_add(layer.len().saturating_mul(1 + 9 + 3))
+        }))
+    }
+
     pub fn encode(
         &self,
         wire_neighbors: &[Vec<(u64, bf16)>],

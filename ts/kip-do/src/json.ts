@@ -120,6 +120,11 @@ export function compareCodePoints(left: string, right: string): number {
   return left.length === right.length ? 0 : left.length < right.length ? -1 : 1
 }
 
+/** KQL scalar string comparisons use the NFC spelling of each value (§9.6). */
+export function compareLiteralStrings(left: string, right: string): number {
+  return left === right ? 0 : compareCodePoints(left.normalize('NFC'), right.normalize('NFC'))
+}
+
 /**
  * Where a UTF-16 code unit falls in code-point order at the first difference.
  *

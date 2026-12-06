@@ -165,22 +165,15 @@ async fn main() {
     println!(
         "cf-tokenizer v{TOKENIZER_VERSION} listening on {addr} (max_concurrent={max_concurrent})"
     );
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    tokio::spawn({
-        let shutdown = shutdown.clone();
-        async move {
-            shutdown_signal().await;
-            shutdown.notify_waiters();
-        }
-    });
-    let serve = axum::serve(listener, app).with_graceful_shutdown({
-        let shutdown = shutdown.clone();
-        async move { shutdown.notified().await }
+    let (started, draining) = tokio::sync::oneshot::channel();
+    let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = started.send(());
     });
     tokio::select! {
         result = serve => result.expect("serve"),
         _ = async {
-            shutdown.notified().await;
+            let _ = draining.await;
             tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT).await;
         } => {
             eprintln!("cf-tokenizer shutdown drain deadline exceeded, exiting");

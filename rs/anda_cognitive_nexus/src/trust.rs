@@ -144,7 +144,7 @@ fn validate_references(
 ) -> impl Future<Output = Result<(), KipError>> + Send {
     Box::pin(async move {
         configuration.validate()?;
-        let env = session.nexus.store.schema_environment(space).await?;
+        let env = session.nexus.store.shared_schema_environment(space).await?;
         for rule in &configuration.rules {
             for reference in std::iter::once(&rule.actor_ref).chain(rule.context_ref.iter()) {
                 let id = crate::ElementId::parse_kind(reference, anda_kip::ElementKind::Concept)?;

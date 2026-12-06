@@ -171,7 +171,7 @@ impl Transaction {
         Box::pin(async move {
             let space = store.get_space(space_id).await?;
             let env = store
-                .schema_environment_at(space_id, space.schema_environment_version)
+                .shared_schema_environment_at(space_id, space.schema_environment_version)
                 .await?;
             let cx = WriteContext::tentative(&space, origin)?;
             Ok(Self::at_context(store, cx, env, dry_run, authority, auth))
@@ -231,7 +231,7 @@ impl Transaction {
         auth: AuthContext,
     ) -> impl Future<Output = Result<Self, KipError>> + Send {
         Box::pin(async move {
-            let env = store.schema_environment(space).await?;
+            let env = store.shared_schema_environment(space).await?;
             let seq = store.get_space(space).await?.seq;
             let cx = WriteContext {
                 space: space.into(),

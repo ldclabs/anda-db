@@ -296,7 +296,7 @@ impl Store {
             // The draft package and its promotions are Space history, not a host's
             // to drop (§20.16): an activation carries them forward.
             let current = self
-                .schema_environment_at(space_id, space.schema_environment_version)
+                .shared_schema_environment_at(space_id, space.schema_environment_version)
                 .await?;
             lock.retain_space_local(&current.lock);
             if !lock.draft.is_empty()
@@ -415,7 +415,7 @@ impl Store {
                 )));
             }
             anda_kip::check_draft_definition(kind, &definition)?;
-            let env = self.schema_environment(space_id).await?;
+            let env = self.shared_schema_environment(space_id).await?;
             if let Some(existing) = env.name_taken(symbol_kind, name) {
                 return Err(KipError::new(
                     KipErrorCode::SchemaSymbolConflict,
@@ -532,7 +532,7 @@ impl Store {
                     "only Concept Types and Predicates are drafted, and so promoted (§20.16)",
                 ));
             }
-            let env = self.schema_environment(space_id).await?;
+            let env = self.shared_schema_environment(space_id).await?;
             let prefix = format!("{}/", anda_kip::DRAFT_PACKAGE_REF);
             let name = from.strip_prefix(&prefix).unwrap_or(from);
             let drafted = match kind {
@@ -673,14 +673,21 @@ impl Store {
         })
     }
 
-    /// The Space's current Schema Environment.
+    /// An owned snapshot of the Space's current Schema Environment.
     pub fn schema_environment(
+        &self,
+        space_id: &str,
+    ) -> impl Future<Output = Result<SchemaEnvironment, KipError>> + Send {
+        Box::pin(async move { Ok((*self.shared_schema_environment(space_id).await?).clone()) })
+    }
+
+    pub(crate) fn shared_schema_environment(
         &self,
         space_id: &str,
     ) -> impl Future<Output = Result<Arc<SchemaEnvironment>, KipError>> + Send {
         Box::pin(async move {
             let space = self.get_space(space_id).await?;
-            self.schema_environment_at(space_id, space.schema_environment_version)
+            self.shared_schema_environment_at(space_id, space.schema_environment_version)
                 .await
         })
     }
@@ -694,42 +701,52 @@ impl Store {
         &self,
         space_id: &str,
         version: u64,
-    ) -> Result<Arc<SchemaEnvironment>, KipError> {
-        static CORE_ONLY_ENV: std::sync::LazyLock<Arc<SchemaEnvironment>> =
-            std::sync::LazyLock::new(|| Arc::new(SchemaEnvironment::core_only()));
-        // Version 0 is the environment a Space has before anything is
-        // activated: Core, and nothing else.
-        if version == 0 {
-            return Ok(Arc::clone(&CORE_ONLY_ENV));
-        }
-        if let Some(cached) = self.cached_environment(space_id, version) {
-            return Ok(cached);
-        }
-        let collection = self.schema_envs();
-        let ids = collection
-            .query_all_ids(anda_db::query::Filter::And(vec![
-                Box::new(eq_field("space", Fv::Text(space_id.to_string()))),
-                Box::new(eq_field("version", Fv::U64(version))),
-            ]))
-            .await
-            .map_err(db_error)?;
-        let id = ids.first().ok_or_else(|| {
-            KipError::new(
-                KipErrorCode::HistoricalSchemaUnavailable,
-                format!(
-                    "this Nexus has no Schema Environment version {version} for Space \
+    ) -> Result<SchemaEnvironment, KipError> {
+        Ok((*self.shared_schema_environment_at(space_id, version).await?).clone())
+    }
+
+    pub(crate) fn shared_schema_environment_at(
+        &self,
+        space_id: &str,
+        version: u64,
+    ) -> impl Future<Output = Result<Arc<SchemaEnvironment>, KipError>> + Send {
+        Box::pin(async move {
+            static CORE_ONLY_ENV: std::sync::LazyLock<Arc<SchemaEnvironment>> =
+                std::sync::LazyLock::new(|| Arc::new(SchemaEnvironment::core_only()));
+            // Version 0 is the environment a Space has before anything is
+            // activated: Core, and nothing else.
+            if version == 0 {
+                return Ok(Arc::clone(&CORE_ONLY_ENV));
+            }
+            if let Some(cached) = self.cached_environment(space_id, version) {
+                return Ok(cached);
+            }
+            let collection = self.schema_envs();
+            let ids = collection
+                .query_all_ids(anda_db::query::Filter::And(vec![
+                    Box::new(eq_field("space", Fv::Text(space_id.to_string()))),
+                    Box::new(eq_field("version", Fv::U64(version))),
+                ]))
+                .await
+                .map_err(db_error)?;
+            let id = ids.first().ok_or_else(|| {
+                KipError::new(
+                    KipErrorCode::HistoricalSchemaUnavailable,
+                    format!(
+                        "this Nexus has no Schema Environment version {version} for Space \
                      {space_id:?}"
-                ),
-            )
-        })?;
-        let row: SchemaEnvRow = collection.get_as(*id).await.map_err(db_error)?;
-        let lock: SchemaLock = serde_json::from_value(row.lock).map_err(|err| {
-            KipError::internal_error(format!("a stored Schema Lock is unreadable: {err}"))
-        })?;
-        let available = self.installed_packages().await?;
-        let environment = Arc::new(SchemaEnvironment::resolve(row.version, lock, &available)?);
-        self.remember_environment(space_id, version, &environment);
-        Ok(environment)
+                    ),
+                )
+            })?;
+            let row: SchemaEnvRow = collection.get_as(*id).await.map_err(db_error)?;
+            let lock: SchemaLock = serde_json::from_value(row.lock).map_err(|err| {
+                KipError::internal_error(format!("a stored Schema Lock is unreadable: {err}"))
+            })?;
+            let available = self.installed_packages().await?;
+            let environment = Arc::new(SchemaEnvironment::resolve(row.version, lock, &available)?);
+            self.remember_environment(space_id, version, &environment);
+            Ok(environment)
+        })
     }
 
     /// Installs the built-in Core package if it is not already present.

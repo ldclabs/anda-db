@@ -794,7 +794,10 @@ pub fn export_capsule(
             let seq = cx.resolve_as_of(as_of).await?;
             cx.as_of = Some(seq);
             let version = cx.store.schema_version_at(&cx.space, seq).await?;
-            cx.env = cx.store.schema_environment_at(&cx.space, version).await?;
+            cx.env = cx
+                .store
+                .shared_schema_environment_at(&cx.space, version)
+                .await?;
         }
         let mut options = anda_kip::Map::new();
         if let Some(block) = &command.options {

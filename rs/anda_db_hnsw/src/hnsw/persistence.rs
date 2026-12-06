@@ -625,24 +625,25 @@ impl HnswIndex {
             return Ok(FlushOutcome::NoChanges);
         };
         let generation = snapshot.metadata.stats.version;
-        let node_wire_and_sizes = snapshot
-            .nodes
-            .iter()
-            .map(|node| {
-                let wire = self.resolve_wire_neighbors(node, |slot| {
-                    snapshot.neighbor_refs.get(&slot).map(Arc::as_ref)
-                })?;
-                let size = node.encoded_size(&wire, generation)?;
-                Ok::<_, HnswError>((wire, size))
+        let wire_neighbors = |node: &GraphNode| {
+            self.resolve_wire_neighbors(node, |slot| {
+                snapshot.neighbor_refs.get(&slot).map(Arc::as_ref)
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        if node_wire_and_sizes
-            .iter()
-            .any(|(_, size)| *size > options.max_in_flight_bytes)
-        {
-            return Err(self.operation_error("A node exceeds the configured flush byte budget"));
+        };
+        let mut reservations = Vec::with_capacity(snapshot.nodes.len());
+        for node in &snapshot.nodes {
+            let mut size = node.encoded_size_bound(generation)?;
+            if size > options.max_in_flight_bytes {
+                size = node.encoded_size(&wire_neighbors(node)?, generation)?;
+                if size > options.max_in_flight_bytes {
+                    return Err(
+                        self.operation_error("A node exceeds the configured flush byte budget")
+                    );
+                }
+            }
+            reservations.push(size);
         }
-        // Reject deterministic size/encoding failures before external I/O.
+        // Reject oversized payloads before external I/O.
         let ids = self.encode_ids(snapshot.ids.clone())?;
         if ids.len() > options.max_in_flight_bytes {
             return Err(
@@ -675,19 +676,20 @@ impl HnswIndex {
                 && pending.len() < options.node_concurrency
             {
                 let node = &snapshot.nodes[offset];
-                let (wire, size) = &node_wire_and_sizes[offset];
-                let size = *size;
+                let size = reservations[offset];
                 if size > options.max_in_flight_bytes - in_flight_bytes {
                     break;
                 }
-                let bytes = match node.encode_sized(wire, generation, size) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        first_error = Some(error);
-                        break;
-                    }
-                };
-                debug_assert_eq!(bytes.len(), size);
+                let bytes =
+                    match wire_neighbors(node).and_then(|wire| node.encode(&wire, generation)) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            first_error = Some(error);
+                            break;
+                        }
+                    };
+                debug_assert!(bytes.len() <= size);
+                let size = bytes.len();
                 let future = node_f(node.id, bytes);
                 pending.push(async move { (size, future.await) });
                 in_flight_bytes += size;

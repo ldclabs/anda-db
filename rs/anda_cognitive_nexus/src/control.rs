@@ -600,7 +600,7 @@ impl Session {
             // Removing an edge cannot introduce a cycle. Reopening a source can
             // expose identity collisions, which must be checked before staging.
             // Key scope is the type lineage after promotions (§7.3, §20.16).
-            let env = store.schema_environment(space).await?;
+            let env = store.shared_schema_environment(space).await?;
             for (field, value) in [
                 ("canonical_id", &old_row.canonical_id),
                 ("key", &old_row.key),

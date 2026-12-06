@@ -549,14 +549,16 @@ impl HnswIndex {
     where
         F: FnOnce(&[bf16]) -> R,
     {
-        let graph = self.graph.read();
-        graph
+        let vector = self
+            .graph
+            .read()
             .get_by_id(id)
-            .map(|node| f(node.vector.as_ref()))
+            .map(|node| Arc::clone(&node.vector))
             .ok_or_else(|| HnswError::NotFound {
                 name: self.name.clone(),
                 id,
-            })
+            })?;
+        Ok(f(&vector))
     }
 
     /// Inserts a vector.

@@ -9,7 +9,8 @@
 //!
 //! `anda_db` has no multi-collection transaction, so a KML statement writes
 //! several rows one at a time. What stops a reader from seeing half of that is
-//! this struct's `RwLock`: mutations take it exclusively, reads take it shared.
+//! the Space lock: mutations take it exclusively and reads take it shared.
+//! A global lock excludes all Space operations during recovery and catalog reads.
 //! Within one process that is genuine atomic visibility (Spec §29). Across
 //! processes there is nothing to coordinate — `anda_db` allows one live writer
 //! per database — so the guarantee is not weaker than the storage underneath
@@ -73,8 +74,8 @@ pub struct CognitiveNexus {
     /// The Space a request runs against when its envelope names none.
     default_space: String,
     pub(crate) lock: Arc<RwLock<()>>,
-    /// Per-space read/write locks; always acquired *after* `lock.read()` and
-    /// *before* `approval_lock`.
+    /// Acquire the Space lock before checking recovery under the global lock.
+    /// A writer ahead of us in the same Space may leave a prepared commit behind.
     space_locks: Arc<parking_lot::Mutex<FxHashMap<String, Arc<RwLock<()>>>>>,
     approval_lock: Arc<Mutex<()>>,
     pub(crate) resume_verifiers: Arc<crate::attention::resume::ResumeVerifiers>,
@@ -129,8 +130,8 @@ impl CognitiveNexus {
     ) -> impl Future<Output = Result<SpaceReadGuard<'a>, KipError>> + Send {
         let space_lock = self.space_lock(space);
         Box::pin(async move {
-            let global = self.healthy_global_read().await?;
             let space_guard = space_lock.read_owned().await;
+            let global = self.healthy_global_read().await?;
             Ok(SpaceReadGuard {
                 _space: space_guard,
                 _global: global,
@@ -146,8 +147,8 @@ impl CognitiveNexus {
     ) -> impl Future<Output = Result<SpaceWriteGuard<'a>, KipError>> + Send {
         let space_lock = self.space_lock(space);
         Box::pin(async move {
-            let global = self.healthy_global_read().await?;
             let space_guard = space_lock.write_owned().await;
+            let global = self.healthy_global_read().await?;
             Ok(SpaceWriteGuard {
                 _space: space_guard,
                 _global: global,
@@ -430,7 +431,7 @@ impl CognitiveNexus {
             // spelled the same way. Outside the write guard, because the load runs
             // its KML through the ordinary engine — which takes that guard itself.
             crate::migrate::load(self).await?;
-            Ok((*self.store.schema_environment(space_id).await?).clone())
+            self.store.schema_environment(space_id).await
         })
     }
 
@@ -446,7 +447,7 @@ impl CognitiveNexus {
     ) -> impl Future<Output = Result<SchemaEnvironment, KipError>> + Send {
         Box::pin(async move {
             let _guard = self.lock.write().await;
-            let current = self.store.schema_environment(space_id).await?;
+            let current = self.store.shared_schema_environment(space_id).await?;
             let mut lock = lock;
             crate::migrate::retain_legacy_package(&current.lock, &mut lock);
             lock.retain_space_local(&current.lock);
@@ -1608,13 +1609,20 @@ impl Session {
     /// approval settlement; previews do not consume approvals (§63.2).
     fn run_read(&self, call: &Call<'_>, read: Read<'_>) -> impl Future<Output = Response> + Send {
         Box::pin(async move {
-            // KML previews reserve and discard transaction shells. Serialize them
-            // with writers even though they do not commit cognitive changes.
+            // KML previews write temporary shells. Space catalog reads may observe
+            // sequence updates in a Space other than the request's own.
             let _write_guard = if matches!(
                 read,
-                Read::Meta(anda_kip::MetaCommand::Preview(
-                    anda_kip::PreviewCommand::Kml(_)
-                ))
+                Read::Meta(
+                    anda_kip::MetaCommand::Preview(anda_kip::PreviewCommand::Kml(_))
+                        | anda_kip::MetaCommand::List(anda_kip::ListCommand {
+                            target: anda_kip::ListTarget::Spaces,
+                            ..
+                        })
+                        | anda_kip::MetaCommand::Describe(anda_kip::DescribeTarget::Space {
+                            value: Some(_)
+                        })
+                )
             ) {
                 let guard = self.nexus.lock.write().await;
                 if let Err(error) = self.nexus.store.reopen_if_poisoned().await {
@@ -1968,9 +1976,7 @@ impl Session {
 
     /// Serializes the commands that could otherwise spend one approval twice.
     ///
-    /// Only the read paths need it: a KML statement already runs under the
-    /// exclusive write lock, and taking a second lock under it would only add
-    /// a way to deadlock.
+    /// Readers and writers in different Spaces can otherwise settle concurrently.
     async fn approval_guard(
         &self,
         base: &[Authorization],
@@ -2124,4 +2130,40 @@ fn require_control_space(expected: &str, actual: &str) -> Result<(), KipError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anda_db::database::AndaDB;
+
+    #[tokio::test]
+    async fn queued_space_operations_recover_after_the_previous_writer_exits() {
+        let db = Arc::new(
+            AndaDB::connect(
+                Arc::new(object_store::memory::InMemory::new()),
+                Default::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let nexus = CognitiveNexus::connect(db).await.unwrap();
+        for read in [true, false] {
+            let writer = nexus.space_write_guard(DEFAULT_SPACE).await.unwrap();
+            let mut queued = std::pin::pin!(async {
+                if read {
+                    drop(nexus.read_guard(DEFAULT_SPACE).await.unwrap());
+                } else {
+                    drop(nexus.space_write_guard(DEFAULT_SPACE).await.unwrap());
+                }
+            });
+            assert!(futures::poll!(&mut queued).is_pending());
+            let mut row = nexus.store.track_commit_row();
+            row.mark_inserted();
+            drop(row);
+            drop(writer);
+            queued.await;
+            assert!(!nexus.store.has_pending_commit_recovery());
+        }
+    }
 }

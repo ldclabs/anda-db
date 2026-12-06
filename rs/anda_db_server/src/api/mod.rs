@@ -417,18 +417,13 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-/// Constant-time comparison over fixed-length SHA3-256 digests so neither key
-/// contents nor key length leak through branch timing.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use sha3::{Digest, Sha3_256};
-
-    let da = Sha3_256::digest(a);
-    let db = Sha3_256::digest(b);
+/// Compares the SHA3-256 digests produced by `ApiKeyHash`.
+pub(crate) fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
-    for (&x, &y) in da.iter().zip(db.iter()) {
+    for (&x, &y) in a.iter().zip(b) {
         diff |= std::hint::black_box(x ^ y);
     }
-    std::hint::black_box(diff) == 0 && a.len() == b.len()
+    std::hint::black_box(diff) == 0
 }
 
 /// Root-scope dispatch. Reached only by [`Principal::Admin`], so every method

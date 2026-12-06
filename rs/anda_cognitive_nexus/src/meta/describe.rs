@@ -43,7 +43,10 @@ pub fn run(
                 if let Some(as_of) = as_of {
                     let seq = cx.resolve_as_of(as_of).await?;
                     let version = cx.store.schema_version_at(&cx.space, seq).await?;
-                    let env = cx.store.schema_environment_at(&cx.space, version).await?;
+                    let env = cx
+                        .store
+                        .shared_schema_environment_at(&cx.space, version)
+                        .await?;
                     let mut answer = schema_environment_of(&env);
                     if let Some(object) = answer.as_object_mut() {
                         object.insert("snapshot_seq".to_string(), serde_json::json!(seq));

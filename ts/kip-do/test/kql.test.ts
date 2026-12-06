@@ -50,6 +50,15 @@ describe('KQL', () => {
       }
       const mixed = 'FIND(?c.attributes.rank) WHERE { ?c CONCEPT {} FILTER(!IS_NULL(?c.attributes.rank)) } ORDER BY ?c.attributes.rank'
       expect(nexus.query(mixed)).toEqual([false, 2, 'two'])
+
+      const decomposed = 'e\u0301'
+      for (const label of [decomposed, 'z']) {
+        nexus.execute('CREATE CONCEPT ?c { TYPE "Person" SET ATTRIBUTES {label: :label} }', { label })
+      }
+      const labels = 'WHERE { ?c CONCEPT {} FILTER(!IS_NULL(?c.attributes.label)) }'
+      expect(nexus.query('FIND(?c.attributes.label) ' + labels + ' ORDER BY ?c.attributes.label')).toEqual(['z', decomposed])
+      expect(nexus.query('FIND(MIN(?c.attributes.label), MAX(?c.attributes.label)) ' + labels)).toEqual([['z', decomposed]])
+      expect(nexus.query('FIND(?c.attributes.label) WHERE { ?c CONCEPT {} FILTER(?c.attributes.label >= :start) }', { start: 'é' })).toEqual([decomposed])
     })
   })
 

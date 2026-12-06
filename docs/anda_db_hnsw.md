@@ -56,7 +56,7 @@ silently returning fewer results because of a hidden beam cap. An approximate
 search can still return fewer than k results on a small or disconnected graph.
 
 `search_f32` keeps the query in f32, avoiding query quantization.
-`search` promotes a bf16 query once. Results are sorted by ascending distance.
+`search` promotes a bf16 query once. Results are sorted by ascending distance, with document ID breaking ties among the hits.
 
 `search_f32_with_options` changes ef for one query. The default methods reuse
 thread-local scratch storage with a safe fallback for reentrant calls.
@@ -121,9 +121,9 @@ pub struct HnswNode {
 ```
 
 The hot runtime representation is separate: an immutable node is held by Arc,
-its bf16 vector is shared by Arc, and each adjacency layer uses a Vec.
-Updating edges copies adjacency without copying the vector. Adjacency lists are
-ordered by target ID and contain no duplicates. Exact reverse references are
+its bf16 vector is shared by Arc, and each adjacency layer stores sorted,
+deduplicated u32 slots. On export and flush, slots resolve to document IDs
+and bf16 distances in document ID order. Updating edges copies only adjacency. Exact reverse references are
 maintained per target and layer, including asymmetric edges created by pruning.
 
 Heuristic selection defers identical candidate vectors to the final backfill,
@@ -157,20 +157,18 @@ dataset/deletion order and costs additional distance work under the writer gate.
 
 ## Concurrency
 
-Insert/remove are synchronous and serialized by a structural mutex. Search
-does not take that mutex; it uses the concurrent node table and briefly reads
-the entry-point RwLock. The whole query is therefore not described as lock-free
-or as a linearizable snapshot. Missing entry points during concurrent deletion
-are retried at most `SEARCH_MAX_ATTEMPTS` times.
+Insert and remove take the structural mutex. A search holds the graph read
+lock during traversal and reads the entry point under that lock.
+`get_vector_with` retains the vector and releases the graph lock before
+calling user code.
 
 **All persistence and purge calls must be serialized by the caller.**
 Structural mutations may overlap with a flush; later changes stay pending.
 AndaDB's Collection already holds its exclusive operation gate across flush,
 which also excludes collection mutations.
 
-No synchronous lock or papaya local pin guard spans a callback await.
-Snapshots capture immutable node handles under the gate; encoding and I/O run
-after it is released. A successful flush clears a node's dirty mark only if its
+Snapshots capture immutable nodes and their neighbors under the gate.
+Encoding and I/O callbacks run after the gate is released. A successful flush clears a node's dirty mark only if its
 current Arc identity still matches the snapshot. Remove/reinsert cannot cause an
 ABA acknowledgement even when the public node counter restarts.
 
@@ -225,7 +223,8 @@ A single payload larger than the budget is an error. All node, IDs and metadata
 payload sizes are checked before invoking any write callback. IDs and metadata
 are encoded during this preflight and retained until their callbacks; the byte
 budget bounds callback payloads, not the entire snapshot and staging memory.
-Exact node sizes use cbor2::serialized_size. IDs are written only after all node
+Preflight uses a size bound for each node and measures it exactly if the bound
+exceeds the budget. Flush expands adjacency for one node at a time. IDs are written only after all node
 callbacks succeed; metadata is written last. A node callback returning false stops without
 committing. On an error or stop, every node callback already started by the
 flush is awaited before the method returns. Cancellation can still leave an

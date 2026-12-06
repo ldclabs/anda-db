@@ -19,7 +19,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -52,6 +52,8 @@ struct CachedObject {
     bytes: Bytes,
     version: ObjectVersion,
     write_seq: u64,
+    // A fresh open must fetch its own bytes and version after an unacknowledged PUT.
+    owner: Weak<InnerStorage>,
 }
 
 /// Anda DB storage layer implementation based on `object_store`.
@@ -796,6 +798,7 @@ impl Storage {
     {
         if let Some(cache) = &self.inner.cache
             && let Some(arc) = cache.get(path).await
+            && std::ptr::eq(arc.owner.as_ptr(), Arc::as_ptr(&self.inner))
             && arc.write_seq == self.inner.cache_write_seq(path)
         {
             let doc: T = from_reader(&arc.bytes[..]).map_err(|err| DBError::Serialization {
@@ -830,6 +833,7 @@ impl Storage {
                         bytes,
                         version: version.clone(),
                         write_seq: cache_write_seq,
+                        owner: Arc::downgrade(&self.inner),
                     }),
                 )
                 .await;
@@ -898,8 +902,10 @@ impl Storage {
         if head.len() >= 4 || head.is_empty() {
             let compressed = zstd_compressed(head);
             if compressed {
+                let mut decoder = ZstdDecoder::new(reader);
+                decoder.multiple_members(true);
                 let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                    Box::pin(ZstdDecoder::new(reader)),
+                    Box::pin(decoder),
                     max_bytes,
                     path.to_string(),
                 ));
@@ -934,8 +940,10 @@ impl Storage {
                 tokio::io::AsyncReadExt::chain(io::Cursor::new(prefix[..filled].to_vec()), reader);
             if compressed {
                 let buffered = tokio::io::BufReader::new(chained);
+                let mut decoder = ZstdDecoder::new(buffered);
+                decoder.multiple_members(true);
                 let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                    Box::pin(ZstdDecoder::new(buffered)),
+                    Box::pin(decoder),
                     max_bytes,
                     path.to_string(),
                 ));
@@ -1977,16 +1985,14 @@ fn streaming_decompress_with_ctx(
             return Err(format!("decompressed output exceeds max_size {max_size}"));
         }
 
-        // A complete frame is reached when `hint == 0`. Continue if another
-        // concatenated zstd frame follows; stop on non-zstd trailing bytes.
+        // zstd is ready for the next frame at a frame boundary, including a
+        // skippable frame between two data frames.
         if hint == 0 {
-            let pos = in_buf.pos();
-            if pos < data.len() && zstd_compressed(&data[pos..]) {
-                dctx.reset(zstd_safe::ResetDirective::SessionOnly)
-                    .map_err(|e| format!("DCtx::reset: {e:?}"))?;
-                continue;
+            let rest = &data[in_buf.pos()..];
+            if !zstd_compressed(rest) && !matches!(rest, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]) {
+                return Ok(out);
             }
-            return Ok(out);
+            continue;
         }
 
         if in_buf.pos() == in_pos_before && out.len() == out_len_before {
@@ -2480,6 +2486,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_and_streamed_reads_consume_all_zstd_frames() {
+        let storage = create_test_storage().await;
+        let first = vec![b'a'; 4096];
+        let second = vec![b'b'; 4096];
+        let mut frames = try_compress(first.clone().into(), 3).to_vec();
+        // Empty zstd skippable frame.
+        frames.extend_from_slice(&[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]);
+        frames.extend_from_slice(&try_compress(second.clone().into(), 3));
+        storage
+            .inner
+            .object_store
+            .put(&storage.full_path("frames"), frames.into())
+            .await
+            .unwrap();
+        let expected = [first, second].concat();
+        assert_eq!(
+            storage.fetch_bytes("frames").await.unwrap().0.as_ref(),
+            expected
+        );
+        let mut data = Vec::new();
+        storage
+            .stream_reader("frames")
+            .await
+            .unwrap()
+            .read_to_end(&mut data)
+            .await
+            .unwrap();
+        assert_eq!(data, expected);
+        assert!(
+            storage
+                .stream_reader_with_limit("frames", 4096)
+                .await
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn test_delete() {
         let storage = create_test_storage().await;
 
@@ -2752,6 +2798,7 @@ mod tests {
                     bytes: stale_bytes,
                     version: stale_version,
                     write_seq: reader_write_seq,
+                    owner: Arc::downgrade(&storage.inner),
                 }),
             )
             .await;
@@ -2775,6 +2822,7 @@ mod tests {
                 cached_path,
                 Arc::new(CachedObject {
                     bytes: Bytes::from_static(b"bad cached cbor"),
+                    owner: Arc::downgrade(&storage.inner),
                     version: ObjectVersion {
                         e_tag: None,
                         version: None,

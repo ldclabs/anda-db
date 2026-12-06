@@ -13,7 +13,7 @@
  */
 
 import { errors } from '../errors.js'
-import { compareCodePoints, isJsonMap, jsonEquals, type Json } from '../json.js'
+import { compareLiteralStrings, isJsonMap, jsonEquals, type Json } from '../json.js'
 import type {
   ComparisonOperator,
   FilterExpression,
@@ -121,9 +121,12 @@ function operand(
 
 function compare(left: Json, operator: ComparisonOperator, right: Json): Truth {
   if (left === null || right === null || typeof left !== typeof right) return null
-  const equal = typeof left === 'string' && typeof right === 'string' ? left.normalize('NFC') === right.normalize('NFC') : jsonEquals(left, right)
-  if (operator === 'Equal') return equal
-  if (operator === 'NotEqual') return !equal
+  if (operator === 'Equal' || operator === 'NotEqual') {
+    const equal = typeof left === 'string' && typeof right === 'string'
+      ? left.normalize('NFC') === right.normalize('NFC')
+      : jsonEquals(left, right)
+    return operator === 'Equal' ? equal : !equal
+  }
 
   // Ordering is only defined within one type. Comparing across two — or
   // against a null nobody bound — decides nothing, which is false in both
@@ -132,7 +135,7 @@ function compare(left: Json, operator: ComparisonOperator, right: Json): Truth {
     return order(left - right, operator)
   }
   if (typeof left === 'string' && typeof right === 'string') {
-    return order(compareCodePoints(left, right), operator)
+    return order(compareLiteralStrings(left, right), operator)
   }
   if (typeof left === 'boolean' && typeof right === 'boolean') return order(Number(left) - Number(right), operator)
   throw errors.typeMismatch('ordering requires comparable scalar inputs')

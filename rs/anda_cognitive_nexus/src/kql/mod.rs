@@ -195,7 +195,7 @@ impl<'a> Context<'a> {
             let now = crate::time::now();
             Ok(Self {
                 env: store
-                    .schema_environment_at(space, space_row.schema_environment_version)
+                    .shared_schema_environment_at(space, space_row.schema_environment_version)
                     .await?,
                 store,
                 space: space.to_string(),
@@ -1003,7 +1003,7 @@ impl<'a> Context<'a> {
                 let version = self.store.schema_version_at(&self.space, seq).await?;
                 self.env = self
                     .store
-                    .schema_environment_at(&self.space, version)
+                    .shared_schema_environment_at(&self.space, version)
                     .await?;
             }
             Ok(())

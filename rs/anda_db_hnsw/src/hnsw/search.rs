@@ -11,14 +11,14 @@ pub struct SearchOptions {
 /// Reusable search allocations, exclusively borrowed by one query at a time.
 /// The default APIs use one workspace per thread, with a reentrant fallback.
 ///
-/// Visited tracking uses a generation-stamped `Vec<u16>` indexed by dense node
-/// slot so resetting between queries is O(1) and checking membership is a
-/// single array lookup without hashing.
+/// Dense slots use generation stamps; higher slots use a set proportional to
+/// the nodes actually visited, keeping each worker's scratch space bounded.
 pub struct SearchWorkspace {
     visited: Vec<u16>,
     visited_gen: u16,
-    candidates: BinaryHeap<(Reverse<OrderedFloat<f32>>, u32)>,
-    results: BinaryHeap<(OrderedFloat<f32>, u32)>,
+    overflow: FxHashSet<u32>,
+    candidates: BinaryHeap<(Reverse<OrderedFloat<f32>>, u64, u32)>,
+    results: BinaryHeap<(OrderedFloat<f32>, u64, u32)>,
 }
 
 impl Default for SearchWorkspace {
@@ -26,6 +26,7 @@ impl Default for SearchWorkspace {
         Self {
             visited: Vec::new(),
             visited_gen: 1,
+            overflow: FxHashSet::default(),
             candidates: BinaryHeap::new(),
             results: BinaryHeap::new(),
         }
@@ -48,16 +49,20 @@ fn with_workspace<R>(f: impl FnOnce(&mut SearchWorkspace) -> R) -> R {
     })
 }
 
+const MAX_DENSE_VISITED: usize = 1 << 20;
+
 impl SearchWorkspace {
     pub(super) fn reset(&mut self, slot_len: usize) {
+        let dense_len = slot_len.min(MAX_DENSE_VISITED);
         self.visited_gen = self.visited_gen.wrapping_add(1);
         if self.visited_gen == 0 {
             self.visited.fill(0);
             self.visited_gen = 1;
         }
-        if self.visited.len() < slot_len {
-            self.visited.resize(slot_len, 0);
+        if self.visited.len() < dense_len {
+            self.visited.resize(dense_len, 0);
         }
+        self.overflow.clear();
         self.candidates.clear();
         self.results.clear();
     }
@@ -72,14 +77,17 @@ impl SearchWorkspace {
             *mark = self.visited_gen;
             return true;
         }
-        false
+        self.overflow.insert(slot)
     }
 
     pub(super) fn trim(&mut self) {
         // A single unusually expensive traversal or large index must not
         // permanently retain an unbounded allocation on every worker thread.
-        if self.visited.capacity() > 1_048_576 || self.candidates.capacity() > 131_072 {
-            *self = Self::default();
+        if self.overflow.capacity() > 131_072 {
+            self.overflow = FxHashSet::default();
+        }
+        if self.candidates.capacity() > 131_072 {
+            self.candidates = BinaryHeap::new();
         }
     }
 }
@@ -354,10 +362,12 @@ impl HnswIndex {
         workspace.mark_visited(entry_slot);
         workspace
             .candidates
-            .push((Reverse(OrderedFloat(distance)), entry_slot));
-        workspace.results.push((OrderedFloat(distance), entry_slot));
+            .push((Reverse(OrderedFloat(distance)), node.id, entry_slot));
+        workspace
+            .results
+            .push((OrderedFloat(distance), node.id, entry_slot));
 
-        while let Some((Reverse(OrderedFloat(distance)), slot)) = workspace.candidates.pop() {
+        while let Some((Reverse(OrderedFloat(distance)), _, slot)) = workspace.candidates.pop() {
             if workspace.results.len() >= ef
                 && workspace.results.peek().is_some_and(|r| distance > r.0.0)
             {
@@ -375,12 +385,16 @@ impl HnswIndex {
                         if workspace.results.len() < ef
                             || workspace.results.peek().is_some_and(|r| distance < r.0.0)
                         {
-                            workspace
-                                .candidates
-                                .push((Reverse(OrderedFloat(distance)), neighbor_slot));
-                            workspace
-                                .results
-                                .push((OrderedFloat(distance), neighbor_slot));
+                            workspace.candidates.push((
+                                Reverse(OrderedFloat(distance)),
+                                candidate.id,
+                                neighbor_slot,
+                            ));
+                            workspace.results.push((
+                                OrderedFloat(distance),
+                                candidate.id,
+                                neighbor_slot,
+                            ));
                             if workspace.results.len() > ef {
                                 workspace.results.pop();
                             }
@@ -390,7 +404,7 @@ impl HnswIndex {
             }
         }
         output.reserve(workspace.results.len());
-        while let Some((distance, slot)) = workspace.results.pop() {
+        while let Some((distance, _, slot)) = workspace.results.pop() {
             output.push((slot, distance.0));
         }
         output.reverse();
@@ -414,6 +428,26 @@ impl HnswIndex {
         HnswError::NotFound {
             name: self.name.clone(),
             id,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_graph_visits_reuse_dense_marks_and_reset_sparse_marks() {
+        let mut workspace = SearchWorkspace::default();
+        let high = MAX_DENSE_VISITED as u32 + 17;
+        for _ in 0..2 {
+            workspace.reset(high as usize + 1);
+            for slot in [0, high] {
+                assert!(workspace.mark_visited(slot));
+                assert!(!workspace.mark_visited(slot));
+            }
+            workspace.trim();
+            assert_eq!(workspace.visited.len(), MAX_DENSE_VISITED);
         }
     }
 }

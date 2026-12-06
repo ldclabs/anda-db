@@ -11,6 +11,70 @@ fn read_back(ft: &FieldType, value: FieldValue) -> Result<FieldValue, SchemaErro
 }
 
 #[test]
+fn fixed_length_fields_reject_extra_elements() {
+    for value in [
+        FieldValue::Bytes(vec![1, 2, 3]),
+        FieldValue::Array(vec![
+            FieldValue::U64(1),
+            FieldValue::U64(2),
+            FieldValue::U64(3),
+        ]),
+        FieldValue::Json(json!([1, 2, 3])),
+    ] {
+        assert_eq!(value.deserialized::<[u8; 3]>().unwrap(), [1, 2, 3]);
+        assert!(value.deserialized::<[u8; 2]>().is_err());
+    }
+}
+
+#[test]
+fn enum_map_keys_round_trip_through_field_values() {
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+    enum Key {
+        Ready,
+    }
+    let map = BTreeMap::from([(Key::Ready, 1u64)]);
+    let value = FieldValue::serialized(&map, None).unwrap();
+    assert_eq!(value.deserialized::<BTreeMap<Key, u64>>().unwrap(), map);
+}
+
+#[test]
+fn direct_reads_preserve_the_cbor_field_type() {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        #[serde(default)]
+        _id: u64,
+    }
+    assert_eq!(
+        FieldValue::I64(1).deserialized::<FieldValue>().unwrap(),
+        FieldValue::U64(1)
+    );
+    assert!(matches!(
+        FieldValue::F32(1.0).deserialized::<FieldValue>(),
+        Ok(FieldValue::F64(_))
+    ));
+    let map = FieldValue::Map(BTreeMap::from([(FieldKey::I64(0), FieldValue::U64(7))]));
+    assert_eq!(map.deserialized::<Named>().unwrap()._id, 0);
+    assert!(
+        FieldValue::Bytes(b"abc".to_vec())
+            .deserialized::<String>()
+            .is_err()
+    );
+    let vector = vec![bf16::from_f32(1.0)];
+    let field = FieldValue::Vector(vector.clone());
+    assert_eq!(field.deserialized::<Vec<bf16>>().unwrap(), vector);
+    assert!(field.deserialized::<Vec<f32>>().is_err());
+    assert!(FieldValue::U64(1).deserialized::<f64>().is_err());
+    assert!(
+        FieldValue::Json(json!([1]))
+            .deserialized::<Named>()
+            .is_err()
+    );
+    let nested = FieldValue::Json(json!({"i64:42": 7}));
+    let read: BTreeMap<FieldKey, u64> = nested.deserialized().unwrap();
+    assert_eq!(read.get(&FieldKey::Text("i64:42".into())), Some(&7));
+}
+
+#[test]
 fn test_field_key() {
     let val = FieldValue::Map(BTreeMap::from([(
         FieldKey::Text("*".into()),

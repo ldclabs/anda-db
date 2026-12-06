@@ -607,7 +607,7 @@ pub fn compare_json(left: &Json, right: &Json) -> Ordering {
             .zip(b.as_f64())
             .and_then(|(a, b)| a.partial_cmp(&b))
             .unwrap_or(Ordering::Equal),
-        (Json::String(a), Json::String(b)) => a.cmp(b),
+        (Json::String(a), Json::String(b)) => crate::term::cmp_nfc(a, b),
         (Json::Bool(a), Json::Bool(b)) => a.cmp(b),
         // Unlike types get a stable but arbitrary order by their type name, so
         // a mixed column still sorts deterministically instead of depending on
@@ -655,6 +655,19 @@ mod tests {
         let mut values = vec![Json::Null, Json::from(2), Json::from(1)];
         values.sort_by(compare_json);
         assert_eq!(values, vec![Json::from(1), Json::from(2), Json::Null]);
+    }
+
+    #[test]
+    fn projected_strings_follow_the_same_nfc_order_as_filters() {
+        let decomposed = Json::from("e\u{301}");
+        let composed = Json::from("é");
+        let z = Json::from("z");
+        assert_eq!(compare_json(&decomposed, &composed), Ordering::Equal);
+        assert!(compare_json(&decomposed, &z).is_gt());
+        assert_eq!(
+            aggregate(AggregationFunction::Min, &[decomposed, z.clone()]).unwrap(),
+            z
+        );
     }
 
     #[test]

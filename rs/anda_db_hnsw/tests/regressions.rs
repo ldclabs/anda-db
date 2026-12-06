@@ -4,10 +4,11 @@
 #[tokio::test]
 async fn coherent_sparse_snapshots_preserve_their_original_graph() {
     let index = index();
-    for id in 0..20 {
+    for id in (0..20).rev() {
         index.insert_f32(id, vec![0.0, 0.0], 0).unwrap();
     }
     let before = index.search_f32(&[0.0, 0.0], 20).unwrap();
+    assert!(before.windows(2).all(|pair| pair[0].0 < pair[1].0));
     assert!(
         before.len() < index.len(),
         "fixture must exercise disconnected approximate pruning"

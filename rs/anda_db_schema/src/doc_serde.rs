@@ -2847,6 +2847,33 @@ fn encode_value_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, DeError> {
     Ok(buf)
 }
 
+// As in the CBOR decoder, a fixed-size visitor must consume the whole sequence.
+fn visit_sequence<'de, V, A>(visitor: V, mut access: A) -> Result<V::Value, DeError>
+where
+    V: de::Visitor<'de>,
+    A: de::SeqAccess<'de, Error = DeError>,
+{
+    let value = visitor.visit_seq(&mut access)?;
+    if access.size_hint() != Some(0) {
+        return Err(de::Error::custom("unconsumed sequence elements"));
+    }
+    Ok(value)
+}
+
+// Serde visitors can accept extra representations (e.g. UTF-8 bytes for
+// String). A typed read must still match the corresponding CBOR major type.
+macro_rules! read_typed {
+    ($expected:literal, $accepts:expr, $($method:ident),+) => {
+        $(fn $method<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            if ($accepts)(&self.0) {
+                self.deserialize_any(visitor)
+            } else {
+                Err(de::Error::custom(concat!("expected ", $expected)))
+            }
+        })+
+    };
+}
+
 struct FieldValueDeserializer(FieldValue);
 
 impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
@@ -2859,6 +2886,7 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
     fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.0 {
             FieldValue::Bool(v) => visitor.visit_bool(v),
+            FieldValue::I64(v) if v >= 0 => visitor.visit_u64(v as u64),
             FieldValue::I64(v) => visitor.visit_i64(v),
             FieldValue::U64(v) => visitor.visit_u64(v),
             FieldValue::F64(v) => {
@@ -2871,13 +2899,13 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
                 if v.is_nan() {
                     return Err(de::Error::custom("cannot serialize NaN F32"));
                 }
-                visitor.visit_f32(v)
+                visitor.visit_f64(f64::from(v))
             }
             FieldValue::Bytes(v) => visitor.visit_byte_buf(v),
             FieldValue::Text(v) => visitor.visit_string(v),
             FieldValue::Json(v) => JsonDeserializer(v).deserialize_any(visitor),
-            FieldValue::Vector(v) => visitor.visit_seq(VectorSeqAccess(v.into_iter())),
-            FieldValue::Array(v) => visitor.visit_seq(ArraySeqAccess(v.into_iter())),
+            FieldValue::Vector(v) => visit_sequence(visitor, VectorSeqAccess(v.into_iter())),
+            FieldValue::Array(v) => visit_sequence(visitor, ArraySeqAccess(v.into_iter())),
             FieldValue::Map(v) => visitor.visit_map(FieldMapAccess {
                 iter: v.into_iter(),
                 pending: None,
@@ -2926,14 +2954,14 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
             )
             .map_err(de::Error::custom);
         }
-        self.deserialize_any(visitor)
+        self.deserialize_map(visitor)
     }
 
     fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.0 {
             // Bridge byte strings into serde sequences (`Vec<u8>` / `[u8; N]`),
             // matching `cbor2`'s streaming decoder.
-            FieldValue::Bytes(v) => visitor.visit_seq(BytesSeqAccess(v.into_iter())),
+            FieldValue::Bytes(v) => visit_sequence(visitor, BytesSeqAccess(v.into_iter())),
             other => FieldValueDeserializer(other).deserialize_any(visitor),
         }
     }
@@ -2988,9 +3016,56 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
         }
     }
 
+    read_typed!(
+        "text",
+        |v: &FieldValue| matches!(v, FieldValue::Text(_) | FieldValue::Json(Json::String(_))),
+        deserialize_str,
+        deserialize_string
+    );
+    read_typed!(
+        "float",
+        |v: &FieldValue| matches!(v, FieldValue::F32(_) | FieldValue::F64(_))
+            || matches!(v, FieldValue::Json(Json::Number(n)) if n.is_f64()),
+        deserialize_f32,
+        deserialize_f64
+    );
+    read_typed!(
+        "bytes or array",
+        |v: &FieldValue| matches!(
+            v,
+            FieldValue::Bytes(_)
+                | FieldValue::Array(_)
+                | FieldValue::Vector(_)
+                | FieldValue::Json(Json::Array(_))
+        ),
+        deserialize_bytes,
+        deserialize_byte_buf
+    );
+    read_typed!(
+        "map",
+        |v: &FieldValue| matches!(v, FieldValue::Map(_) | FieldValue::Json(Json::Object(_))),
+        deserialize_map
+    );
+
+    fn deserialize_identifier<V: de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        if matches!(self.0, FieldValue::U64(_) | FieldValue::I64(_)) {
+            // cbor2 treats integer keys in an ordinary named struct as unknown
+            // fields. Serde's derived visitor would interpret them as positions.
+            let bytes = encode_value_cbor(&self.0)?;
+            return de::Deserializer::deserialize_identifier(
+                &mut cbor2::de::Deserializer::from_reader(&bytes[..]),
+                visitor,
+            )
+            .map_err(de::Error::custom);
+        }
+        self.deserialize_any(visitor)
+    }
+
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct map identifier ignored_any
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char unit unit_struct ignored_any
     }
 }
 
@@ -3020,61 +3095,6 @@ impl<'de> de::Deserializer<'de> for U8De {
     }
 }
 
-struct U16De(u16);
-impl<'de> de::Deserializer<'de> for U16De {
-    type Error = DeError;
-    fn is_human_readable(&self) -> bool {
-        false
-    }
-    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        visitor.visit_u16(self.0)
-    }
-    fn deserialize_option<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        visitor.visit_some(self)
-    }
-    fn deserialize_newtype_struct<V: de::Visitor<'de>>(
-        self,
-        _: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        visitor.visit_newtype_struct(self)
-    }
-    fn deserialize_tuple_struct<V: de::Visitor<'de>>(
-        self,
-        _: &'static str,
-        len: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        if len == 1 {
-            visitor.visit_seq(SingleU16Seq(Some(self.0)))
-        } else {
-            visitor.visit_u16(self.0)
-        }
-    }
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple map struct
-        enum identifier ignored_any
-    }
-}
-
-struct SingleU16Seq(Option<u16>);
-impl<'de> de::SeqAccess<'de> for SingleU16Seq {
-    type Error = DeError;
-    fn next_element_seed<T: de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: T,
-    ) -> Result<Option<T::Value>, Self::Error> {
-        match self.0.take() {
-            Some(v) => seed.deserialize(U16De(v)).map(Some),
-            None => Ok(None),
-        }
-    }
-    fn size_hint(&self) -> Option<usize> {
-        Some(usize::from(self.0.is_some()))
-    }
-}
-
 struct BytesSeqAccess(std::vec::IntoIter<u8>);
 impl<'de> de::SeqAccess<'de> for BytesSeqAccess {
     type Error = DeError;
@@ -3100,7 +3120,10 @@ impl<'de> de::SeqAccess<'de> for VectorSeqAccess {
         seed: T,
     ) -> Result<Option<T::Value>, Self::Error> {
         match self.0.next() {
-            Some(v) => seed.deserialize(U16De(v.to_bits())).map(Some),
+            Some(value) => {
+                let bits = FieldValue::U64(value.to_bits().into());
+                seed.deserialize(FieldValueDeserializer(bits)).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -3140,7 +3163,7 @@ impl<'de> de::MapAccess<'de> for FieldMapAccess {
         match self.iter.next() {
             Some((k, v)) => {
                 self.pending = Some(v);
-                seed.deserialize(FieldKeyDeserializer(k)).map(Some)
+                seed.deserialize(FieldValueDeserializer(k.into())).map(Some)
             }
             None => Ok(None),
         }
@@ -3160,46 +3183,6 @@ impl<'de> de::MapAccess<'de> for FieldMapAccess {
     }
 }
 
-struct FieldKeyDeserializer(FieldKey);
-impl<'de> de::Deserializer<'de> for FieldKeyDeserializer {
-    type Error = DeError;
-    fn is_human_readable(&self) -> bool {
-        false
-    }
-    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        match self.0 {
-            FieldKey::Text(s) => visitor.visit_string(s),
-            FieldKey::I64(i) => visitor.visit_i64(i),
-            FieldKey::Bytes(b) => visitor.visit_byte_buf(b),
-        }
-    }
-    fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        match self.0 {
-            FieldKey::Bytes(b) => visitor.visit_seq(BytesSeqAccess(b.into_iter())),
-            other => FieldKeyDeserializer(other).deserialize_any(visitor),
-        }
-    }
-    fn deserialize_tuple<V: de::Visitor<'de>>(
-        self,
-        _: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.deserialize_seq(visitor)
-    }
-    fn deserialize_newtype_struct<V: de::Visitor<'de>>(
-        self,
-        _: &'static str,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        visitor.visit_newtype_struct(self)
-    }
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf option unit unit_struct tuple_struct map struct enum
-        identifier ignored_any
-    }
-}
-
 struct FieldEnumAccess {
     key: FieldKey,
     value: FieldValue,
@@ -3211,7 +3194,7 @@ impl<'de> de::EnumAccess<'de> for FieldEnumAccess {
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let variant = seed.deserialize(FieldKeyDeserializer(self.key))?;
+        let variant = seed.deserialize(FieldValueDeserializer(self.key.into()))?;
         Ok((variant, FieldVariantAccess(self.value)))
     }
 }
@@ -3271,7 +3254,7 @@ impl<'de> de::Deserializer<'de> for JsonDeserializer {
                 }
             }
             Json::String(s) => visitor.visit_string(s),
-            Json::Array(arr) => visitor.visit_seq(JsonSeqAccess(arr.into_iter())),
+            Json::Array(arr) => visit_sequence(visitor, JsonSeqAccess(arr.into_iter())),
             Json::Object(obj) => visitor.visit_map(JsonMapAccess {
                 iter: obj.into_iter(),
                 pending: None,
@@ -3312,9 +3295,27 @@ impl<'de> de::Deserializer<'de> for JsonDeserializer {
             other => JsonDeserializer(other).deserialize_any(visitor),
         }
     }
+    read_typed!("text", Json::is_string, deserialize_str, deserialize_string);
+    read_typed!("float", Json::is_f64, deserialize_f32, deserialize_f64);
+    read_typed!(
+        "array",
+        Json::is_array,
+        deserialize_bytes,
+        deserialize_byte_buf
+    );
+    read_typed!("map", Json::is_object, deserialize_map);
+
+    fn deserialize_struct<V: de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_map(visitor)
+    }
+
     serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char unit unit_struct seq tuple tuple_struct
         identifier ignored_any
     }
 }
@@ -3349,7 +3350,8 @@ impl<'de> de::MapAccess<'de> for JsonMapAccess {
         match self.iter.next() {
             Some((k, v)) => {
                 self.pending = Some(v);
-                seed.deserialize(k.into_deserializer()).map(Some)
+                seed.deserialize(FieldValueDeserializer(FieldValue::Text(k)))
+                    .map(Some)
             }
             None => Ok(None),
         }

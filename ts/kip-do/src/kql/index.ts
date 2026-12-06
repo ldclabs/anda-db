@@ -12,7 +12,7 @@ import { projectionPolicyAt } from '../control.js'
 import { parseElementId } from '../id.js'
 import { detailed, errors } from '../errors.js'
 import type { AuthContext, EffectiveAuthority } from '../governance/index.js'
-import { canonicalJson, compareCodePoints, type Json, type JsonMap } from '../json.js'
+import { canonicalJson, compareCodePoints, compareLiteralStrings, type Json, type JsonMap } from '../json.js'
 import type {
   AsOf,
   AggregationFunction,
@@ -674,7 +674,7 @@ function compareValues(left: Json, right: Json): number {
     return left === right ? 0 : left < right ? -1 : 1
   }
   if (typeof left === 'string' && typeof right === 'string') {
-    return compareCodePoints(left, right)
+    return compareLiteralStrings(left, right)
   }
   if (typeof left === 'boolean' && typeof right === 'boolean') {
     return left === right ? 0 : left ? 1 : -1

@@ -567,7 +567,7 @@ pub fn import(
             ));
         }
 
-        let env = nexus.store.schema_environment(space_id).await?;
+        let env = nexus.store.shared_schema_environment(space_id).await?;
         for dependency in &capsule.payload.schema {
             // The source's draft vocabulary is its own, whatever this Space's
             // draft holds; the records using it are mapped below (§20.16).
