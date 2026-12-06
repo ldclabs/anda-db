@@ -52,23 +52,27 @@ pub fn serialize_node(node: &HnswNode) -> Vec<u8> {
     buf
 }
 
-/// Immutable runtime node. Public/wire nodes retain the original Vec/SmallVec
-/// representation; hot graph updates share vector storage and clone only edges.
+/// Immutable runtime node. Public/wire nodes retain the original `(u64, bf16)`
+/// representation; runtime adjacency stores dense `u32` slot indices (4 bytes
+/// per edge vs 16 bytes padded for `(u64, bf16)`), recomputing `bf16` edge
+/// distances only when serializing or materializing [`HnswNode`].
 #[derive(Debug)]
 pub(crate) struct GraphNode {
     pub id: u64,
+    pub slot: u32,
     pub layer: u8,
     pub vector: Arc<[bf16]>,
     pub norm: f64,
-    pub neighbors: Vec<Vec<(u64, bf16)>>,
+    pub neighbors: Vec<Vec<u32>>,
     pub version: u64,
 }
 
 impl GraphNode {
-    pub fn new(id: u64, layer: u8, vector: Vec<bf16>, neighbors: Vec<Vec<(u64, bf16)>>) -> Self {
+    pub fn new(id: u64, slot: u32, layer: u8, vector: Vec<bf16>, neighbors: Vec<Vec<u32>>) -> Self {
         let norm = crate::distance::norm(&vector);
         Self {
             id,
+            slot,
             layer,
             vector: vector.into(),
             norm,
@@ -77,33 +81,36 @@ impl GraphNode {
         }
     }
 
-    pub fn to_public(&self) -> HnswNode {
+    pub fn to_public(&self, wire_neighbors: Vec<Vec<(u64, bf16)>>) -> HnswNode {
         HnswNode {
             id: self.id,
             layer: self.layer,
             vector: self.vector.to_vec(),
-            neighbors: self
-                .neighbors
-                .iter()
-                .map(|layer| layer.iter().copied().collect())
+            neighbors: wire_neighbors
+                .into_iter()
+                .map(|layer| layer.into_iter().collect())
                 .collect(),
             version: self.version,
         }
     }
 
-    fn wire(&self, generation: u64) -> NodeRef<'_> {
+    fn wire<'a>(&'a self, wire_neighbors: &'a [Vec<(u64, bf16)>], generation: u64) -> NodeRef<'a> {
         NodeRef {
             i: self.id,
             l: self.layer,
             vec: &self.vector,
-            n: &self.neighbors,
+            n: wire_neighbors,
             v: self.version,
             g: generation,
         }
     }
 
-    pub fn encoded_size(&self, generation: u64) -> Result<usize, crate::HnswError> {
-        cbor2::serialized_size(&self.wire(generation))
+    pub fn encoded_size(
+        &self,
+        wire_neighbors: &[Vec<(u64, bf16)>],
+        generation: u64,
+    ) -> Result<usize, crate::HnswError> {
+        cbor2::serialized_size(&self.wire(wire_neighbors, generation))
             .map_err(|source| crate::HnswError::Serialization {
                 name: "node".into(),
                 source: source.into(),
@@ -116,39 +123,32 @@ impl GraphNode {
             })
     }
 
-    pub fn encode(&self, generation: u64) -> Result<Vec<u8>, crate::HnswError> {
-        self.encode_sized(generation, self.encoded_size(generation)?)
+    pub fn encode(
+        &self,
+        wire_neighbors: &[Vec<(u64, bf16)>],
+        generation: u64,
+    ) -> Result<Vec<u8>, crate::HnswError> {
+        self.encode_sized(
+            wire_neighbors,
+            generation,
+            self.encoded_size(wire_neighbors, generation)?,
+        )
     }
 
-    pub fn encode_sized(&self, generation: u64, size: usize) -> Result<Vec<u8>, crate::HnswError> {
+    pub fn encode_sized(
+        &self,
+        wire_neighbors: &[Vec<(u64, bf16)>],
+        generation: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, crate::HnswError> {
         let mut bytes = Vec::with_capacity(size);
-        cbor2::to_writer(&self.wire(generation), &mut bytes).map_err(|source| {
+        cbor2::to_writer(&self.wire(wire_neighbors, generation), &mut bytes).map_err(|source| {
             crate::HnswError::Serialization {
                 name: "node".into(),
                 source: source.into(),
             }
         })?;
         Ok(bytes)
-    }
-}
-
-impl From<HnswNode> for GraphNode {
-    fn from(node: HnswNode) -> Self {
-        let mut graph = Self::new(
-            node.id,
-            node.layer,
-            node.vector,
-            node.neighbors
-                .into_iter()
-                .map(|n| {
-                    let mut n = n.into_vec();
-                    n.shrink_to_fit();
-                    n
-                })
-                .collect(),
-        );
-        graph.version = node.version;
-        graph
     }
 }
 
@@ -170,14 +170,6 @@ pub(crate) struct PersistedNode {
     pub generation: u64,
 }
 
-impl PersistedNode {
-    pub fn into_graph(self) -> GraphNode {
-        let mut node = GraphNode::new(self.id, self.layer, self.vector, self.neighbors);
-        node.version = self.version;
-        node
-    }
-}
-
 #[derive(Serialize)]
 struct NodeRef<'a> {
     i: u64,
@@ -192,19 +184,13 @@ impl Clone for GraphNode {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
+            slot: self.slot,
             layer: self.layer,
             vector: self.vector.clone(),
             norm: self.norm,
             version: self.version,
-            neighbors: self
-                .neighbors
-                .iter()
-                .map(|edges| {
-                    let mut copy = Vec::with_capacity(edges.capacity());
-                    copy.extend_from_slice(edges);
-                    copy
-                })
-                .collect(),
+            // Copy exact length instead of propagating excess historical capacity.
+            neighbors: self.neighbors.clone(),
         }
     }
 }

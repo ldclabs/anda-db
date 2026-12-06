@@ -9,11 +9,51 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
     future::Future,
     io::{Read, Write},
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
 };
+
+/// Reference-counted token shared between `postings` and `Bucket::tokens` so
+/// each distinct vocabulary term is allocated once on the heap while borrowed
+/// `&str` lookups remain allocation-free.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct SharedToken(Arc<str>);
+
+impl SharedToken {
+    #[inline]
+    pub(super) fn new(token: impl Into<Arc<str>>) -> Self {
+        Self(token.into())
+    }
+}
+
+impl Deref for SharedToken {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SharedToken {
+    #[inline]
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Serialize for SharedToken {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
 
 use crate::error::*;
 use crate::query::*;
@@ -48,6 +88,12 @@ impl PreparedScope {
 
 const MAX_NOT_COMPLEMENT_DOCS: usize = 10_000;
 const DOC_LOCK_STRIPES: usize = 128;
+
+/// Largest `max_bucket_id` accepted from pre-manifest (legacy) metadata.
+///
+/// Legacy loading probes every bucket id in `0..=max_bucket_id`, and that
+/// watermark comes from untrusted storage.
+const MAX_LEGACY_BUCKET_ID: u32 = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadState {
@@ -88,7 +134,7 @@ fn doc_entry_size(doc_id: u64, token_count: usize) -> usize {
 #[derive(Default)]
 struct Removals {
     bucket_size_decrease: FxHashMap<u32, usize>,
-    emptied_tokens: Vec<(u32, String)>,
+    emptied_tokens: Vec<(u32, SharedToken)>,
 }
 
 impl Removals {
@@ -98,7 +144,7 @@ impl Removals {
     /// over long postings.
     fn retain(
         &mut self,
-        token: &str,
+        token: &SharedToken,
         posting: &mut PostingValue,
         mut keep: impl FnMut(&(u64, usize)) -> bool,
     ) -> usize {
@@ -113,16 +159,19 @@ impl Removals {
             return 0;
         }
         let size = if posting.1.is_empty() {
-            self.emptied_tokens.push((posting.0, token.to_string()));
+            self.emptied_tokens.push((posting.0, token.clone()));
             cbor_serialized_size(&(token, (posting.0, &removed))) + 2
         } else {
             removed
                 .iter()
                 .map(|entry| cbor_serialized_size(entry) + 2)
-                .sum()
+                .fold(0usize, usize::saturating_add)
         };
-        *self.bucket_size_decrease.entry(posting.0).or_default() += size;
-        removed.iter().map(|(_, freq)| freq).sum()
+        let entry = self.bucket_size_decrease.entry(posting.0).or_default();
+        *entry = entry.saturating_add(size);
+        removed
+            .iter()
+            .fold(0usize, |acc, (_, freq)| acc.saturating_add(*freq))
     }
 }
 
@@ -213,7 +262,7 @@ pub struct BM25Index<T: Tokenizer> {
     buckets: DashMap<u32, Bucket>,
 
     /// Inverted index mapping tokens to (bucket id, Vec<(document_id, term_frequency)>)
-    postings: DashMap<String, PostingValue>,
+    postings: DashMap<SharedToken, PostingValue>,
 
     /// Index metadata.
     metadata: RwLock<BM25Metadata>,
@@ -248,6 +297,8 @@ pub struct BM25Index<T: Tokenizer> {
     /// A stripe spans membership publication, postings and bucket accounting.
     doc_locks: [Mutex<()>; DOC_LOCK_STRIPES],
     load_state: LoadState,
+    /// True when metadata omitted the `buckets` manifest field (pre-manifest format).
+    legacy_format: bool,
     /// Manifest entries still on disk, also retained across incremental loads.
     unloaded_buckets: BTreeSet<u32>,
 }
@@ -263,7 +314,7 @@ struct Bucket {
     /// between flushes; exact right after a flush or a reload.
     size: usize,
     /// Tokens whose posting this bucket owns and serializes.
-    tokens: FxHashSet<String>,
+    tokens: FxHashSet<SharedToken>,
     /// Documents whose token count the bucket's durable object may carry: a
     /// superset hint used to mark the bucket dirty when one of them is
     /// removed. Made exact by every flush.
@@ -383,6 +434,21 @@ pub struct BM25Config {
     pub bucket_overload_size: usize,
 }
 
+impl BM25Config {
+    /// Minimum accepted `bucket_overload_size`.
+    ///
+    /// Smaller values (such as `0`) would spill nearly every new token into its
+    /// own bucket, so [`BM25Index::new`] and [`BM25Index::load_metadata`] clamp
+    /// smaller values up to this floor.
+    pub const MIN_BUCKET_OVERLOAD_SIZE: usize = 64;
+
+    pub(super) fn clamp(&mut self) {
+        self.bucket_overload_size = self
+            .bucket_overload_size
+            .max(Self::MIN_BUCKET_OVERLOAD_SIZE);
+    }
+}
+
 impl Default for BM25Config {
     /// Returns a default configuration with [`BM25Params::default`] and a
     /// 512 KiB bucket size limit.
@@ -466,10 +532,26 @@ pub struct BM25Stats {
     pub avg_doc_tokens: f32,
 }
 
-/// Serializable BM25 index structure (owned version).
-#[derive(Serialize, Deserialize)]
-struct BM25IndexOwned {
-    metadata: BM25Metadata,
+// Preserve the distinction between an absent pre-manifest `buckets` field and a
+// present, empty manifest without changing the public `BM25Metadata` layout.
+#[derive(Deserialize)]
+struct BM25IndexForLoad {
+    metadata: BM25MetadataForLoad,
+}
+
+#[derive(Deserialize)]
+struct BM25MetadataForLoad {
+    name: String,
+    config: BM25Config,
+    stats: BM25Stats,
+    #[serde(default, deserialize_with = "manifest_for_load")]
+    buckets: Option<BTreeMap<u32, u64>>,
+}
+
+fn manifest_for_load<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<u32, u64>>, D::Error> {
+    BTreeMap::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -491,7 +573,8 @@ struct BucketOwned {
 #[derive(Serialize)]
 struct BucketRef<'a> {
     #[serde(rename = "p")]
-    postings: &'a FxHashMap<&'a String, dashmap::mapref::one::Ref<'a, String, PostingValue>>,
+    postings:
+        &'a FxHashMap<&'a SharedToken, dashmap::mapref::one::Ref<'a, SharedToken, PostingValue>>,
 
     #[serde(rename = "d")]
     doc_tokens: &'a FxHashMap<u64, usize>,
@@ -507,6 +590,12 @@ mod search;
 mod tests;
 
 impl<T: Tokenizer> BM25Index<T> {
+    /// Default bounded concurrency for concurrent bucket load/flush helpers.
+    pub const DEFAULT_BUCKET_CONCURRENCY: usize = 8;
+
+    /// Default in-flight serialized payload budget for concurrent bucket flushes.
+    pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
+
     /// Reinstalls the tokenizer used to build this index when opening it.
     /// Changing tokenization policy requires rebuilding existing postings.
     pub fn set_tokenizer(&mut self, tokenizer: T) {
@@ -525,7 +614,8 @@ impl<T: Tokenizer> BM25Index<T> {
     ///
     /// * `BM25Index` - A new instance of the BM25 index
     pub fn new(name: String, tokenizer: T, config: Option<BM25Config>) -> Self {
-        let config = config.unwrap_or_default();
+        let mut config = config.unwrap_or_default();
+        config.clamp();
         let stats = BM25Stats {
             version: 1,
             ..Default::default()
@@ -551,6 +641,7 @@ impl<T: Tokenizer> BM25Index<T> {
             mutation_gate: RwLock::new(()),
             doc_locks: std::array::from_fn(|_| Mutex::new(())),
             load_state: LoadState::Complete,
+            legacy_format: false,
             unloaded_buckets: BTreeSet::new(),
         }
     }

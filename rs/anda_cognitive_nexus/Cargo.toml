@@ -39,6 +39,7 @@ jsonschema = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }

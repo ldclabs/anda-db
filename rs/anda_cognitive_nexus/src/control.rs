@@ -422,7 +422,7 @@ impl Session {
         pin: &anda_kip::cognitive::ArtifactPin,
     ) -> impl Future<Output = Result<Json, KipError>> + Send {
         Box::pin(async move {
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space).await?;
             let authority = self.effective_authority(space).await?;
             let row = self
                 .nexus
@@ -844,7 +844,7 @@ impl Session {
                     "artifact content is read through read_artifact with material-source authorization",
                 ));
             }
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space).await?;
             let authority = self.effective_authority(space).await?;
             authority
                 .authorize(

@@ -1,5 +1,55 @@
 //! Named runtime state. Persistence keeps the existing tuple/array wire format.
 use super::*;
+use std::{borrow::Borrow, ops::Deref, sync::Arc};
+
+/// Reference-counted key shared across `postings`, `btree`, and `buckets` so
+/// each distinct indexed field value is allocated only once in memory while
+/// borrowed `&FV` (and `&str` for `String`) lookups remain allocation-free.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct SharedKey<T>(Arc<T>);
+
+impl<T> SharedKey<T> {
+    #[inline]
+    pub(super) fn new(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> Clone for SharedKey<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Deref for SharedKey<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> Borrow<T> for SharedKey<T> {
+    #[inline]
+    fn borrow(&self) -> &T {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SharedKey<String> {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl<T: Serialize> Serialize for SharedKey<T> {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct BucketState<FV> {
@@ -7,7 +57,7 @@ pub(super) struct BucketState<FV> {
     pub(super) dirty: bool,
     // Bucket membership has no ordering contract; queries use the global
     // BTreeSet, and the bucket payload is serialized as a map.
-    pub(super) fields: FxHashSet<FV>,
+    pub(super) fields: FxHashSet<SharedKey<FV>>,
     pub(super) dirty_version: u64,
 }
 impl<FV> Default for BucketState<FV> {
@@ -16,7 +66,12 @@ impl<FV> Default for BucketState<FV> {
     }
 }
 impl<FV> BucketState<FV> {
-    pub(super) fn new(size: usize, dirty: bool, fields: FxHashSet<FV>, dirty_version: u64) -> Self {
+    pub(super) fn new(
+        size: usize,
+        dirty: bool,
+        fields: FxHashSet<SharedKey<FV>>,
+        dirty_version: u64,
+    ) -> Self {
         Self {
             size,
             dirty,
@@ -31,7 +86,7 @@ pub(super) struct Posting<PK> {
     pub(super) bucket_id: u32,
     pub(super) docs: PostingList<PK>,
 }
-impl<PK: Eq + Hash + Clone> Posting<PK> {
+impl<PK: Ord + Hash + Clone> Posting<PK> {
     pub(super) fn new(bucket_id: u32, id: PK) -> Self {
         Self {
             bucket_id,

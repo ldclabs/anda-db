@@ -74,8 +74,12 @@ pub struct SchemaPackageSource {
 
 #[derive(Debug, Clone)]
 pub struct Nexus {
+    db: Arc<AndaDB>,
     nexus: Arc<CognitiveNexus>,
-    logs: Arc<Collection>,
+    /// Swappable handle so a poisoned `kip_logs` collection can be reopened
+    /// without restarting the server.
+    logs: Arc<parking_lot::RwLock<Arc<Collection>>>,
+    logs_reopen_lock: Arc<tokio::sync::Mutex<()>>,
     /// Upper bound on the serialized KIP request stored in one audit
     /// document; see [`truncate_request`].
     max_logged_request_bytes: usize,
@@ -189,6 +193,9 @@ fn truncate_request(request: &Request, max_bytes: usize) -> Cow<'_, Request> {
     // JSON escaping can expand a prefix. The marker without a prefix fits the
     // minimum cap, so shrinking terminates while preserving UTF-8 boundaries.
     while json_size(&logged).unwrap_or(usize::MAX) > max_bytes {
+        if end == 0 {
+            break;
+        }
         end = first.floor_char_boundary(end / 2);
         logged.operations[0].command = Some(marker(end));
     }
@@ -255,10 +262,37 @@ impl Nexus {
             .await?;
 
         Ok(Self {
+            db,
             nexus: Arc::new(nexus),
-            logs,
+            logs: Arc::new(parking_lot::RwLock::new(logs)),
+            logs_reopen_lock: Arc::new(tokio::sync::Mutex::new(())),
             max_logged_request_bytes,
         })
+    }
+
+    fn logs_handle(&self) -> Arc<Collection> {
+        self.logs.read().clone()
+    }
+
+    async fn healthy_logs(&self) -> Result<Arc<Collection>, DBError> {
+        let current = self.logs_handle();
+        if !current.is_poisoned() {
+            return Ok(current);
+        }
+        let _guard = self.logs_reopen_lock.lock().await;
+        let current = self.logs_handle();
+        if !current.is_poisoned() {
+            return Ok(current);
+        }
+        let reopened = self
+            .db
+            .open_collection("kip_logs".to_string(), async |collection| {
+                collection.create_btree_index_nx(&["period"]).await?;
+                Ok::<(), DBError>(())
+            })
+            .await?;
+        *self.logs.write() = reopened.clone();
+        Ok(reopened)
     }
 
     /// Runs a whole KIP request envelope and appends an audit record.
@@ -312,11 +346,21 @@ impl Nexus {
 
         // The document write is durable; the periodic flush checkpoints indexes.
         // A logging failure must not replace an already committed KIP outcome.
-        if let Err(err) = self.logs.add_from(&log).await {
-            log::error!(
-                action = "Nexus::execute_kip";
-                "failed to record KIP log: {err:?}",
-            );
+        match self.healthy_logs().await {
+            Ok(logs) => {
+                if let Err(err) = logs.add_from(&log).await {
+                    log::error!(
+                        action = "Nexus::execute_kip";
+                        "failed to record KIP log: {err:?}",
+                    );
+                }
+            }
+            Err(err) => {
+                log::error!(
+                    action = "Nexus::execute_kip";
+                    "failed to reopen poisoned kip_logs collection: {err:?}",
+                );
+            }
         }
         response
     }
@@ -345,8 +389,11 @@ impl Nexus {
             RangeQuery::Gt(Fv::U64(cursor)),
         )));
 
-        let rt: Vec<KIPLog> = self
-            .logs
+        let logs = self
+            .healthy_logs()
+            .await
+            .map_err(|err| ListLogsError::Internal(err.into()))?;
+        let rt: Vec<KIPLog> = logs
             .search_as(Query {
                 filter,
                 limit: Some(limit),
@@ -378,8 +425,8 @@ impl Nexus {
     ) -> Result<usize, BoxError> {
         let mut total = 0usize;
         while !cancel.is_cancelled() {
-            let ids = self
-                .logs
+            let logs = self.healthy_logs().await?;
+            let ids = logs
                 .query_ids(
                     Filter::Field(("period".to_string(), RangeQuery::Lt(Fv::U64(before_period)))),
                     Some(1000),
@@ -394,7 +441,7 @@ impl Nexus {
                 if cancel.is_cancelled() {
                     return Ok(total + deleted_this_batch);
                 }
-                if self.logs.remove(id).await?.is_some() {
+                if logs.remove(id).await?.is_some() {
                     deleted_this_batch += 1;
                 }
             }
@@ -453,7 +500,7 @@ mod tests {
             period,
             timestamp: period * 3600 * 1000,
         };
-        nexus.logs.add_from(&log).await.unwrap();
+        nexus.logs_handle().add_from(&log).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -854,7 +901,7 @@ mod tests {
         );
         gate.release();
         assert_eq!(task.await.unwrap().unwrap(), 1);
-        assert!(!nexus.logs.is_poisoned());
+        assert!(!nexus.logs_handle().is_poisoned());
         assert_eq!(nexus.prune_logs(10, &cancel).await.unwrap(), 0);
         let (logs, _) = nexus.list_logs(ListLogParams::default()).await.unwrap();
         assert_eq!(logs.len(), 2);

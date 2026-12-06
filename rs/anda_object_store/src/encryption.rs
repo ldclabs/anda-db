@@ -776,13 +776,26 @@ impl<T: ObjectStore> ObjectStore for EncryptedStore<T> {
                     check_update_version(location, &current.e_tag, v)?;
                 }
 
-                // Gather the payload into a single mutable buffer for
-                // in-place chunked encryption (exactly one copy, even for
-                // multi-segment payloads).
-                let mut data = Vec::with_capacity(payload.content_length());
-                for segment in payload.iter() {
-                    data.extend_from_slice(segment);
-                }
+                // Gather the payload into a single mutable buffer for in-place
+                // chunked encryption. When the caller passed one uniquely owned
+                // `Bytes` segment, `Vec::from` reuses its allocation in place.
+                let mut data = {
+                    let total_len = payload.content_length();
+                    let mut segments = payload.into_iter();
+                    match (segments.next(), segments.next()) {
+                        (None, _) => Vec::new(),
+                        (Some(only), None) => Vec::from(only),
+                        (Some(first), Some(second)) => {
+                            let mut buf = Vec::with_capacity(total_len);
+                            buf.extend_from_slice(&first);
+                            buf.extend_from_slice(&second);
+                            for segment in segments {
+                                buf.extend_from_slice(&segment);
+                            }
+                            buf
+                        }
+                    }
+                };
                 let size = data.len() as u64;
                 let base_nonce: [u8; 12] = rand_bytes();
                 let mut aes_tags = Vec::with_capacity(size.div_ceil(chunk_size) as usize);
@@ -1191,7 +1204,9 @@ fn create_decryption_stream(
         let available = meta.size - start_idx as u64 * chunk_size as u64;
         let mut ciphertext_remaining = (size + start_offset as u64).div_ceil(chunk_size as u64)
             .saturating_mul(chunk_size as u64).min(available);
-        if ciphertext_remaining <= WHOLE_READ_BYTES {
+        if ciphertext_remaining <= WHOLE_READ_BYTES
+            && res.range.end.saturating_sub(res.range.start) <= WHOLE_READ_BYTES
+        {
             let mut data = res.bytes().await?;
             if (data.len() as u64) < ciphertext_remaining {
                 Err(limit_error("EncryptedStore", "truncated encrypted data"))?;
@@ -1293,7 +1308,10 @@ fn verify_metadata(
             // without authentication fields therefore means the fields were
             // stripped (a downgrade attack) or the document is corrupted —
             // never genuine legacy metadata.
-            if meta.chunk_aad_version.is_some() || meta.generation.is_some() {
+            if meta.chunk_aad_version.is_some()
+                || meta.generation.is_some()
+                || meta.committed_at_ms.is_some()
+            {
                 return Err(Error::Generic {
                     store: "EncryptedStore",
                     source: format!("stripped metadata authentication fields for path {location}")

@@ -406,7 +406,7 @@ impl Session {
         reference: &str,
     ) -> impl Future<Output = Result<WakeRecord, KipError>> + Send {
         Box::pin(async move {
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space).await?;
             let authority = self.effective_authority(space).await?;
             load(self, &authority, space, reference).await
         })

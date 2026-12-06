@@ -1016,29 +1016,18 @@ impl FieldValue {
         value: &T,
         ft: Option<&FieldType>,
     ) -> Result<Self, SchemaError> {
-        let rt = Cbor::serialized(value)
-            .map_err(|v| SchemaError::FieldValue(format!("failed to serialize: {v:?}")))?;
-        match ft {
-            Some(ft) => ft.extract(rt),
-            None => FieldValue::try_from(rt),
-        }
+        crate::doc_serde::serialize_field_value(value, ft)
     }
 
-    /// Deserialize a FieldValue into a value of type T
-    ///
-    /// The value is re-encoded as a CBOR byte stream and decoded from it:
-    /// avoiding a cloned value tree. The streaming decoder supports CBOR
-    /// byte strings as serde sequences (`Vec<u8>` / `[u8; N]`), as does the
-    /// current cbor2 value-tree decoder.
+    /// Deserialize a FieldValue into a value of type T directly without an
+    /// intermediate CBOR byte round-trip, preserving CBOR
+    /// (`is_human_readable() == false`) semantics including byte-string to
+    /// sequence bridging (`Vec<u8>` / `[u8; N]`).
     ///
     /// # Returns
     /// * `Result<T, SchemaError>` - The deserialized value or an error message
     pub fn deserialized<T: DeserializeOwned>(&self) -> Result<T, SchemaError> {
-        let mut buf = Vec::with_capacity(128);
-        cbor2::to_writer(self, &mut buf)
-            .map_err(|v| SchemaError::FieldValue(format!("Failed to serialize: {v:?}")))?;
-        cbor2::from_reader(&buf[..])
-            .map_err(|v| SchemaError::FieldValue(format!("Failed to deserialize: {v:?}")))
+        crate::doc_serde::deserialize_field_value(self.clone())
     }
 
     /// Get a field value from a map as a reference T

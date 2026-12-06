@@ -39,7 +39,7 @@ impl Session {
             if !(1..=200).contains(&scan_limit) {
                 return Err(invalid("wake scan limit must be 1..=200"));
             }
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space).await?;
             let authority = self.effective_authority(space).await?;
             authority
                 .authorize(

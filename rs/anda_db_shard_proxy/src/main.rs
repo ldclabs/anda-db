@@ -132,6 +132,10 @@ struct Cli {
     #[clap(long, env = "ROUTE_RESOLVE_MAX_CONCURRENCY", default_value = "64")]
     route_resolve_max_concurrency: usize,
 
+    /// Grace period in seconds to drain in-flight requests on SIGINT/SIGTERM
+    #[clap(long, env = "SHUTDOWN_TIMEOUT_SECS", default_value = "30")]
+    shutdown_timeout_secs: u64,
+
     /// Comma-separated CIDRs of directly connected reverse proxies whose
     /// incoming X-Forwarded-* chain may be trusted. Empty by default.
     #[clap(long, env = "TRUSTED_PROXY_CIDRS", value_delimiter = ',')]
@@ -228,14 +232,32 @@ async fn main() -> Result<(), BoxError> {
         APP_VERSION,
         cli.addr
     );
+    let drain = Duration::from_secs(cli.shutdown_timeout_secs.max(1));
+    tokio::spawn({
+        let shutdown_token = shutdown_token.clone();
+        async move {
+            shutdown_signal(shutdown_token).await;
+        }
+    });
     // `into_make_service_with_connect_info` exposes the client address so the
     // proxy can append it to `X-Forwarded-For`.
-    axum::serve(
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_token))
-    .await?;
+    .with_graceful_shutdown({
+        let shutdown_token = shutdown_token.clone();
+        async move { shutdown_token.cancelled().await }
+    });
+    tokio::select! {
+        result = serve => result?,
+        _ = async {
+            shutdown_token.cancelled().await;
+            tokio::time::sleep(drain).await;
+        } => {
+            log::warn!("graceful shutdown drain deadline ({drain:?}) exceeded, exiting");
+        }
+    }
 
     log::warn!("shut down gracefully");
     Ok(())

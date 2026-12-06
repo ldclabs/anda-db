@@ -30,6 +30,7 @@ use anda_kip::{
     ResultContext, Scalar, WhereClause,
 };
 use futures::StreamExt;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -66,34 +67,37 @@ pub struct Context<'a> {
     /// The Space this query reads.
     pub space: String,
     /// The Schema Environment local names resolve against.
-    pub env: SchemaEnvironment,
+    pub env: Arc<SchemaEnvironment>,
     /// Request-level parameters.
     pub request: Option<&'a Map<String, Json>>,
     /// Operation-level parameters, which shadow request-level ones.
     pub operation: Option<&'a Map<String, Json>>,
     /// Elements loaded so far, so one query reads each row once.
-    loaded: BTreeMap<ElementId, Option<Element>>,
-    views: BTreeMap<ElementId, Arc<Json>>,
+    loaded: FxHashMap<ElementId, Option<Arc<Element>>>,
+    views: FxHashMap<ElementId, Arc<Json>>,
     /// The read decision each admitted element was let in under, decided once.
-    visibility: BTreeMap<ElementId, crate::governance::decision::Visibility>,
+    visibility: FxHashMap<ElementId, crate::governance::decision::Visibility>,
     /// Elements whose read-time attachments [`Context::load`] has made.
     ///
     /// Tracked apart from `views`: an element first reached through
     /// [`Context::load_unattached`] — a merge chain, a Proposition endpoint —
     /// already has a view, and treating that as "loaded" skipped the
     /// reference audit for it when a later pattern bound it.
-    attached: BTreeSet<ElementId>,
+    attached: FxHashSet<ElementId>,
     /// Whether a referenced element's content is readable, per reference.
-    audit_readable: BTreeMap<ElementId, bool>,
+    audit_readable: FxHashMap<ElementId, bool>,
     /// The elements under identity review at this read's coordinate.
     identity_reviews: Option<BTreeSet<String>>,
     /// Merge classes already resolved at this read's coordinate.
-    merge_classes: BTreeMap<ElementId, Vec<ElementId>>,
+    merge_classes: FxHashMap<ElementId, Vec<ElementId>>,
     /// The Activities whose DependencyBasis pins each element, read once by
     /// `LIST DEPENDENTS`.
     pub(crate) dependency_pins: Option<BTreeMap<String, Vec<ElementId>>>,
     /// The policy `BELIEF` projects under.
     pub policy: crate::projection::Policy,
+    /// Whether [`Self::policy`] has been resolved from storage for the current
+    /// coordinate (`open_lazy` defers loading until a query actually needs it).
+    policy_loaded: bool,
     /// The world time a projection is evaluated at.
     pub at: String,
     /// The wall-clock instant this read is evaluated at: what read-time
@@ -131,8 +135,8 @@ pub struct Context<'a> {
     governed_limit: Option<usize>,
     budget: usize,
     solution_budget: usize,
-    historical_ids: BTreeMap<(String, u64), Vec<ElementId>>,
-    pub(crate) dependency_cache: BTreeMap<String, Json>,
+    historical_ids: FxHashMap<(String, u64), Vec<ElementId>>,
+    pub(crate) dependency_cache: FxHashMap<String, Json>,
     /// Explicit mutation output handles are ambient values, unlike query
     /// variables introduced by a WHERE branch. Standalone KQL has none.
     ambient: Solutions,
@@ -141,7 +145,7 @@ pub struct Context<'a> {
     element_page: Option<ElementPage>,
     element_hints: Vec<anda_db::query::Filter>,
     existential: bool,
-    pub(crate) belief_cache: BTreeMap<(String, ElementId), crate::projection::Belief>,
+    pub(crate) belief_cache: FxHashMap<(String, ElementId), crate::projection::Belief>,
     pub(crate) frame_cache:
         BTreeMap<(String, crate::projection::Frame), Arc<Vec<crate::projection::Belief>>>,
 }
@@ -160,7 +164,7 @@ pub(super) struct ElementPage {
 }
 
 impl<'a> Context<'a> {
-    /// Opens a query context.
+    /// Opens a query context with its projection policy resolved eagerly.
     pub fn open(
         store: &'a Store,
         space: &str,
@@ -170,7 +174,25 @@ impl<'a> Context<'a> {
         auth: &'a AuthContext,
     ) -> impl Future<Output = Result<Self, KipError>> + Send {
         Box::pin(async move {
+            let mut cx = Self::open_lazy(store, space, request, operation, authority, auth).await?;
+            cx.ensure_policy().await?;
+            Ok(cx)
+        })
+    }
+
+    /// Opens a query context, deferring [`Store::projection_policy_at`] until
+    /// `BELIEF`, a derived element, or a policy-reporting META command needs it.
+    pub(crate) fn open_lazy(
+        store: &'a Store,
+        space: &str,
+        request: Option<&'a Map<String, Json>>,
+        operation: Option<&'a Map<String, Json>>,
+        authority: &'a EffectiveAuthority,
+        auth: &'a AuthContext,
+    ) -> impl Future<Output = Result<Self, KipError>> + Send {
+        Box::pin(async move {
             let space_row = store.get_space(space).await?;
+            let now = crate::time::now();
             Ok(Self {
                 env: store
                     .schema_environment_at(space, space_row.schema_environment_version)
@@ -179,19 +201,18 @@ impl<'a> Context<'a> {
                 space: space.to_string(),
                 request,
                 operation,
-                loaded: BTreeMap::new(),
-                views: BTreeMap::new(),
-                visibility: BTreeMap::new(),
-                attached: BTreeSet::new(),
-                audit_readable: BTreeMap::new(),
+                loaded: FxHashMap::default(),
+                views: FxHashMap::default(),
+                visibility: FxHashMap::default(),
+                attached: FxHashSet::default(),
+                audit_readable: FxHashMap::default(),
                 identity_reviews: None,
-                merge_classes: BTreeMap::new(),
+                merge_classes: FxHashMap::default(),
                 dependency_pins: None,
-                policy: store
-                    .projection_policy_at(space, u64::MAX, &Map::new())
-                    .await?,
-                at: crate::time::now(),
-                evaluated_at: crate::time::now(),
+                policy: crate::projection::Policy::baseline(),
+                policy_loaded: false,
+                at: now.clone(),
+                evaluated_at: now,
                 projected: false,
                 as_of: None,
                 pinned_seq: space_row.seq,
@@ -212,17 +233,45 @@ impl<'a> Context<'a> {
                     .map(|limit| limit as usize),
                 budget: MAX_CANDIDATES,
                 solution_budget: MAX_SOLUTIONS,
-                historical_ids: BTreeMap::new(),
-                dependency_cache: BTreeMap::new(),
+                historical_ids: FxHashMap::default(),
+                dependency_cache: FxHashMap::default(),
                 ambient: Solutions::unit(),
                 next_internal_variable: 0,
                 element_page: None,
                 element_hints: Vec::new(),
                 existential: false,
-                belief_cache: BTreeMap::new(),
+                belief_cache: FxHashMap::default(),
                 frame_cache: BTreeMap::new(),
             })
         })
+    }
+
+    /// Loads the Space's active projection policy once for this read's coordinate.
+    pub(crate) async fn ensure_policy(&mut self) -> Result<&crate::projection::Policy, KipError> {
+        if !self.policy_loaded {
+            let mut policy = match self.as_of {
+                Some(seq) => self
+                    .store
+                    .projection_policy_at(&self.space, seq, &Map::new())
+                    .await
+                    .unwrap_or_else(|_| {
+                        let mut p = crate::projection::Policy::baseline();
+                        p.trust_version = "unavailable".into();
+                        p
+                    }),
+                None => {
+                    self.store
+                        .projection_policy_at(&self.space, u64::MAX, &Map::new())
+                        .await?
+                }
+            };
+            if !policy.context_refs.is_empty() {
+                self.resolve_projection_context(&mut policy).await?;
+            }
+            self.policy = policy;
+            self.policy_loaded = true;
+        }
+        Ok(&self.policy)
     }
 
     /// Looks up a `:parameter`.
@@ -249,12 +298,12 @@ impl<'a> Context<'a> {
     /// universe for the whole query — not matched, not counted, not ranked, not
     /// paginated over (§104). Putting the check anywhere later would mean each
     /// new pattern had to remember to apply it.
-    pub async fn load(&mut self, id: ElementId) -> Result<Option<Element>, KipError> {
+    pub async fn load(&mut self, id: ElementId) -> Result<Option<Arc<Element>>, KipError> {
         let element = self.load_unattached(id).await?;
         // The attachments below depend on the element, this read's coordinate
         // and its policy, none of which move while the read runs, so they are
         // made once per element however many patterns reach it.
-        let Some(row) = &element else {
+        let Some(row) = element.as_deref() else {
             return Ok(element);
         };
         if !self.attached.insert(id) {
@@ -281,7 +330,7 @@ impl<'a> Context<'a> {
             }
         }
         if crate::schema::contracts::is_derived(row) || self.under_identity_review(id).await? {
-            let policy = self.policy.clone();
+            let policy = self.ensure_policy().await?.clone();
             let at = self.at.clone();
             let validity = self.dependency_validity(row, &policy, &at).await?;
             if visibility.as_ref().is_some_and(|v| v.content)
@@ -410,7 +459,7 @@ impl<'a> Context<'a> {
     pub(crate) async fn load_unattached(
         &mut self,
         id: ElementId,
-    ) -> Result<Option<Element>, KipError> {
+    ) -> Result<Option<Arc<Element>>, KipError> {
         if let Some(cached) = self.loaded.get(&id) {
             return Ok(cached.clone());
         }
@@ -418,7 +467,13 @@ impl<'a> Context<'a> {
             Some(seq) => self.store.element_at(&self.space, id, seq).await?,
             None => self.store.find_element(id).await?,
         };
-        let element = self.admit(element);
+        if element
+            .as_ref()
+            .is_some_and(crate::schema::contracts::is_derived)
+        {
+            self.ensure_policy().await?;
+        }
+        let element = self.admit(element).map(Arc::new);
         self.loaded.insert(id, element.clone());
         Ok(element)
     }
@@ -430,7 +485,7 @@ impl<'a> Context<'a> {
         self.attached.remove(&id);
         self.belief_cache.clear();
         self.frame_cache.clear();
-        let admitted = self.admit(Some(element));
+        let admitted = self.admit(Some(element)).map(Arc::new);
         let visible = admitted.is_some();
         self.loaded.insert(id, admitted);
         visible
@@ -450,7 +505,7 @@ impl<'a> Context<'a> {
             if cursor.kind != ElementKind::Concept {
                 return Ok(cursor);
             }
-            let next = match self.load_unattached(cursor).await? {
+            let next = match self.load_unattached(cursor).await?.as_deref() {
                 Some(Element::Concept(_)) => {
                     let view = self.view_of(cursor);
                     let Some(next) = view
@@ -527,7 +582,7 @@ impl<'a> Context<'a> {
         for id in ids {
             // At a past coordinate the index could not narrow, so the pointer
             // is checked on the row that was current then.
-            if let Some(Element::Concept(row)) = self.load_unattached(id).await?
+            if let Some(Element::Concept(row)) = self.load_unattached(id).await?.as_deref()
                 && row.merged_into == target.to_string()
             {
                 out.push(id);
@@ -693,7 +748,13 @@ impl<'a> Context<'a> {
             }
             drop(stream);
             for (id, row) in rows {
-                let admitted = self.admit(row);
+                if row
+                    .as_ref()
+                    .is_some_and(crate::schema::contracts::is_derived)
+                {
+                    self.ensure_policy().await?;
+                }
+                let admitted = self.admit(row).map(Arc::new);
                 self.loaded.insert(id, admitted);
             }
             tokio::task::yield_now().await;
@@ -820,9 +881,13 @@ impl<'a> Context<'a> {
                 // It still goes through `admit`, because a past coordinate is
                 // not a way around the present's authorization — the read is
                 // happening now, by this caller.
-                let admitted = self.admit(Some(element));
-                self.loaded.insert(id, admitted.clone());
-                if admitted.is_some() {
+                if crate::schema::contracts::is_derived(&element) {
+                    self.ensure_policy().await?;
+                }
+                let admitted = self.admit(Some(element)).map(Arc::new);
+                let visible = admitted.is_some();
+                self.loaded.insert(id, admitted);
+                if visible {
                     ids.push(id);
                 }
             }
@@ -928,16 +993,8 @@ impl<'a> Context<'a> {
             self.merge_classes.clear();
             self.belief_cache.clear();
             self.frame_cache.clear();
-            if let Some(seq) = self.as_of {
-                self.policy = self
-                    .store
-                    .projection_policy_at(&self.space, seq, &Map::new())
-                    .await
-                    .unwrap_or_else(|_| {
-                        let mut p = crate::projection::Policy::baseline();
-                        p.trust_version = "unavailable".into();
-                        p
-                    });
+            if self.as_of.is_some() {
+                self.policy_loaded = false;
             }
             // The Schema that was in force then is what a historical read resolves
             // symbols through: reconstructing the past under today's schema would
@@ -1453,7 +1510,7 @@ fn run(
     auth: &AuthContext,
 ) -> impl Future<Output = Result<Answer, KipError>> + Send {
     Box::pin(async move {
-        let mut cx = Context::open(
+        let mut cx = Context::open_lazy(
             store,
             space,
             request.parameters.as_ref(),
@@ -1484,11 +1541,11 @@ fn run(
             Some(block) => crate::projection::settings_of(block, |name| cx.param_ref(name))?,
             None => Map::new(),
         };
-        // Without settings the policy in force at this read's coordinate is the one
-        // `open` or `bind_read` already resolved; only a WITH EPISTEMIC block
-        // changes it, so only that pays for resolving it again.
+        // Without settings the policy is resolved lazily by `ensure_policy`
+        // only when `BELIEF`, a derived element, or an identity review runs.
+        // A `WITH EPISTEMIC` block must still be validated and resolved eagerly.
         if !settings.is_empty() {
-            cx.policy = match store
+            let mut policy = match store
                 .projection_policy_at(space, cx.pinned_seq, &settings)
                 .await
             {
@@ -1500,10 +1557,10 @@ fn run(
                 }
                 Err(e) => return Err(e),
             };
+            cx.resolve_projection_context(&mut policy).await?;
+            cx.policy = policy;
+            cx.policy_loaded = true;
         }
-        let mut policy = cx.policy.clone();
-        cx.resolve_projection_context(&mut policy).await?;
-        cx.policy = policy;
         // `FOR TIME` names the world time a claim has to apply at, so a projection
         // in the same query answers about that instant rather than about now.
         if let Some(for_time) = &query.for_time {

@@ -30,10 +30,11 @@ impl Collection {
                 });
             }
 
-            let storage = Storage::connect(
+            let storage = Storage::connect_with_shared_cache(
                 base_path.to_string(),
                 db.object_store(),
                 db_metadata.config.storage.clone(),
+                db.shared_cache(),
             )
             .await?;
             let stats = CollectionStats {
@@ -110,10 +111,11 @@ impl Collection {
             validate_field_name(name.as_str())?;
             let base_path = Path::from(db.name()).join(name.as_str());
             let db_metadata = db.metadata();
-            let storage = Storage::connect(
+            let storage = Storage::connect_with_shared_cache(
                 base_path.to_string(),
                 db.object_store(),
                 db_metadata.config.storage.clone(),
+                db.shared_cache(),
             )
             .await?;
 

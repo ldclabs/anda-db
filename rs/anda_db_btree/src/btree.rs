@@ -97,7 +97,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use state::{BucketState, Posting, Removal, stored_posting};
+use state::{BucketState, Posting, Removal, SharedKey, stored_posting};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
@@ -119,7 +119,7 @@ impl<T: Ord + Hash + Debug + Clone + Serialize + DeserializeOwned> BTreeKey for 
 struct BucketView<'a, PK, FV> {
     index: &'a BTreeIndex<PK, FV>,
     id: u32,
-    fields: &'a FxHashSet<FV>,
+    fields: &'a FxHashSet<SharedKey<FV>>,
 }
 impl<PK: BTreeKey, FV: BTreeKey> Serialize for BucketView<'_, PK, FV> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -280,10 +280,10 @@ pub struct BTreeIndex<PK, FV> {
     buckets: DashMap<u32, BucketState<FV>>,
 
     /// Inverted index: field value → posting list. See [`Posting`].
-    postings: DashMap<FV, Posting<PK>>,
+    postings: DashMap<SharedKey<FV>, Posting<PK>>,
 
     /// Ordered key set backing all range/prefix queries.
-    btree: RwLock<BTreeSet<FV>>,
+    btree: RwLock<BTreeSet<SharedKey<FV>>>,
 
     /// Index metadata (name, config, stats).
     metadata: RwLock<BTreeMetadata>,
@@ -529,6 +529,12 @@ mod persistence;
 mod query;
 
 impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
+    /// Default bounded concurrency for concurrent bucket load/flush helpers.
+    pub const DEFAULT_BUCKET_CONCURRENCY: usize = 8;
+
+    /// Default in-flight serialized payload budget for concurrent bucket flushes.
+    pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
+
     /// Marks a bucket as dirty and bumps its `dirty_version`.
     ///
     /// The `dirty_version` counter is sampled while a flush serializes the
@@ -564,7 +570,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     /// Registers `field_value` — whose posting already points at
     /// `bucket_id` — in the freshly allocated bucket `bucket_id`, creating
     /// the entry unless a concurrent writer materialized it first.
-    fn register_in_new_bucket(&self, bucket_id: u32, size: usize, field_value: FV) {
+    fn register_in_new_bucket(&self, bucket_id: u32, size: usize, field_value: SharedKey<FV>) {
         match self.buckets.entry(bucket_id) {
             dashmap::Entry::Vacant(entry) => {
                 // Born dirty, so the hint is raised here rather than through
@@ -858,7 +864,7 @@ impl<PK: BTreeKey> BTreeIndex<PK, String> {
                 break;
             }
             if let Some(posting) = self.postings.get(k) {
-                let (con, rt) = f(k, &posting.docs);
+                let (con, rt) = f(k.as_str(), &posting.docs);
                 if let Some(r) = rt {
                     results.push(r);
                 }

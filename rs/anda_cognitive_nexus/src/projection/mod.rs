@@ -649,7 +649,10 @@ impl Context<'_> {
                 members: vec![target],
                 ..Default::default()
             };
-            let Some(Element::Proposition(row)) = self.load(target).await? else {
+            let Some(loaded) = self.load(target).await? else {
+                return Ok(frame);
+            };
+            let Element::Proposition(row) = loaded.as_ref() else {
                 return Ok(frame);
             };
             // A predicate this environment cannot resolve declares nothing.
@@ -690,7 +693,10 @@ impl Context<'_> {
             };
             let mut objects = BTreeMap::new();
             for member in frame.members.clone() {
-                let Some(Element::Proposition(value)) = self.load(member).await? else {
+                let Some(loaded) = self.load(member).await? else {
+                    continue;
+                };
+                let Element::Proposition(value) = loaded.as_ref() else {
                     continue;
                 };
                 if let Ok(subject) =
@@ -703,7 +709,7 @@ impl Context<'_> {
                 if by {
                     // The partition is the object's Concept Type lineage.
                     let partition = match Endpoint::from_json(&value.object) {
-                        Ok(Endpoint::Local(id)) => match self.load(id).await? {
+                        Ok(Endpoint::Local(id)) => match self.load(id).await?.as_deref() {
                             Some(Element::Concept(concept)) => self.env.lineage(
                                 crate::schema::SymbolKind::ConceptType,
                                 &concept.schema_ref,
@@ -1118,7 +1124,7 @@ impl Context<'_> {
             let Ok(eid) = evidence.parse::<ElementId>() else {
                 return reject("evidence_unavailable");
             };
-            match self.load(eid).await? {
+            match self.load(eid).await?.as_deref() {
                 Some(Element::Evidence(root)) if root.status == "corrected" => {
                     return reject("corrected_evidence");
                 }
@@ -1146,9 +1152,10 @@ impl Context<'_> {
         let trust = if policy.contextual_trust_rules.is_empty() {
             global_trust
         } else {
-            let Some(Element::Proposition(proposition)) =
-                self.load(row.proposition_id.parse()?).await?
-            else {
+            let Some(loaded) = self.load(row.proposition_id.parse()?).await? else {
+                return reject("proposition_unavailable");
+            };
+            let Element::Proposition(proposition) = loaded.as_ref() else {
                 return reject("proposition_unavailable");
             };
             crate::trust::weight(
@@ -1207,13 +1214,13 @@ impl Context<'_> {
 
         let mut rows = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(Element::Assertion(row)) = self.load(id).await?
+            if let Some(Element::Assertion(row)) = self.load(id).await?.as_deref()
                 && row.space == self.space
                 // At a coordinate the index could not narrow, so the claim is
                 // matched to its Proposition here.
                 && row.proposition_id == target
             {
-                rows.push(*row);
+                rows.push(row.as_ref().clone());
             }
         }
         Ok(rows)
@@ -1263,7 +1270,7 @@ impl Context<'_> {
             let historical = self.is_historical();
             let mut slot = Vec::new();
             for id in ids {
-                if let Some(Element::Proposition(row)) = self.load(id).await?
+                if let Some(Element::Proposition(row)) = self.load(id).await?.as_deref()
                     && self.env.same_lineage(
                         crate::schema::SymbolKind::PredicateType,
                         &row.predicate_ref,

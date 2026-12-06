@@ -295,7 +295,7 @@ pub(crate) fn rank(
             with_predicate,
             descriptions,
             format!("{:?}:{:?}", cx.authority, cx.auth),
-            cx.policy,
+            cx.ensure_policy().await?,
             cx.read_origin
         ]))?;
         let cacheable_corpus = !cx.is_historical() && !cx.authority.has_time_conditions();

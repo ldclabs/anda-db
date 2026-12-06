@@ -584,7 +584,7 @@ impl Session {
             if !reference.starts_with("watch-page/v1/") || reference.len() > 256 {
                 return Err(invalid("invalid watch ticket"));
             }
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space).await?;
             let authority = self.effective_authority(space).await?;
             let row = self
                 .nexus

@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 cbor2 = { workspace = true }
 dashmap = { workspace = true, features = ["serde"] }
+futures = { workspace = true, features = ["alloc"] }
 serde = { workspace = true }
 tantivy-tokenizer-api = { workspace = true }
 tantivy = { workspace = true, optional = true, features = ["stemmer"] }

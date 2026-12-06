@@ -186,14 +186,16 @@ impl BM25 {
             .await?;
         let bucket_storage = storage.clone();
         let bucket_name = name.clone();
-        let index = BM25Index::load_all_strict(tokenizer, &metadata[..], async move |object| {
-            // Hold owned copies across the await: a future that borrows the
-            // closure's captures trips the "Send is not general enough"
-            // limitation for async closures.
-            let path = BM25::bucket_path(&bucket_name, object);
-            let storage = bucket_storage.clone();
-            super::persistence::load_object(&storage, &path).await
-        })
+        let index = BM25Index::load_all_strict_concurrent(
+            tokenizer,
+            &metadata[..],
+            BM25Index::<TokenizerChain>::DEFAULT_BUCKET_CONCURRENCY,
+            move |object| {
+                let path = BM25::bucket_path(&bucket_name, object);
+                let storage = bucket_storage.clone();
+                async move { super::persistence::load_object(&storage, &path).await }
+            },
+        )
         .await?;
 
         Ok(Self {
@@ -226,8 +228,10 @@ impl BM25 {
         let metadata_path = BM25::metadata_path(&self.name);
         let outcome = self
             .index
-            .flush_with(
+            .flush_concurrent_with(
                 now_ms,
+                BM25Index::<TokenizerChain>::DEFAULT_BUCKET_CONCURRENCY,
+                BM25Index::<TokenizerChain>::DEFAULT_MAX_IN_FLIGHT_BYTES,
                 move |data: Vec<u8>| {
                     // The manifest commit. A single conditional PUT is the
                     // remaining second-writer defense: a `Precondition`

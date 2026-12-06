@@ -58,7 +58,14 @@ impl Literal {
     /// distinguishes the datatype.
     pub fn from_scalar(value: Json) -> Result<Self, KipError> {
         let (value, datatype) = match value {
-            Json::String(text) => (Json::String(text.nfc().collect()), DT_STRING),
+            Json::String(text) => (
+                Json::String(if text.is_ascii() {
+                    text
+                } else {
+                    text.nfc().collect()
+                }),
+                DT_STRING,
+            ),
             Json::Number(n) => {
                 if n.as_f64().is_some_and(|f| !f.is_finite()) {
                     return Err(KipError::type_mismatch(
@@ -144,11 +151,34 @@ pub fn normalize_datatype(name: &str) -> String {
     name.strip_prefix("kip:").unwrap_or(name).to_string()
 }
 
+/// Checks whether two strings are equal after Unicode NFC normalization (§9.6),
+/// avoiding allocation on identical, ASCII, and non-ASCII inputs alike.
+#[inline]
+pub(crate) fn eq_nfc(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    a.nfc().eq(b.nfc())
+}
+
+/// Compares two strings by Unicode scalar value after NFC normalization (§9.6),
+/// keeping ordering operators consistent with `==`/`!=` without allocating.
+#[inline]
+pub(crate) fn cmp_nfc(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a.cmp(b);
+    }
+    a.nfc().cmp(b.nfc())
+}
+
 /// Canonicalizes a finite JSON number to its mathematical value (§9.6).
 ///
 /// `1`, `1.0` and `1e0` all become the integer `1`, and `-0` becomes `0`, so
 /// none of them can become a second Proposition.
-fn canonical_number_json(n: &Number) -> Json {
+pub(crate) fn canonical_number_json(n: &Number) -> Json {
     if let Some(i) = n.as_i64() {
         return Json::from(i);
     }

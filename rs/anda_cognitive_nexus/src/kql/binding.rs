@@ -18,9 +18,18 @@
 //! distinction a filter like `IS_ELEMENT(?x)` exists to ask about.
 
 use anda_kip::{ElementKind, Json, KipError};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::id::ElementId;
+
+/// Boxed payload for [`Binding::Virtual`] so every solution cell stays compact.
+#[derive(Clone, Debug)]
+pub struct VirtualBinding {
+    /// Canonical identity key of the virtual state.
+    pub identity: String,
+    /// Rendered JSON payload exposed to projections and dot-path filters.
+    pub value: Json,
+}
 
 /// What one variable is bound to in one solution.
 #[derive(Clone, Debug)]
@@ -32,7 +41,7 @@ pub enum Binding {
     /// A schema symbol, when a predicate slot was written as a variable.
     Symbol(String),
     /// Virtual query state, whose identity need not equal its rendered data.
-    Virtual { identity: String, value: Json },
+    Virtual(Box<VirtualBinding>),
     /// Unbound. Produced only by `OPTIONAL`, which pads the rows it could not
     /// extend rather than dropping them.
     Null,
@@ -42,46 +51,134 @@ impl PartialEq for Binding {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Element(a), Self::Element(b)) => a == b,
-            (Self::Literal(a), Self::Literal(b)) => value_key(a) == value_key(b),
+            (Self::Literal(a), Self::Literal(b)) => json_canonical_eq(a, b),
             (Self::Symbol(a), Self::Symbol(b)) => crate::schema::same_lineage(a, b),
-            (Self::Virtual { identity: a, .. }, Self::Virtual { identity: b, .. }) => a == b,
+            (Self::Virtual(a), Self::Virtual(b)) => a.identity == b.identity,
             (Self::Null, Self::Null) => true,
             _ => false,
         }
     }
 }
 
+/// Canonical JSON equality matching [`value_key`] without allocating strings.
+///
+/// Handles scalars inline and compares nested containers iteratively so deep
+/// structures cannot overflow the call stack.
+pub(crate) fn json_canonical_eq(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Null, Json::Null) => return true,
+        (Json::Bool(x), Json::Bool(y)) => return x == y,
+        (Json::Number(x), Json::Number(y)) => {
+            return crate::term::canonical_number_json(x) == crate::term::canonical_number_json(y);
+        }
+        (Json::String(x), Json::String(y)) => return crate::term::eq_nfc(x, y),
+        (Json::Array(xs), Json::Array(ys)) if xs.len() == ys.len() => {}
+        (Json::Object(xs), Json::Object(ys)) if xs.len() == ys.len() => {}
+        _ => return false,
+    }
+    let mut stack = vec![(a, b)];
+    while let Some((left, right)) = stack.pop() {
+        match (left, right) {
+            (Json::Null, Json::Null) => {}
+            (Json::Bool(x), Json::Bool(y)) if x == y => {}
+            (Json::Number(x), Json::Number(y))
+                if crate::term::canonical_number_json(x)
+                    == crate::term::canonical_number_json(y) => {}
+            (Json::String(x), Json::String(y)) if crate::term::eq_nfc(x, y) => {}
+            (Json::Array(xs), Json::Array(ys)) if xs.len() == ys.len() => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    stack.push((x, y));
+                }
+            }
+            (Json::Object(xs), Json::Object(ys)) if xs.len() == ys.len() => {
+                for (k, v) in xs {
+                    let Some(w) = ys.get(k) else {
+                        return false;
+                    };
+                    stack.push((v, w));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Canonical value identity: numeric spelling and object-key order do not
 /// introduce another solution, while array order remains meaningful.
 pub fn value_key(value: &Json) -> String {
-    fn canonical(value: &Json) -> Json {
-        match value {
-            Json::Array(values) => Json::Array(values.iter().map(canonical).collect()),
-            Json::Object(values) => {
-                let sorted: std::collections::BTreeMap<_, _> = values
-                    .iter()
-                    .map(|(key, value)| (key.clone(), canonical(value)))
-                    .collect();
-                serde_json::to_value(sorted).expect("JSON object")
+    enum Step<'a> {
+        Val(&'a Json),
+        Str(&'a str),
+        Raw(&'static str),
+    }
+    let mut out = Vec::with_capacity(64);
+    let mut stack = vec![Step::Val(value)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Raw(s) => out.extend_from_slice(s.as_bytes()),
+            Step::Str(s) => serde_json::to_writer(&mut out, s).expect("JSON string"),
+            Step::Val(Json::Null) => out.extend_from_slice(b"null"),
+            Step::Val(Json::Bool(true)) => out.extend_from_slice(b"true"),
+            Step::Val(Json::Bool(false)) => out.extend_from_slice(b"false"),
+            Step::Val(Json::Number(n)) => {
+                let canon = crate::term::canonical_number_json(n);
+                serde_json::to_writer(&mut out, &canon).expect("JSON number");
             }
-            value => {
-                crate::term::Literal::from_scalar(value.clone())
-                    .expect("a JSON scalar")
-                    .value
+            Step::Val(Json::String(s)) => {
+                if s.is_ascii() {
+                    serde_json::to_writer(&mut out, s).expect("JSON string");
+                } else {
+                    use unicode_normalization::UnicodeNormalization;
+                    let nfc: String = s.nfc().collect();
+                    serde_json::to_writer(&mut out, &nfc).expect("JSON string");
+                }
+            }
+            Step::Val(Json::Array(items)) => {
+                out.push(b'[');
+                stack.push(Step::Raw("]"));
+                for (idx, item) in items.iter().enumerate().rev() {
+                    stack.push(Step::Val(item));
+                    if idx > 0 {
+                        stack.push(Step::Raw(","));
+                    }
+                }
+            }
+            Step::Val(Json::Object(map)) => {
+                out.push(b'{');
+                stack.push(Step::Raw("}"));
+                let mut entries: Vec<(&str, &Json)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
+                    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                }
+                for (idx, (k, v)) in entries.into_iter().enumerate().rev() {
+                    stack.push(Step::Val(v));
+                    stack.push(Step::Raw(":"));
+                    stack.push(Step::Str(k));
+                    if idx > 0 {
+                        stack.push(Step::Raw(","));
+                    }
+                }
             }
         }
     }
-    serde_json::to_string(&canonical(value)).expect("JSON value")
+    String::from_utf8(out).expect("JSON value")
 }
 
 impl Binding {
+    /// Constructs a boxed [`Binding::Virtual`].
+    pub fn virtual_value(identity: String, value: Json) -> Self {
+        Self::Virtual(Box::new(VirtualBinding { identity, value }))
+    }
+
     /// Identity with the binding category preserved (not its projected value).
     pub fn identity_key(&self) -> String {
         match self {
             Self::Element(id) => format!("element:{id}"),
             Self::Literal(value) => format!("value:{}", value_key(value)),
             Self::Symbol(symbol) => format!("symbol:{}", crate::schema::lineage_of(symbol)),
-            Self::Virtual { identity, .. } => format!("virtual:{identity}"),
+            Self::Virtual(vb) => format!("virtual:{}", vb.identity),
             Self::Null => "unbound".into(),
         }
     }
@@ -92,7 +189,7 @@ impl Binding {
             Binding::Element(id) => Json::String(id.to_string()),
             Binding::Literal(value) => value.clone(),
             Binding::Symbol(symbol) => Json::String(symbol.clone()),
-            Binding::Virtual { value, .. } => value.clone(),
+            Binding::Virtual(vb) => vb.value.clone(),
             Binding::Null => Json::Null,
         }
     }
@@ -198,7 +295,7 @@ impl Solutions {
         self.vars.iter().any(|name| name == var)
     }
 
-    fn index_of(&self, var: &str) -> Option<usize> {
+    pub(crate) fn index_of(&self, var: &str) -> Option<usize> {
         self.vars.iter().position(|name| name == var)
     }
 
@@ -212,7 +309,7 @@ impl Solutions {
         let Some(index) = self.index_of(var) else {
             return vec![];
         };
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         self.rows
             .iter()
             .filter_map(|row| row.get(index))
@@ -223,9 +320,14 @@ impl Solutions {
 
     /// The distinct elements one variable takes.
     pub fn elements_of(&self, var: &str) -> Vec<ElementId> {
-        self.values_of(var)
-            .into_iter()
-            .filter_map(|binding| binding.element())
+        let Some(index) = self.index_of(var) else {
+            return vec![];
+        };
+        let mut seen = FxHashSet::default();
+        self.rows
+            .iter()
+            .filter_map(|row| row.get(index).and_then(Binding::element))
+            .filter(|id| seen.insert(*id))
             .collect()
     }
 
@@ -279,7 +381,7 @@ impl Solutions {
         }
         // Fully bound keys use a hash join. OPTIONAL's missing values remain
         // wildcards and are checked separately, preserving their compatibility.
-        let mut index: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
         let mut wildcard = Vec::new();
         for (i, row) in other.rows.iter().enumerate() {
             if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
@@ -292,39 +394,69 @@ impl Solutions {
             }
         }
         let mut rows = Vec::new();
+        let mut key_buf = Vec::with_capacity(shared.len());
         for left in &self.rows {
-            let candidates = if shared
+            if shared
                 .iter()
                 .any(|(l, _)| matches!(left[*l], Binding::Null))
             {
-                (0..other.rows.len()).collect::<Vec<_>>()
-            } else {
-                let key: Vec<_> = shared
-                    .iter()
-                    .map(|(l, _)| left[*l].identity_key())
-                    .collect();
-                let mut candidates = index.get(&key).cloned().unwrap_or_default();
-                candidates.extend(&wildcard);
-                candidates.sort_unstable();
-                candidates
-            };
-            spend(budget, candidates.len())?;
-            for i in candidates {
-                let right = &other.rows[i];
-                if !shared
-                    .iter()
-                    .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                {
-                    continue;
+                spend(budget, other.rows.len())?;
+                for right in &other.rows {
+                    if !shared
+                        .iter()
+                        .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                    {
+                        continue;
+                    }
+                    let mut row = Vec::with_capacity(vars.len());
+                    row.extend(left.iter().cloned());
+                    for (l, r) in &shared {
+                        if matches!(row[*l], Binding::Null) {
+                            row[*l] = right[*r].clone();
+                        }
+                    }
+                    row.extend(carried.iter().map(|r| right[*r].clone()));
+                    rows.push(row);
                 }
-                let mut row = left.clone();
-                for (l, r) in &shared {
-                    if matches!(row[*l], Binding::Null) {
-                        row[*l] = right[*r].clone();
+            } else {
+                key_buf.clear();
+                key_buf.extend(shared.iter().map(|(l, _)| left[*l].identity_key()));
+                let exact = index.get(&key_buf).map(Vec::as_slice).unwrap_or(&[]);
+                if wildcard.is_empty() {
+                    spend(budget, exact.len())?;
+                    for &i in exact {
+                        let right = &other.rows[i];
+                        if !shared
+                            .iter()
+                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                        {
+                            continue;
+                        }
+                        let mut row = Vec::with_capacity(vars.len());
+                        row.extend(left.iter().cloned());
+                        row.extend(carried.iter().map(|r| right[*r].clone()));
+                        rows.push(row);
+                    }
+                } else {
+                    let mut candidates = Vec::with_capacity(exact.len() + wildcard.len());
+                    candidates.extend_from_slice(exact);
+                    candidates.extend_from_slice(&wildcard);
+                    candidates.sort_unstable();
+                    spend(budget, candidates.len())?;
+                    for i in candidates {
+                        let right = &other.rows[i];
+                        if !shared
+                            .iter()
+                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                        {
+                            continue;
+                        }
+                        let mut row = Vec::with_capacity(vars.len());
+                        row.extend(left.iter().cloned());
+                        row.extend(carried.iter().map(|r| right[*r].clone()));
+                        rows.push(row);
                     }
                 }
-                row.extend(carried.iter().map(|r| right[*r].clone()));
-                rows.push(row);
             }
         }
         Ok(Solutions { vars, rows })
@@ -346,20 +478,131 @@ impl Solutions {
         other: Solutions,
         budget: &mut usize,
     ) -> Result<Solutions, KipError> {
-        let mut out = self.header().union(other.header());
-        for left in &self.rows {
-            let incoming = self.with_rows(vec![left.clone()]);
-            let matches = incoming.clone().join_bounded(other.clone(), budget)?;
-            out = out.union_bounded(
-                if matches.is_empty() {
-                    incoming
-                } else {
-                    matches
-                },
-                budget,
-            )?;
+        let shared: Vec<(usize, usize)> = self
+            .vars
+            .iter()
+            .enumerate()
+            .filter_map(|(l, name)| other.index_of(name).map(|r| (l, r)))
+            .collect();
+        let carried: Vec<usize> = (0..other.vars.len())
+            .filter(|r| !shared.iter().any(|(_, right)| right == r))
+            .collect();
+        let mut vars = self.vars.clone();
+        vars.extend(carried.iter().map(|r| other.vars[*r].clone()));
+        if self.is_empty() {
+            return Ok(Solutions { vars, rows: vec![] });
         }
-        Ok(out)
+        if other.is_empty() {
+            spend(budget, self.rows.len())?;
+            let rows = self
+                .rows
+                .into_iter()
+                .map(|mut left| {
+                    left.resize(vars.len(), Binding::Null);
+                    left
+                })
+                .collect();
+            return Ok(Solutions { vars, rows });
+        }
+        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
+        let mut wildcard = Vec::new();
+        for (i, row) in other.rows.iter().enumerate() {
+            if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
+                wildcard.push(i);
+            } else {
+                index
+                    .entry(shared.iter().map(|(_, r)| row[*r].identity_key()).collect())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut key_buf = Vec::with_capacity(shared.len());
+        let unit_other = other.vars.is_empty() && other.rows.len() == 1;
+        for left in &self.rows {
+            let before = rows.len();
+            if self.vars.is_empty() {
+                spend(budget, other.rows.len())?;
+                for right in &other.rows {
+                    rows.push(carried.iter().map(|r| right[*r].clone()).collect());
+                }
+            } else if unit_other {
+                spend(budget, 1)?;
+                rows.push(left.clone());
+            } else if shared
+                .iter()
+                .any(|(l, _)| matches!(left[*l], Binding::Null))
+            {
+                spend(budget, other.rows.len())?;
+                for right in &other.rows {
+                    if !shared
+                        .iter()
+                        .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                    {
+                        continue;
+                    }
+                    let mut row = Vec::with_capacity(vars.len());
+                    row.extend(left.iter().cloned());
+                    for (l, r) in &shared {
+                        if matches!(row[*l], Binding::Null) {
+                            row[*l] = right[*r].clone();
+                        }
+                    }
+                    row.extend(carried.iter().map(|r| right[*r].clone()));
+                    rows.push(row);
+                }
+            } else {
+                key_buf.clear();
+                key_buf.extend(shared.iter().map(|(l, _)| left[*l].identity_key()));
+                let exact = index.get(&key_buf).map(Vec::as_slice).unwrap_or(&[]);
+                if wildcard.is_empty() {
+                    spend(budget, exact.len())?;
+                    for &i in exact {
+                        let right = &other.rows[i];
+                        if !shared
+                            .iter()
+                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                        {
+                            continue;
+                        }
+                        let mut row = Vec::with_capacity(vars.len());
+                        row.extend(left.iter().cloned());
+                        row.extend(carried.iter().map(|r| right[*r].clone()));
+                        rows.push(row);
+                    }
+                } else {
+                    let mut candidates = Vec::with_capacity(exact.len() + wildcard.len());
+                    candidates.extend_from_slice(exact);
+                    candidates.extend_from_slice(&wildcard);
+                    candidates.sort_unstable();
+                    spend(budget, candidates.len())?;
+                    for i in candidates {
+                        let right = &other.rows[i];
+                        if !shared
+                            .iter()
+                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                        {
+                            continue;
+                        }
+                        let mut row = Vec::with_capacity(vars.len());
+                        row.extend(left.iter().cloned());
+                        row.extend(carried.iter().map(|r| right[*r].clone()));
+                        rows.push(row);
+                    }
+                }
+            }
+            let added = rows.len() - before;
+            if added == 0 {
+                spend(budget, 1)?;
+                let mut padded = Vec::with_capacity(vars.len());
+                padded.extend(left.iter().cloned());
+                padded.resize(vars.len(), Binding::Null);
+                rows.push(padded);
+            } else {
+                spend(budget, added)?;
+            }
+        }
+        Ok(Solutions { vars, rows })
     }
 
     /// Anti-join: keep the left rows that the right side cannot extend.
@@ -367,15 +610,69 @@ impl Solutions {
     /// This is `NOT { ... }`. It asks about the *recorded* graph, never about
     /// the world: "no Assertion says so" is not "it is false" (§24).
     pub fn anti_join(self, other: Solutions) -> Solutions {
+        if self.is_empty() || other.is_empty() {
+            return self;
+        }
+        let shared: Vec<(usize, usize)> = self
+            .vars
+            .iter()
+            .enumerate()
+            .filter_map(|(l, name)| other.index_of(name).map(|r| (l, r)))
+            .collect();
+        if shared.is_empty() {
+            return Solutions {
+                vars: self.vars,
+                rows: vec![],
+            };
+        }
+        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
+        let mut wildcard = Vec::new();
+        for (i, row) in other.rows.iter().enumerate() {
+            if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
+                wildcard.push(i);
+            } else {
+                index
+                    .entry(shared.iter().map(|(_, r)| row[*r].identity_key()).collect())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let mut key_buf = Vec::with_capacity(shared.len());
         let rows = self
             .rows
-            .iter()
+            .into_iter()
             .filter(|left| {
-                self.with_rows(vec![(*left).clone()])
-                    .join(other.clone())
-                    .is_empty()
+                if shared
+                    .iter()
+                    .any(|(l, _)| matches!(left[*l], Binding::Null))
+                {
+                    !other.rows.iter().any(|right| {
+                        shared
+                            .iter()
+                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                    })
+                } else {
+                    key_buf.clear();
+                    key_buf.extend(shared.iter().map(|(l, _)| left[*l].identity_key()));
+                    let matched_exact = index.get(&key_buf).is_some_and(|ids| {
+                        ids.iter().any(|&i| {
+                            let right = &other.rows[i];
+                            shared
+                                .iter()
+                                .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                        })
+                    });
+                    if matched_exact {
+                        return false;
+                    }
+                    !wildcard.iter().any(|&i| {
+                        let right = &other.rows[i];
+                        shared
+                            .iter()
+                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
+                    })
+                }
             })
-            .cloned()
             .collect();
         Solutions {
             vars: self.vars,
@@ -385,7 +682,7 @@ impl Solutions {
 
     /// Deduplicate complete bindings before projection or aggregation (§42.5).
     pub fn deduplicate(&mut self) {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = FxHashSet::default();
         self.rows
             .retain(|row| seen.insert(row.iter().map(Binding::identity_key).collect::<Vec<_>>()));
     }
@@ -410,12 +707,19 @@ impl Solutions {
             return self;
         }
         let vars = union_vars(&self.vars, &other.vars);
+        let left_map: Vec<Option<usize>> = vars.iter().map(|name| self.index_of(name)).collect();
+        let right_map: Vec<Option<usize>> = vars.iter().map(|name| other.index_of(name)).collect();
         let mut rows = Vec::with_capacity(self.rows.len() + other.rows.len());
-        for source in [&self, &other] {
-            for row in &source.rows {
+        for (source, col_map) in [(&self.rows, &left_map), (&other.rows, &right_map)] {
+            for row in source {
                 rows.push(
-                    vars.iter()
-                        .map(|name| source.get(row, name).cloned().unwrap_or(Binding::Null))
+                    col_map
+                        .iter()
+                        .map(|idx| {
+                            idx.and_then(|i| row.get(i))
+                                .cloned()
+                                .unwrap_or(Binding::Null)
+                        })
                         .collect(),
                 );
             }

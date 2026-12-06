@@ -60,6 +60,37 @@ pub struct Storage {
     inner: Arc<InnerStorage>,
 }
 
+/// Cache policy used to determine whether a collection storage instance can
+/// safely share the owning database's `moka` cache without changing persisted
+/// cache semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachePolicy {
+    cache_max_capacity: u64,
+    cache_max_bytes: Option<u64>,
+}
+
+impl From<&StorageConfig> for CachePolicy {
+    fn from(config: &StorageConfig) -> Self {
+        Self {
+            cache_max_capacity: config.cache_max_capacity,
+            cache_max_bytes: config.cache_max_bytes,
+        }
+    }
+}
+
+/// Shareable database-level read cache and matching write-generation stripes.
+///
+/// Full object-store [`Path`] keys already include `<db>/<collection>/...`, so
+/// sharing one `moka` cache across `AndaDB` and all its collections avoids
+/// multiplying `cache_max_bytes` by the number of collections while preserving
+/// per-path coherence.
+#[derive(Clone)]
+pub(crate) struct SharedCache {
+    policy: CachePolicy,
+    cache: Option<Cache<Path, Arc<CachedObject>>>,
+    write_seqs: Arc<[AtomicU64]>,
+}
+
 /// Inner representation of the storage layer.
 struct InnerStorage {
     /// Object store reference.
@@ -76,7 +107,7 @@ struct InnerStorage {
     cache: Option<Cache<Path, Arc<CachedObject>>>,
     /// Per-path-hash generations stored alongside cache values. Heap-allocated:
     /// 32 KiB built inline would sit on the stack of every caller of `new`.
-    cache_write_seqs: Box<[AtomicU64]>,
+    cache_write_seqs: Arc<[AtomicU64]>,
 }
 
 /// Only large owned codec buffers cross a blocking-task boundary. No storage
@@ -360,6 +391,32 @@ impl Storage {
         object_store: Arc<dyn ObjectStore>,
         config: StorageConfig,
     ) -> Result<Storage, DBError> {
+        Self::connect_inner(path, object_store, config, None).await
+    }
+
+    pub(crate) async fn connect_with_shared_cache(
+        path: String,
+        object_store: Arc<dyn ObjectStore>,
+        config: StorageConfig,
+        shared_cache: SharedCache,
+    ) -> Result<Storage, DBError> {
+        Self::connect_inner(path, object_store, config, Some(shared_cache)).await
+    }
+
+    pub(crate) fn shared_cache(&self) -> SharedCache {
+        SharedCache {
+            policy: CachePolicy::from(&self.inner.metadata.config),
+            cache: self.inner.cache.clone(),
+            write_seqs: Arc::clone(&self.inner.cache_write_seqs),
+        }
+    }
+
+    async fn connect_inner(
+        path: String,
+        object_store: Arc<dyn ObjectStore>,
+        config: StorageConfig,
+        shared_cache: Option<SharedCache>,
+    ) -> Result<Storage, DBError> {
         let stats = StorageStats::default();
         let metadata = StorageMetadata {
             path,
@@ -369,7 +426,7 @@ impl Storage {
 
         // The probe instance reads one small object and is then discarded:
         // it gets no cache.
-        let storage = Storage::new(object_store.clone(), metadata, false)?;
+        let storage = Storage::new(object_store.clone(), metadata, false, None)?;
         match storage
             .fetch::<StorageMetadata>(Storage::METADATA_PATH)
             .await
@@ -387,12 +444,6 @@ impl Storage {
                     );
                 }
 
-                // The caller-supplied path, unlike the config, is
-                // authoritative: a relocated or restored dataset must operate
-                // on the prefix it was opened at. Adopting the persisted path
-                // would send every read, write and `drop_data` to the original
-                // location. Reconcile the persisted field so it stays
-                // self-consistent from the next `store_metadata` on.
                 if metadata.path != storage.inner.metadata.path {
                     log::warn!(
                         action = "Storage::connect",
@@ -404,9 +455,11 @@ impl Storage {
                     metadata.path = storage.inner.metadata.path.clone();
                 }
 
-                Storage::new(object_store, metadata, true)
+                Storage::new(object_store, metadata, true, shared_cache)
             }
-            Err(DBError::NotFound { .. }) => Storage::new(object_store, storage.metadata(), true),
+            Err(DBError::NotFound { .. }) => {
+                Storage::new(object_store, storage.metadata(), true, shared_cache)
+            }
             Err(err) => Err(err),
         }
     }
@@ -484,6 +537,7 @@ impl Storage {
         object_store: Arc<dyn ObjectStore>,
         metadata: StorageMetadata,
         with_cache: bool,
+        shared_cache: Option<SharedCache>,
     ) -> Result<Storage, DBError> {
         if metadata.config.object_chunk_size == 0 {
             return Err(DBError::Storage {
@@ -491,17 +545,19 @@ impl Storage {
                 source: "object_chunk_size must be greater than zero".into(),
             });
         }
-        // The cache capacity semantics follow the configuration (see
-        // `StorageConfig`): `cache_max_bytes`, when set, bounds the total
-        // cached bytes with a size weigher; otherwise `cache_max_capacity`
-        // keeps its historical entry-count semantics. `cache_max_capacity`
-        // is persisted at first initialization, so re-interpreting the same
-        // number under a different unit would silently shrink or grow the
-        // cache of existing deployments.
-        let cache = if !with_cache {
-            None
+        let (cache, cache_write_seqs) = if !with_cache {
+            (
+                None,
+                (0..CACHE_WRITE_SEQ_STRIPES)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Arc<[AtomicU64]>>(),
+            )
+        } else if let Some(shared) = shared_cache
+            && shared.policy == CachePolicy::from(&metadata.config)
+        {
+            (shared.cache, shared.write_seqs)
         } else {
-            match metadata.config.cache_max_bytes {
+            let cache = match metadata.config.cache_max_bytes {
                 Some(max_bytes) if max_bytes > 0 => Some(
                     Cache::builder()
                         .max_capacity(max_bytes)
@@ -517,7 +573,13 @@ impl Storage {
                         .build(),
                 ),
                 None => None,
-            }
+            };
+            (
+                cache,
+                (0..CACHE_WRITE_SEQ_STRIPES)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Arc<[AtomicU64]>>(),
+            )
         };
 
         Ok(Storage {
@@ -528,9 +590,7 @@ impl Storage {
                 metadata_save_lock: tokio::sync::Mutex::new(()),
                 metadata,
                 cache,
-                cache_write_seqs: (0..CACHE_WRITE_SEQ_STRIPES)
-                    .map(|_| AtomicU64::new(0))
-                    .collect(),
+                cache_write_seqs,
             }),
         })
     }
@@ -653,25 +713,28 @@ impl Storage {
             .map_err(DBError::from)?;
 
         let size = result.meta.size;
-        if let Some(limit) = internal_budget
-            && size > limit as u64
-        {
-            return Err(DBError::PayloadTooLarge {
-                path: path.to_string(),
-                size: usize::try_from(size).unwrap_or(usize::MAX),
-                limit,
-            });
-        }
-        let version: ObjectVersion = (&result.meta).into();
-        let bytes = result.bytes().await.map_err(DBError::from)?;
-
-        // Use a generous multiple of max_small_object_size as the decompression
-        // bomb guard. The put path checks pre-compression size against
-        // max_small_object_size, so normal data always fits within this limit.
+        // Enforce a hard byte limit on both reported metadata size and the
+        // actual streamed payload so a lying/corrupt backend cannot OOM the
+        // process by streaming unbounded bytes after reporting a tiny `meta.size`.
         let max_decompress_size = internal_budget.map_or_else(
             || (self.inner.metadata.config.max_small_object_size as u64).saturating_mul(16),
             |limit| limit as u64,
         );
+        let raw_limit: usize = internal_budget.unwrap_or_else(|| {
+            usize::try_from(max_decompress_size)
+                .unwrap_or(usize::MAX)
+                .max(self.internal_object_limit())
+        });
+        if size > raw_limit as u64 {
+            return Err(DBError::PayloadTooLarge {
+                path: path.to_string(),
+                size: usize::try_from(size).unwrap_or(usize::MAX),
+                limit: raw_limit,
+            });
+        }
+        let version: ObjectVersion = (&result.meta).into();
+        let bytes = read_bounded_payload(result, path, raw_limit).await?;
+        let fetched_len = bytes.len() as u64;
         let large = zstd_compressed(&bytes)
             && (bytes.len() >= CODEC_OFFLOAD_THRESHOLD
                 || zstd_safe::find_decompressed_size(&bytes)
@@ -699,7 +762,7 @@ impl Storage {
         self.inner
             .stats
             .total_fetch_bytes
-            .fetch_add(size, Ordering::Relaxed);
+            .fetch_add(fetched_len, Ordering::Relaxed);
 
         Ok((bytes, version))
     }
@@ -822,36 +885,69 @@ impl Storage {
             self.inner.metadata.config.object_chunk_size.max(4),
         );
 
-        // `fill_buf` peeks at the head of the stream without consuming it, so
-        // the magic bytes are still delivered to whichever branch is chosen.
-        let compressed = {
-            let head = tokio::io::AsyncBufReadExt::fill_buf(&mut reader)
-                .await
-                .map_err(|err| DBError::Storage {
-                    name: path.to_string(),
-                    source: err.into(),
-                })?;
-            zstd_compressed(head)
-        };
-
-        // Coerce both branches to the same trait-object type to avoid
-        // concrete-type mismatches between `ZstdDecoder` and `BufReader`.
-        if compressed {
-            // Plaintext size has an explicit budget independent of compression
-            // ratio, shared with stream_writer_with_limit.
-            let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                Box::pin(ZstdDecoder::new(reader)),
-                max_bytes,
-                path.to_string(),
-            ));
-            Ok(r)
+        // Reliably peek up to 4 bytes for the zstd magic: a single `fill_buf`
+        // call may legitimately return 1..=3 bytes before EOF on fragmented
+        // backends. In the common case (`>= 4` bytes or EOF) no extra wrapper
+        // is allocated.
+        let head = tokio::io::AsyncBufReadExt::fill_buf(&mut reader)
+            .await
+            .map_err(|err| DBError::Storage {
+                name: path.to_string(),
+                source: err.into(),
+            })?;
+        if head.len() >= 4 || head.is_empty() {
+            let compressed = zstd_compressed(head);
+            if compressed {
+                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
+                    Box::pin(ZstdDecoder::new(reader)),
+                    max_bytes,
+                    path.to_string(),
+                ));
+                Ok(r)
+            } else {
+                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
+                    Box::pin(reader),
+                    max_bytes,
+                    path.to_string(),
+                ));
+                Ok(r)
+            }
         } else {
-            let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                Box::pin(reader),
-                max_bytes,
-                path.to_string(),
-            ));
-            Ok(r)
+            let mut prefix = [0u8; 4];
+            let mut filled = head.len();
+            prefix[..filled].copy_from_slice(head);
+            tokio::io::AsyncBufReadExt::consume(&mut reader, filled);
+            while filled < 4 {
+                let n = tokio::io::AsyncReadExt::read(&mut reader, &mut prefix[filled..])
+                    .await
+                    .map_err(|err| DBError::Storage {
+                        name: path.to_string(),
+                        source: err.into(),
+                    })?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            let compressed = zstd_compressed(&prefix[..filled]);
+            let chained =
+                tokio::io::AsyncReadExt::chain(io::Cursor::new(prefix[..filled].to_vec()), reader);
+            if compressed {
+                let buffered = tokio::io::BufReader::new(chained);
+                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
+                    Box::pin(ZstdDecoder::new(buffered)),
+                    max_bytes,
+                    path.to_string(),
+                ));
+                Ok(r)
+            } else {
+                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
+                    Box::pin(chained),
+                    max_bytes,
+                    path.to_string(),
+                ));
+                Ok(r)
+            }
         }
     }
 
@@ -884,19 +980,13 @@ impl Storage {
         doc_path: &str,
         doc: &T,
     ) -> Result<Bytes, DBError> {
-        let mut data = Vec::new();
-        to_writer(doc, &mut data).map_err(|source| DBError::Serialization {
-            name: self.inner.base_path.to_string(),
-            source: source.into(),
-        })?;
         let limit = self.inner.metadata.config.max_small_object_size;
-        if data.len() > limit {
-            return Err(DBError::PayloadTooLarge {
-                path: self.full_path(doc_path).to_string(),
-                size: data.len(),
-                limit,
-            });
-        }
+        let data = encode_cbor_bounded(
+            doc,
+            limit,
+            || self.full_path(doc_path).to_string(),
+            || self.inner.base_path.to_string(),
+        )?;
         Ok(data.into())
     }
 
@@ -907,11 +997,6 @@ impl Storage {
         doc_path: &str,
         intent: &T,
     ) -> Result<ObjectVersion, DBError> {
-        let mut buf = Vec::new();
-        to_writer(intent, &mut buf).map_err(|source| DBError::Serialization {
-            name: self.inner.base_path.to_string(),
-            source: source.into(),
-        })?;
         let limit = self
             .inner
             .metadata
@@ -919,8 +1004,15 @@ impl Storage {
             .max_small_object_size
             .saturating_mul(2)
             .saturating_add(1024);
+        let full_path = self.full_path(doc_path);
+        let buf = encode_cbor_bounded(
+            intent,
+            limit,
+            || full_path.to_string(),
+            || self.inner.base_path.to_string(),
+        )?;
         self.inner
-            .put_with_limit(self.full_path(doc_path), buf.into(), PutMode::Create, limit)
+            .put_with_limit(full_path, buf.into(), PutMode::Create, limit)
             .await
     }
 
@@ -1515,12 +1607,18 @@ impl tokio::io::AsyncRead for BoundedReader {
         // an `AsyncRead` that errors must not have filled the caller's buffer.
         let cap = (this.remaining.min(buf.remaining() as u64)) as usize;
         let mut limited = buf.take(cap);
+        let unfilled_ptr = limited.filled().as_ptr();
         match this.inner.as_mut().poll_read(cx, &mut limited) {
             Poll::Ready(Ok(())) => {
                 let produced = limited.filled().len();
-                // Safety: `produced` bytes of `buf`'s unfilled region were
-                // just initialized by the inner reader (same contract as
-                // `tokio::io::Take`).
+                assert_eq!(
+                    limited.filled().as_ptr(),
+                    unfilled_ptr,
+                    "inner AsyncRead replaced ReadBuf backing storage"
+                );
+                // Safety: `unfilled_ptr` matches `buf`'s unfilled region and
+                // `produced` bytes were initialized by the inner reader (same
+                // contract as `tokio::io::Take`).
                 unsafe { buf.assume_init(produced) };
                 buf.advance(produced);
                 this.remaining -= produced as u64;
@@ -1635,14 +1733,135 @@ impl tokio::io::AsyncWrite for SingleWriter {
     }
 }
 
-/// Compresses bytes using zstd-safe.
+/// Streams a `GetResult` into `Bytes`, aborting immediately if the cumulative
+/// bytes yielded by the backend exceed `limit`.
+async fn read_bounded_payload(
+    result: object_store::GetResult,
+    path: &Path,
+    limit: usize,
+) -> Result<Bytes, DBError> {
+    let hint = usize::try_from(result.meta.size)
+        .unwrap_or(limit)
+        .min(limit)
+        .min(4 * 1024 * 1024);
+    let mut stream = result.into_stream();
+    let Some(first) = stream.try_next().await.map_err(DBError::from)? else {
+        return Ok(Bytes::new());
+    };
+    if first.len() > limit {
+        return Err(DBError::PayloadTooLarge {
+            path: path.to_string(),
+            size: first.len(),
+            limit,
+        });
+    }
+    let Some(second) = stream.try_next().await.map_err(DBError::from)? else {
+        return Ok(first);
+    };
+    let mut total = first.len().saturating_add(second.len());
+    if total > limit {
+        return Err(DBError::PayloadTooLarge {
+            path: path.to_string(),
+            size: total,
+            limit,
+        });
+    }
+    let mut buf = Vec::with_capacity(hint.max(total));
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.try_next().await.map_err(DBError::from)? {
+        total = total.saturating_add(chunk.len());
+        if total > limit {
+            return Err(DBError::PayloadTooLarge {
+                path: path.to_string(),
+                size: total,
+                limit,
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.into())
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    attempted: Option<usize>,
+}
+
+impl io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self.buf.len().saturating_add(data.len());
+        if next > self.limit {
+            self.attempted = Some(next);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "encoded payload exceeds size limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_cbor_bounded<T: Serialize>(
+    value: &T,
+    limit: usize,
+    path: impl FnOnce() -> String,
+    base: impl FnOnce() -> String,
+) -> Result<Vec<u8>, DBError> {
+    let mut writer = BoundedVecWriter {
+        buf: Vec::with_capacity(256.min(limit)),
+        limit,
+        attempted: None,
+    };
+    match to_writer(value, &mut writer) {
+        Ok(()) => Ok(writer.buf),
+        Err(_) if writer.attempted.is_some() => Err(DBError::PayloadTooLarge {
+            path: path(),
+            size: writer.attempted.unwrap_or(limit.saturating_add(1)),
+            limit,
+        }),
+        Err(source) => Err(DBError::Serialization {
+            name: base(),
+            source: source.into(),
+        }),
+    }
+}
+
+thread_local! {
+    static ZSTD_CCTX: std::cell::RefCell<zstd_safe::CCtx<'static>> =
+        std::cell::RefCell::new(zstd_safe::CCtx::create());
+    static ZSTD_DCTX: std::cell::RefCell<zstd_safe::DCtx<'static>> =
+        std::cell::RefCell::new(zstd_safe::DCtx::create());
+}
+
+/// Largest decompressed size accepted for one-shot pre-allocation in
+/// `try_decompress`; larger claims or suspicious expansion ratios fall back to
+/// streaming decompression so a forged header cannot trigger a huge upfront
+/// allocation from a tiny payload.
+const MAX_ONESHOT_DECOMPRESS_ALLOC: u64 = 4 * 1024 * 1024;
+const MAX_ONESHOT_EXPANSION_RATIO: u64 = 16;
+
+/// Compresses bytes using a thread-local `zstd_safe::CCtx`.
 /// Returns the original data unchanged if compression does not reduce size
 /// (e.g. already-compressed or incompressible payloads).
 #[inline]
 fn try_compress(data: Bytes, compress_level: i32) -> Bytes {
     let size = zstd_safe::compress_bound(data.len());
     let mut buf = Vec::with_capacity(size);
-    match zstd_safe::compress(&mut buf, &data[..], compress_level) {
+    let result = ZSTD_CCTX.with(|cell| {
+        if let Ok(mut cctx) = cell.try_borrow_mut() {
+            cctx.compress(&mut buf, &data[..], compress_level)
+        } else {
+            zstd_safe::compress(&mut buf, &data[..], compress_level)
+        }
+    });
+    match result {
         Ok(_) if buf.len() < data.len() => buf.into(),
         Ok(_) => data, // Compression did not reduce size, return original
         Err(err) => {
@@ -1652,13 +1871,11 @@ fn try_compress(data: Bytes, compress_level: i32) -> Bytes {
     }
 }
 
-/// Decompresses bytes using zstd-safe.
+/// Decompresses bytes using a thread-local `zstd_safe::DCtx`.
 ///
 /// Data without the zstd magic passes through unchanged. Data with the magic
 /// that cannot be decompressed (corrupt frame, or a decompressed size beyond
-/// `max_size`) returns an error: silently passing the still-compressed bytes
-/// downstream would surface as an unrelated deserialization error that is much
-/// harder to diagnose.
+/// `max_size`) returns an error.
 #[inline]
 fn try_decompress(data: Bytes, max_size: u64) -> Result<Bytes, String> {
     if !zstd_compressed(data.as_ref()) {
@@ -1672,8 +1889,22 @@ fn try_decompress(data: Bytes, max_size: u64) -> Result<Bytes, String> {
                     "decompressed size {size} exceeds the maximum of {max_size}"
                 ));
             }
+            let max_ratio_size = (data.len() as u64).saturating_mul(MAX_ONESHOT_EXPANSION_RATIO);
+            if size > MAX_ONESHOT_DECOMPRESS_ALLOC
+                || size > max_ratio_size
+                || usize::try_from(size).is_err()
+            {
+                return streaming_decompress(&data, max_size).map(Bytes::from);
+            }
             let mut buf = Vec::with_capacity(size as usize);
-            match zstd_safe::decompress(&mut buf, &data[..]) {
+            let result = ZSTD_DCTX.with(|cell| {
+                if let Ok(mut dctx) = cell.try_borrow_mut() {
+                    dctx.decompress(&mut buf, &data[..])
+                } else {
+                    zstd_safe::decompress(&mut buf, &data[..])
+                }
+            });
+            match result {
                 Ok(_) => Ok(buf.into()),
                 Err(err) => Err(format!("failed to decompress (known size): {err:?}")),
             }
@@ -1687,9 +1918,25 @@ fn try_decompress(data: Bytes, max_size: u64) -> Result<Bytes, String> {
 }
 
 /// Streaming decompression with a doubling output buffer, capped at `max_size`.
+/// Also handles concatenated zstd frames within the same cumulative budget.
 fn streaming_decompress(data: &[u8], max_size: u64) -> Result<Vec<u8>, String> {
-    let mut dctx = zstd_safe::DCtx::create();
-    dctx.init().map_err(|e| format!("DCtx::init: {e:?}"))?;
+    ZSTD_DCTX.with(|cell| {
+        if let Ok(mut dctx) = cell.try_borrow_mut() {
+            streaming_decompress_with_ctx(&mut dctx, data, max_size)
+        } else {
+            let mut dctx = zstd_safe::DCtx::create();
+            streaming_decompress_with_ctx(&mut dctx, data, max_size)
+        }
+    })
+}
+
+fn streaming_decompress_with_ctx(
+    dctx: &mut zstd_safe::DCtx<'_>,
+    data: &[u8],
+    max_size: u64,
+) -> Result<Vec<u8>, String> {
+    dctx.reset(zstd_safe::ResetDirective::SessionOnly)
+        .map_err(|e| format!("DCtx::reset: {e:?}"))?;
 
     // Start with a reasonable guess; we'll grow as needed. Never pre-allocate
     // beyond `max_size`, so a tiny limit doesn't trigger a large allocation.
@@ -1719,8 +1966,6 @@ fn streaming_decompress(data: &[u8], max_size: u64) -> Result<Vec<u8>, String> {
         let hint = dctx
             .decompress_stream(&mut out_buf, &mut in_buf)
             .map_err(|e| format!("decompress_stream: {e:?}"))?;
-        // out is implicitly extended via out_buf.dst length tracking; ensure len
-        // reflects the bytes written.
         let written = out_buf.pos();
         // Safety: zstd-safe's OutBuffer writes into the spare capacity and
         // exposes the new logical length via pos(); reflect it on the Vec.
@@ -1732,17 +1977,18 @@ fn streaming_decompress(data: &[u8], max_size: u64) -> Result<Vec<u8>, String> {
             return Err(format!("decompressed output exceeds max_size {max_size}"));
         }
 
-        // A complete frame is reached when zstd no longer asks for more input.
-        // Any trailing bytes after the frame are ignored.
+        // A complete frame is reached when `hint == 0`. Continue if another
+        // concatenated zstd frame follows; stop on non-zstd trailing bytes.
         if hint == 0 {
+            let pos = in_buf.pos();
+            if pos < data.len() && zstd_compressed(&data[pos..]) {
+                dctx.reset(zstd_safe::ResetDirective::SessionOnly)
+                    .map_err(|e| format!("DCtx::reset: {e:?}"))?;
+                continue;
+            }
             return Ok(out);
         }
 
-        // The frame is incomplete but this iteration made no forward progress
-        // (no input consumed and no output produced). This happens when the
-        // input is exhausted mid-frame (truncated/corrupt data); bail out
-        // instead of spinning forever. Spare output capacity is guaranteed by
-        // the grow step above, so a stall can only be caused by missing input.
         if in_buf.pos() == in_pos_before && out.len() == out_len_before {
             return Err("incomplete zstd frame: input exhausted before end of stream".to_string());
         }

@@ -77,7 +77,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // fixed bucket-id width. Using its current owner would change the sort
         // order after renumbering across CBOR's 23/24 or 255/256 boundaries,
         // causing repeated compactions to rewrite an otherwise stable layout.
-        let mut fv_sizes: Vec<(FV, usize)> = self
+        let mut fv_sizes: Vec<(SharedKey<FV>, usize)> = self
             .postings
             .iter()
             .map(|entry| {
@@ -112,7 +112,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // the linear scan of first-fit, which made compaction
         // O(keys × buckets).
         // Each bin: (accumulated_size, field_values)
-        let mut bins: Vec<(usize, Vec<FV>)> = Vec::new();
+        let mut bins: Vec<(usize, Vec<SharedKey<FV>>)> = Vec::new();
         // remaining capacity -> bins (indices into `bins`) with that capacity;
         // a bin is listed only while it can still take another posting.
         let mut open_bins: BTreeMap<usize, Vec<usize>> = BTreeMap::new();

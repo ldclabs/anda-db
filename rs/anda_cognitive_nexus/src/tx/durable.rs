@@ -130,17 +130,24 @@ impl Transaction {
             if erased.is_empty() {
                 return Ok(vec![]);
             }
+            use futures::StreamExt;
             let table = self.store.control_records();
-            let mut replacements = vec![];
-            for id in table
+            let ids = table
                 .query_all_ids(crate::store::eq_field(
                     "space",
                     anda_db_schema::Fv::Text(self.cx.space.clone()),
                 ))
                 .await
-                .map_err(db_error)?
-            {
-                let mut row: ControlRecordRow = table.get_as(id).await.map_err(db_error)?;
+                .map_err(db_error)?;
+            let mut rows = futures::stream::iter(ids)
+                .map(|id| {
+                    let table = table.clone();
+                    async move { table.get_as::<ControlRecordRow>(id).await.map_err(db_error) }
+                })
+                .buffered(8);
+            let mut replacements = vec![];
+            while let Some(row) = rows.next().await {
+                let mut row = row?;
                 if row.key.starts_with("artifact/")
                     && row.value["state"] == "available"
                     && row.value["source_refs"].as_array().is_some_and(|refs| {

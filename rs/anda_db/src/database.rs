@@ -1371,6 +1371,10 @@ impl AndaDB {
     pub fn object_store(&self) -> Arc<dyn ObjectStore> {
         self.inner.object_store.clone()
     }
+
+    pub(crate) fn shared_cache(&self) -> crate::storage::SharedCache {
+        self.inner.storage.shared_cache()
+    }
 }
 
 #[cfg(test)]

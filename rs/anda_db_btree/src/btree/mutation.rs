@@ -99,29 +99,50 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // the load overwrites postings by design (see `load_buckets`).
         let bucket = self.current_bucket();
 
-        // Calculate the size increase for this insertion
+        // Fast path when the key already exists: mutate in place under a
+        // borrowed `&FV` lookup without allocating an `Arc<FV>`.
         let mut is_new = false;
         let mut size_increase;
         let mut appended_existing_posting = false;
         let mut target_bucket = bucket;
-        match self.postings.entry(field_value.clone()) {
-            dashmap::Entry::Occupied(mut entry) => {
-                let posting = entry.get_mut();
-                target_bucket = posting.bucket_id;
+        let mut shared_key: Option<SharedKey<FV>> = None;
+        if let Some(mut posting) = self.postings.get_mut(&field_value) {
+            target_bucket = posting.bucket_id;
+            size_increase =
+                self.append_posting(&mut posting, &doc_id, &field_value, doc_id_size)?;
+            appended_existing_posting = size_increase > 0;
+            if appended_existing_posting {
+                shared_key = Some(posting.key().clone());
+            }
+        } else {
+            let key = SharedKey::new(field_value);
+            match self.postings.entry(key.clone()) {
+                dashmap::Entry::Occupied(mut entry) => {
+                    let posting = entry.get_mut();
+                    target_bucket = posting.bucket_id;
 
-                size_increase = self.append_posting(posting, &doc_id, &field_value, doc_id_size)?;
-                appended_existing_posting = size_increase > 0;
+                    size_increase = self.append_posting(posting, &doc_id, &key, doc_id_size)?;
+                    appended_existing_posting = size_increase > 0;
+                    if appended_existing_posting {
+                        shared_key = Some(entry.key().clone());
+                    }
+                }
+                dashmap::Entry::Vacant(entry) => {
+                    // Create a new posting for this field value
+                    let posting = Posting::new(bucket, doc_id.clone());
+                    // Reject an unserializable field value before inserting it:
+                    // nothing has been mutated yet, so returning here is clean.
+                    size_increase = try_posting_entry_size(&*key, &posting)
+                        .map_err(|err| self.serialization_error(err))?;
+                    entry.insert(posting);
+                    shared_key = Some(key);
+                    is_new = true;
+                }
             }
-            dashmap::Entry::Vacant(entry) => {
-                // Create a new posting for this field value
-                let posting = Posting::new(bucket, doc_id.clone());
-                // Reject an unserializable field value before inserting it:
-                // nothing has been mutated yet, so returning here is clean.
-                size_increase = try_posting_entry_size(&field_value, &posting)
-                    .map_err(|err| self.serialization_error(err))?;
-                entry.insert(posting);
-                is_new = true;
-            }
+        }
+
+        let Some(field_value) = shared_key else {
+            return Ok(false);
         };
 
         if is_new {
@@ -187,7 +208,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                         // appended doc_id from the post-insert size is not exact.
                         source_size_decrease = if appended_existing_posting {
                             previous_posting_size_after_append(
-                                &field_value,
+                                &*field_value,
                                 target_bucket,
                                 &posting.docs,
                             )
@@ -196,7 +217,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                         };
 
                         posting.bucket_id = new_bucket;
-                        let migrated_posting_size = posting_entry_size(&field_value, &*posting);
+                        let migrated_posting_size = posting_entry_size(&*field_value, &*posting);
                         size_increase = migrated_posting_size;
                     } else {
                         size_increase = 0;
@@ -335,9 +356,10 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // Track which values were successfully inserted
         let mut inserted_count = 0;
         // Track which buckets were modified and need updates
-        let mut bucket_updates: FxHashMap<u32, (usize, FxHashSet<FV>)> = FxHashMap::default();
+        let mut bucket_updates: FxHashMap<u32, (usize, FxHashSet<SharedKey<FV>>)> =
+            FxHashMap::default();
         // New values that need to be added to the B-tree
-        let mut new_btree_values = Vec::new();
+        let mut new_btree_values: Vec<SharedKey<FV>> = Vec::new();
 
         // Phase 1: collect existing postings and prepare modifications
         // Skip duplicate field values if not allowed
@@ -369,48 +391,70 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         for field_value in field_values {
             let size_increase;
             let mut target_bucket_id = bucket_id;
-            match self.postings.entry(field_value.clone()) {
-                dashmap::Entry::Occupied(mut entry) => {
-                    let posting = entry.get_mut();
-                    // Track the posting's actual bucket, not the current max_bucket_id
-                    target_bucket_id = posting.bucket_id;
-
-                    match self.append_posting(posting, &doc_id, &field_value, doc_id_size) {
-                        Ok(size) => size_increase = size,
-                        Err(err) => {
-                            deferred_error = Some(err);
-                            break;
-                        }
+            let shared_key;
+            if let Some(mut posting) = self.postings.get_mut(&field_value) {
+                target_bucket_id = posting.bucket_id;
+                match self.append_posting(&mut posting, &doc_id, &field_value, doc_id_size) {
+                    Ok(size) => {
+                        size_increase = size;
+                        shared_key = (size > 0).then(|| posting.key().clone());
+                    }
+                    Err(err) => {
+                        deferred_error = Some(err);
+                        break;
                     }
                 }
-                dashmap::Entry::Vacant(entry) => {
-                    // Create a new posting for this field value
-                    let posting = Posting::new(bucket_id, doc_id.clone());
-                    // Reject an unserializable field value before inserting
-                    // it; nothing has been mutated for this value yet, so
-                    // stop the loop and surface the error after finishing the
-                    // bookkeeping for the values already applied.
-                    match try_posting_entry_size(&field_value, &posting) {
-                        Ok(size) => size_increase = size,
-                        Err(err) => {
-                            deferred_error = Some(self.serialization_error(err));
-                            break;
+            } else {
+                let key = SharedKey::new(field_value);
+                match self.postings.entry(key.clone()) {
+                    dashmap::Entry::Occupied(mut entry) => {
+                        let posting = entry.get_mut();
+                        // Track the posting's actual bucket, not the current max_bucket_id
+                        target_bucket_id = posting.bucket_id;
+
+                        match self.append_posting(posting, &doc_id, &key, doc_id_size) {
+                            Ok(size) => {
+                                size_increase = size;
+                                shared_key = (size > 0).then(|| entry.key().clone());
+                            }
+                            Err(err) => {
+                                deferred_error = Some(err);
+                                break;
+                            }
                         }
                     }
-                    // Insert the new posting
-                    entry.insert(posting);
-                    // Remember to add this to the B-tree for range queries
-                    new_btree_values.push(field_value.clone());
+                    dashmap::Entry::Vacant(entry) => {
+                        // Create a new posting for this field value
+                        let posting = Posting::new(bucket_id, doc_id.clone());
+                        // Reject an unserializable field value before inserting
+                        // it; nothing has been mutated for this value yet, so
+                        // stop the loop and surface the error after finishing the
+                        // bookkeeping for the values already applied.
+                        match try_posting_entry_size(&*key, &posting) {
+                            Ok(size) => size_increase = size,
+                            Err(err) => {
+                                deferred_error = Some(self.serialization_error(err));
+                                break;
+                            }
+                        }
+                        // Insert the new posting
+                        entry.insert(posting);
+                        // Remember to add this to the B-tree for range queries
+                        new_btree_values.push(key.clone());
+                        shared_key = Some(key);
+                    }
                 }
-            };
+            }
 
-            if size_increase > 0 {
+            if let Some(key) = shared_key
+                && size_increase > 0
+            {
                 // Update the bucket size tracking for the posting's actual bucket
                 let bucket_entry = bucket_updates
                     .entry(target_bucket_id)
                     .or_insert_with(|| (0, FxHashSet::default()));
                 bucket_entry.0 += size_increase;
-                bucket_entry.1.insert(field_value);
+                bucket_entry.1.insert(key);
                 inserted_count += 1;
             }
         }
@@ -430,7 +474,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // Phase 2: handle bucket overflow and updates
         // Process each field value individually to avoid migrating existing values unnecessarily.
         // field_values_to_migrate: (old_bucket_id, field_value, size)
-        let mut field_values_to_migrate: Vec<(u32, FV, usize)> = Vec::new();
+        let mut field_values_to_migrate: Vec<(u32, SharedKey<FV>, usize)> = Vec::new();
         for (bucket_id, (size_delta, field_values)) in bucket_updates {
             let mut bucket_entry = self.buckets.entry(bucket_id).or_default();
 

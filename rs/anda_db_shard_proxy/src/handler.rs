@@ -129,10 +129,13 @@ async fn get_db_shard(
             StatusCode::NOT_FOUND,
             Json(RpcResponse::<()>::err("db shard binding not found")),
         )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(RpcResponse::<()>::err(e.to_string())),
-        )),
+        Err(e) => {
+            log::error!("get_db_shard failed for {:?}: {e}", db_name);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(RpcResponse::<()>::err("internal server error")),
+            ))
+        }
     }
 }
 
@@ -147,9 +150,10 @@ async fn assign_db(
         .assign_db(&req.db_name, req.shard_id)
         .await
         .map_err(|e| {
+            log::error!("assign_db failed for {:?}: {e}", req.db_name);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(RpcResponse::<()>::err(e.to_string())),
+                Json(RpcResponse::<()>::err("internal server error")),
             )
         })?;
 
@@ -178,9 +182,10 @@ async fn unassign_db(
     // DBA can write rows directly), and unassign is the only way to remove
     // them through this API.
     let deleted = state.store.unassign_db(&req.db_name).await.map_err(|e| {
+        log::error!("unassign_db failed for {:?}: {e}", req.db_name);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(RpcResponse::<()>::err(e.to_string())),
+            Json(RpcResponse::<()>::err("internal server error")),
         )
     })?;
     if deleted {
@@ -216,9 +221,10 @@ async fn upsert_backend(
         backend_addr: req.backend_addr,
     };
     state.store.upsert_backend(&backend).await.map_err(|e| {
+        log::error!("upsert_backend failed for shard {}: {e}", req.shard_id);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(RpcResponse::<()>::err(e.to_string())),
+            Json(RpcResponse::<()>::err("internal server error")),
         )
     })?;
     Ok(Json(RpcResponse::ok("shard backend upserted")))
@@ -234,9 +240,10 @@ async fn delete_backend(
         .delete_backend(req.shard_id)
         .await
         .map_err(|e| {
+            log::error!("delete_backend failed for shard {}: {e}", req.shard_id);
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(RpcResponse::<()>::err(e.to_string())),
+                Json(RpcResponse::<()>::err("internal server error")),
             )
         })?;
     if deleted {
@@ -278,17 +285,18 @@ fn authorize_api_key(expected: Option<&str>, headers: &HeaderMap) -> bool {
         .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
 }
 
-/// Constant-time byte comparison to avoid a timing side channel on the API
-/// key. Only the length may leak, which is not considered secret.
+/// Constant-time comparison over fixed-length SHA3-256 digests so neither key
+/// contents nor key length leak through branch timing.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    use sha3::{Digest, Sha3_256};
+
+    let da = Sha3_256::digest(a);
+    let db = Sha3_256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (&x, &y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 // ── Router construction ─────────────────────────────────────────────────────

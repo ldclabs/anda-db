@@ -1,4 +1,5 @@
 use super::*;
+use futures::stream::{self, FuturesUnordered, StreamExt};
 
 // Rebuild once from surviving postings on every exit, including cancellation
 // while awaiting a bucket. No lock is held across an await.
@@ -27,6 +28,24 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     {
         let mut index = Self::load_metadata(metadata)?;
         index.load_buckets(f).await?;
+        Ok(index)
+    }
+
+    /// Loads an index from metadata reader and a concurrency-bounded bucket
+    /// loader. Buckets are fetched in parallel (up to `concurrency`) and
+    /// reconciled in ascending `bucket_id` order so legacy higher-id precedence
+    /// matches [`Self::load_all`].
+    pub async fn load_all_concurrent<R: Read, F, Fut>(
+        metadata: R,
+        concurrency: usize,
+        f: F,
+    ) -> Result<Self, BTreeError>
+    where
+        F: Fn(BucketObject) -> Fut,
+        Fut: Future<Output = Result<Option<Vec<u8>>, BoxError>>,
+    {
+        let mut index = Self::load_metadata(metadata)?;
+        index.load_buckets_concurrent(concurrency, f).await?;
         Ok(index)
     }
 
@@ -110,14 +129,49 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         self.load_buckets_inner(f, true).await
     }
 
-    pub(super) async fn load_buckets_inner<F>(
+    /// Like [`Self::load_buckets`], fetching up to `concurrency` (clamped to
+    /// `1..=64`) bucket objects in parallel while applying them in ascending
+    /// `bucket_id` order.
+    pub async fn load_buckets_concurrent<F, Fut>(
         &mut self,
-        mut f: F,
-        allow_partial: bool,
-    ) -> Result<Vec<BucketObject>, BTreeError>
+        concurrency: usize,
+        f: F,
+    ) -> Result<(), BTreeError>
     where
-        F: AsyncFnMut(BucketObject) -> Result<Option<Vec<u8>>, BoxError>,
+        F: Fn(BucketObject) -> Fut,
+        Fut: Future<Output = Result<Option<Vec<u8>>, BoxError>>,
     {
+        let concurrency = concurrency.clamp(1, 64);
+        let (legacy, objects) = self.prepare_bucket_load()?;
+        let mut missing = Vec::new();
+        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
+        let loaded = async {
+            let guard = RebuildKeysOnDrop(self);
+            let index = &mut *guard.0;
+            let f = &f;
+            let mut fetches = stream::iter(objects)
+                .map(|object| async move { (object, f(object).await) })
+                .buffered(concurrency);
+            while let Some((object, result)) = fetches.next().await {
+                let data = result.map_err(|err| index.generic_error(err))?;
+                index.apply_loaded_bucket(
+                    object,
+                    data,
+                    legacy,
+                    false,
+                    &mut missing,
+                    &mut loaded_bucket_ids,
+                )?;
+            }
+            Ok::<(), BTreeError>(())
+        }
+        .await;
+        loaded?;
+        self.finish_bucket_load(legacy, &loaded_bucket_ids, missing)
+            .map(|_| ())
+    }
+
+    fn prepare_bucket_load(&mut self) -> Result<(bool, Vec<BucketObject>), BTreeError> {
         if self.load_state == LoadState::Ready {
             return Err(
                 self.generic_error("buckets are already loaded; reopen to discard live state")
@@ -133,7 +187,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             self.buckets.insert(id, BucketState::default());
         }
         let legacy = self.legacy_format;
-        let mut missing = Vec::new();
         let objects: Vec<BucketObject> = if legacy {
             let max_bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
             if max_bucket_id > MAX_LEGACY_BUCKET_ID {
@@ -157,102 +210,85 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                 })
                 .collect()
         };
+        Ok((legacy, objects))
+    }
 
-        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
-        let loaded = async {
-            let guard = RebuildKeysOnDrop(self);
-            let index = &mut *guard.0;
-            for object in objects {
-                let i = object.bucket_id;
-                let data = f(object).await.map_err(|err| index.generic_error(err))?;
-                let Some(data) = data else {
-                    if !legacy {
-                        if !allow_partial {
-                            return Err(index.generic_error(format!(
-                                "bucket object ({i}, {}) referenced by the manifest is missing",
-                                object.generation
-                            )));
-                        }
-                        log::warn!(
-                            "BTreeIndex '{}': bucket object ({}, {}) referenced by the manifest is missing; index is read-only",
-                            index.name,
-                            i,
-                            object.generation
-                        );
-                        missing.push(object);
-                    }
-                    continue;
-                };
-
-                loaded_bucket_ids.push(i);
-                let bucket: BucketOwned<PK, FV> =
-                    cbor2::from_reader(&data[..]).map_err(|err| index.serialization_error(err))?;
-                let mut bks =
-                    FxHashSet::with_capacity_and_hasher(bucket.postings.len(), Default::default());
-                // Set when this bucket file contains stale entries (an empty
-                // posting persisted by a pre-manifest release); the bucket is
-                // loaded as dirty so the next flush rewrites the file without
-                // them.
-                let mut needs_repair = false;
-
-                // Higher bucket ids are the newer state when a migrated posting
-                // appears in more than one bucket. Reconcile the old in-memory
-                // bucket ownership and mark it dirty so the stale lower bucket
-                // is repaired on the next flush.
-                for (field_value, stored) in bucket.postings {
-                    let mut posting = Posting::from(stored);
-                    // Only pre-manifest flushes could persist an empty posting
-                    // (they sampled a bucket between "posting emptied by
-                    // remove()" and "posting entry removed"); the manifest flush
-                    // filters empty postings out. Registering one would create a
-                    // "ghost" key visible to `keys()`, range queries and `len()`
-                    // with no backing documents. Treat it as a tombstone instead:
-                    // skip it, drop any stale copy already loaded from an older
-                    // bucket, and mark the affected buckets dirty to self-heal on
-                    // the next flush.
-                    if posting.docs.is_empty() {
-                        needs_repair = true;
-                        if let Some((_, previous)) = index.postings.remove(&field_value) {
-                            index.detach_superseded_posting(&field_value, &previous, i);
-                        }
-                        continue;
-                    }
-
-                    posting.bucket_id = i;
-                    if let Some(previous) = index.postings.insert(field_value.clone(), posting) {
-                        index.detach_superseded_posting(&field_value, &previous, i);
-                    }
-
-                    bks.insert(field_value);
+    fn apply_loaded_bucket(
+        &mut self,
+        object: BucketObject,
+        data: Option<Vec<u8>>,
+        legacy: bool,
+        allow_partial: bool,
+        missing: &mut Vec<BucketObject>,
+        loaded_bucket_ids: &mut Vec<u32>,
+    ) -> Result<(), BTreeError> {
+        let i = object.bucket_id;
+        let Some(data) = data else {
+            if !legacy {
+                if !allow_partial {
+                    return Err(self.generic_error(format!(
+                        "bucket object ({i}, {}) referenced by the manifest is missing",
+                        object.generation
+                    )));
                 }
-
-                if needs_repair {
-                    index.dirty_hint.store(true, Ordering::Release);
-                }
-                // `data.len()` (the on-disk payload length) seeds the bucket
-                // size here, while runtime mutations apply estimated deltas
-                // (`posting_entry_size` + fudge). The two baselines can drift
-                // slightly; the size is only used for packing decisions and
-                // is always combined with saturating arithmetic.
-                index.buckets.insert(
+                log::warn!(
+                    "BTreeIndex '{}': bucket object ({}, {}) referenced by the manifest is missing; index is read-only",
+                    self.name,
                     i,
-                    BucketState::new(data.len(), needs_repair, bks, u64::from(needs_repair)),
+                    object.generation
                 );
+                missing.push(object);
             }
-            Ok::<(), BTreeError>(())
-        }
-        .await;
-        loaded?;
+            return Ok(());
+        };
 
+        loaded_bucket_ids.push(i);
+        let bucket: BucketOwned<PK, FV> =
+            cbor2::from_reader(&data[..]).map_err(|err| self.serialization_error(err))?;
+        let mut bks =
+            FxHashSet::with_capacity_and_hasher(bucket.postings.len(), Default::default());
+        let mut needs_repair = false;
+
+        for (field_value, stored) in bucket.postings {
+            let mut posting = Posting::from(stored);
+            if posting.docs.is_empty() {
+                needs_repair = true;
+                if let Some((_, previous)) = self.postings.remove(&field_value) {
+                    self.detach_superseded_posting(&field_value, &previous, i);
+                }
+                continue;
+            }
+
+            let key = SharedKey::new(field_value);
+            posting.bucket_id = i;
+            if let Some(previous) = self.postings.insert(key.clone(), posting) {
+                self.detach_superseded_posting(&key, &previous, i);
+            }
+
+            bks.insert(key);
+        }
+
+        if needs_repair {
+            self.dirty_hint.store(true, Ordering::Release);
+        }
+        self.buckets.insert(
+            i,
+            BucketState::new(data.len(), needs_repair, bks, u64::from(needs_repair)),
+        );
+        Ok(())
+    }
+
+    fn finish_bucket_load(
+        &mut self,
+        legacy: bool,
+        loaded_bucket_ids: &[u32],
+        missing: Vec<BucketObject>,
+    ) -> Result<Vec<BucketObject>, BTreeError> {
         if missing.is_empty() {
             self.load_state = LoadState::Ready;
         }
 
         if legacy {
-            // Record in memory where each loaded bucket's durable object
-            // lives (generation 0 = legacy object). The next flush commits a
-            // real manifest whose clean buckets keep referencing these legacy
-            // objects until they are rewritten.
             self.update_metadata(|m| {
                 m.buckets = loaded_bucket_ids.iter().map(|id| (*id, 0)).collect();
                 m.stats.version += 1;
@@ -261,6 +297,38 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
 
         self.legacy_format = false;
         Ok(missing)
+    }
+
+    pub(super) async fn load_buckets_inner<F>(
+        &mut self,
+        mut f: F,
+        allow_partial: bool,
+    ) -> Result<Vec<BucketObject>, BTreeError>
+    where
+        F: AsyncFnMut(BucketObject) -> Result<Option<Vec<u8>>, BoxError>,
+    {
+        let (legacy, objects) = self.prepare_bucket_load()?;
+        let mut missing = Vec::new();
+        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
+        let loaded = async {
+            let guard = RebuildKeysOnDrop(self);
+            let index = &mut *guard.0;
+            for object in objects {
+                let data = f(object).await.map_err(|err| index.generic_error(err))?;
+                index.apply_loaded_bucket(
+                    object,
+                    data,
+                    legacy,
+                    allow_partial,
+                    &mut missing,
+                    &mut loaded_bucket_ids,
+                )?;
+            }
+            Ok::<(), BTreeError>(())
+        }
+        .await;
+        loaded?;
+        self.finish_bucket_load(legacy, &loaded_bucket_ids, missing)
     }
 
     /// Persists metadata and every currently-dirty bucket.
@@ -398,6 +466,29 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         &self,
         now_ms: u64,
         metadata_writer: M,
+        bucket_writer: F,
+    ) -> Result<FlushOutcome, BTreeError>
+    where
+        M: FnOnce(Vec<u8>) -> MFut,
+        MFut: Future<Output = Result<(), BoxError>>,
+        F: FnMut(BucketObject, Vec<u8>) -> FFut,
+        FFut: Future<Output = Result<(), BoxError>>,
+    {
+        self.flush_concurrent_with(now_ms, 1, usize::MAX, metadata_writer, bucket_writer)
+            .await
+    }
+
+    /// Like [`Self::flush_owned_with`], uploading up to `concurrency` (clamped
+    /// to `1..=64`) dirty buckets at once while bounding aggregate in-flight
+    /// serialized payload bytes to `max_in_flight_bytes` (a single bucket
+    /// larger than the budget still uploads alone once nothing else is in
+    /// flight).
+    pub async fn flush_concurrent_with<M, MFut, F, FFut>(
+        &self,
+        now_ms: u64,
+        concurrency: usize,
+        max_in_flight_bytes: usize,
+        metadata_writer: M,
         mut bucket_writer: F,
     ) -> Result<FlushOutcome, BTreeError>
     where
@@ -406,6 +497,8 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         F: FnMut(BucketObject, Vec<u8>) -> FFut,
         FFut: Future<Output = Result<(), BoxError>>,
     {
+        let concurrency = concurrency.clamp(1, 64);
+        let max_in_flight_bytes = max_in_flight_bytes.max(1);
         self.ensure_ready()?;
 
         // Freeze identities and prepare the manifest. The caller keeps the
@@ -431,12 +524,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // stats version increases monotonically and is claimed exactly once.
         let generation = meta.stats.version;
 
-        // Build the new manifest: dirty buckets move to this generation,
-        // clean buckets keep their committed object. Buckets holding no
-        // posting stay out — the never-persisted initial bucket as well as
-        // buckets emptied by removals — so their previous objects are retired
-        // instead of being rewritten as empty payloads and fetched on every
-        // open until an explicit compaction.
         let committed = std::mem::take(&mut meta.buckets);
         let dirty_ids: FxHashSet<u32> = dirty.iter().copied().collect();
         for entry in self.buckets.iter() {
@@ -455,8 +542,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         cbor2::to_writer(&BTreeIndexRef { metadata: &meta }, &mut meta_buf)
             .map_err(|err| self.serialization_error(err))?;
 
-        // Objects the previous manifest referenced that the new one replaces
-        // or drops (bucket rewrites, compaction leftovers, legacy objects).
         let obsolete: Vec<BucketObject> = committed
             .iter()
             .filter(|(id, generation)| meta.buckets.get(id) != Some(generation))
@@ -467,30 +552,103 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             .collect();
 
         // Phase 1: write every dirty bucket to its new immutable object.
-        // Unreachable until the commit below, so any failure here leaves the
-        // previous durable snapshot fully intact.
         let mut saved_marks = Vec::with_capacity(dirty.len());
-        for bucket_id in dirty {
-            if !meta.buckets.contains_key(&bucket_id) {
-                // Emptied bucket: nothing to write, only the dirty mark to clear.
-                if let Some(bucket) = self.buckets.get(&bucket_id) {
-                    saved_marks.push((bucket_id, bucket.dirty_version));
+        if concurrency == 1 {
+            for bucket_id in dirty {
+                if !meta.buckets.contains_key(&bucket_id) {
+                    if let Some(bucket) = self.buckets.get(&bucket_id) {
+                        saved_marks.push((bucket_id, bucket.dirty_version));
+                    }
+                    continue;
                 }
-                continue;
+                let snapshot = self.serialize_bucket_snapshot(bucket_id)?.ok_or_else(|| {
+                    self.generic_error("bucket changed during flush; exclude concurrent mutations")
+                })?;
+                saved_marks.push((snapshot.bucket_id, snapshot.dirty_version));
+                bucket_writer(
+                    BucketObject {
+                        bucket_id: snapshot.bucket_id,
+                        generation,
+                    },
+                    snapshot.data,
+                )
+                .await
+                .map_err(|source| self.generic_error(source))?;
             }
-            let snapshot = self.serialize_bucket_snapshot(bucket_id)?.ok_or_else(|| {
-                self.generic_error("bucket changed during flush; exclude concurrent mutations")
-            })?;
-            saved_marks.push((snapshot.bucket_id, snapshot.dirty_version));
-            bucket_writer(
-                BucketObject {
-                    bucket_id: snapshot.bucket_id,
-                    generation,
-                },
-                snapshot.data,
-            )
-            .await
-            .map_err(|source| self.generic_error(source))?;
+        } else {
+            let mut to_upload = Vec::with_capacity(dirty.len());
+            for bucket_id in dirty {
+                if !meta.buckets.contains_key(&bucket_id) {
+                    if let Some(bucket) = self.buckets.get(&bucket_id) {
+                        saved_marks.push((bucket_id, bucket.dirty_version));
+                    }
+                } else {
+                    to_upload.push(bucket_id);
+                }
+            }
+            let mut pending = FuturesUnordered::new();
+            let mut offset = 0usize;
+            let mut in_flight_bytes = 0usize;
+            let mut staged: Option<BucketPersistenceSnapshot> = None;
+            let mut first_error: Option<BTreeError> = None;
+
+            while offset < to_upload.len() || staged.is_some() || !pending.is_empty() {
+                while first_error.is_none()
+                    && pending.len() < concurrency
+                    && (staged.is_some() || offset < to_upload.len())
+                {
+                    let snapshot = match staged.take() {
+                        Some(snap) => snap,
+                        None => {
+                            let bucket_id = to_upload[offset];
+                            offset += 1;
+                            match self.serialize_bucket_snapshot(bucket_id) {
+                                Ok(Some(snap)) => snap,
+                                Ok(None) => {
+                                    first_error = Some(self.generic_error(
+                                        "bucket changed during flush; exclude concurrent mutations",
+                                    ));
+                                    break;
+                                }
+                                Err(err) => {
+                                    first_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let size = snapshot.data.len();
+                    if !pending.is_empty()
+                        && in_flight_bytes.saturating_add(size) > max_in_flight_bytes
+                    {
+                        staged = Some(snapshot);
+                        break;
+                    }
+                    saved_marks.push((snapshot.bucket_id, snapshot.dirty_version));
+                    let fut = bucket_writer(
+                        BucketObject {
+                            bucket_id: snapshot.bucket_id,
+                            generation,
+                        },
+                        snapshot.data,
+                    );
+                    pending.push(async move { (size, fut.await) });
+                    in_flight_bytes = in_flight_bytes.saturating_add(size);
+                }
+                if let Some((size, result)) = pending.next().await {
+                    in_flight_bytes = in_flight_bytes.saturating_sub(size);
+                    if let Err(source) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(self.generic_error(source));
+                    }
+                } else if first_error.is_some() {
+                    break;
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
         }
 
         // Phase 2: the manifest commit — the single atomic point.
@@ -508,9 +666,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         for (bucket_id, dirty_version) in saved_marks {
             self.mark_bucket_snapshot_saved(bucket_id, dirty_version);
         }
-        // Lower the poller fast-path hint only once nothing is dirty. The
-        // flush contract guarantees no mutation runs concurrently, so this
-        // scan cannot race a fresh dirty mark.
         if !self.buckets.iter().any(|bucket| bucket.dirty) {
             self.dirty_hint.store(false, Ordering::Release);
         }

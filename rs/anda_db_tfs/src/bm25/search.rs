@@ -330,20 +330,41 @@ impl<T: Tokenizer> BM25Index<T> {
         let norm_base = context.k1 * (1.0 - context.b);
         let norm_length = context.k1 * context.b / context.avg_length;
         let tf_gain = context.k1 + 1.0;
+        let mut scoped_matches: Vec<(u64, usize)> = Vec::new();
         for token in tokens {
-            let Some(posting) = self.postings.get(token) else {
+            let Some(posting) = self.postings.get(token.as_str()) else {
                 continue;
             };
             // A scoped search counts a term's documents inside the scope only;
-            // otherwise the frequency is the whole index's.
-            let df = match candidates {
-                Some(candidates) if context.scoped => posting
-                    .1
-                    .iter()
-                    .filter(|(id, _)| candidates.contains_key(id))
-                    .count(),
-                _ => posting.1.len(),
-            };
+            // collect matching `(id, tf)` pairs in one pass to avoid scanning
+            // the full global posting list twice.
+            if let Some(candidates) = candidates
+                && context.scoped
+            {
+                scoped_matches.clear();
+                for &(id, tf) in &posting.1 {
+                    if candidates.contains_key(&id) {
+                        scoped_matches.push((id, tf));
+                    }
+                }
+                let df = scoped_matches.len();
+                if df == 0 {
+                    continue;
+                }
+                let weight = context.idf(token, df) * tf_gain;
+                if scores.is_empty() {
+                    scores.reserve(df);
+                }
+                for &(id, tf) in &scoped_matches {
+                    if let Some(length) = self.doc_tokens.get(&id) {
+                        let tf = tf as f32;
+                        *scores.entry(id).or_default() +=
+                            tf * weight / (tf + norm_base + norm_length * *length as f32);
+                    }
+                }
+                continue;
+            }
+            let df = posting.1.len();
             if df == 0 {
                 continue;
             }
@@ -422,7 +443,7 @@ impl<T: Tokenizer> BM25Index<T> {
             QueryPlan::Terms(tokens) => {
                 let mut result = FxHashSet::default();
                 for token in tokens {
-                    if let Some(posting) = self.postings.get(token) {
+                    if let Some(posting) = self.postings.get(token.as_str()) {
                         for (id, _) in &posting.1 {
                             if scope.contains_doc(id) && self.doc_tokens.contains_key(id) {
                                 result.insert(*id);
@@ -492,7 +513,7 @@ impl<T: Tokenizer> BM25Index<T> {
             QueryPlan::Terms(tokens) => tokens.iter().fold(0usize, |n, token| {
                 n.saturating_add(
                     self.postings
-                        .get(token)
+                        .get(token.as_str())
                         .map_or(0, |posting| posting.1.len()),
                 )
                 .min(ceiling)

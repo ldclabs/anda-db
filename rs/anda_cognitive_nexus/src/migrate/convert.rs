@@ -201,12 +201,9 @@ pub(crate) fn load(nexus: &CognitiveNexus) -> impl Future<Output = Result<(), Ki
                     // Hand every name the Space can already resolve to whoever declares it, so
                     // a 1.x `Person` becomes the host's `Person` rather than a second symbol
                     // spelled the same way. What is left has no owner and is declared below.
-                    vocabulary.resolve(&nexus.store.schema_environment(DEFAULT_SPACE).await?);
-                    vocabulary.resolve_legacy_endpoints(
-                        &nexus.store.schema_environment(DEFAULT_SPACE).await?,
-                        &concepts,
-                        &propositions,
-                    );
+                    let env = nexus.store.schema_environment(DEFAULT_SPACE).await?;
+                    vocabulary.resolve(&env);
+                    vocabulary.resolve_legacy_endpoints(&env, &concepts, &propositions);
                     // The actor every migrated Assertion is attributed to needs a type, and no
                     // type in the cognitive-memory profile means "the engine that imported
                     // this". Generating one keeps the attribution honest without bending

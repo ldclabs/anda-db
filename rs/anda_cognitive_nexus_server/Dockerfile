@@ -8,7 +8,7 @@ WORKDIR /build
 COPY rs ./rs
 COPY Cargo.toml ./
 COPY rs/anda_cognitive_nexus_server/Cargo.lock ./Cargo.lock
-RUN cargo build --locked --release -p anda_cognitive_nexus_server
+RUN cargo build --locked --profile release-speed -p anda_cognitive_nexus_server
 
 FROM debian:bookworm-slim AS runtime
 
@@ -22,7 +22,7 @@ RUN apt-get update \
 WORKDIR /app
 
 # your custom setup goes here
-COPY --from=builder /build/target/release/anda-cognitive-nexus-server ./anda-cognitive-nexus-server
+COPY --from=builder /build/target/release-speed/anda-cognitive-nexus-server ./anda-cognitive-nexus-server
 
 ENV ADDR="0.0.0.0:8080"
 

@@ -62,7 +62,7 @@ impl<T: Tokenizer> BM25Index<T> {
         }
 
         // Step 1: Estimate each token's serialized contribution.
-        let mut token_sizes: Vec<(String, usize)> = self
+        let mut token_sizes: Vec<(SharedToken, usize)> = self
             .postings
             .iter()
             .map(|entry| {
@@ -99,7 +99,7 @@ impl<T: Tokenizer> BM25Index<T> {
         // bucket count low without scanning all bins per token.
         let limit = self.config.bucket_overload_size;
         // Each bin: (accumulated_size, tokens)
-        let mut bins: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut bins: Vec<(usize, Vec<SharedToken>)> = Vec::new();
         // remaining_capacity -> bin indices with that capacity
         let mut by_remaining: std::collections::BTreeMap<usize, Vec<usize>> =
             std::collections::BTreeMap::new();

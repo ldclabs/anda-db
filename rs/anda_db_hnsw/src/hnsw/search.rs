@@ -10,11 +10,26 @@ pub struct SearchOptions {
 
 /// Reusable search allocations, exclusively borrowed by one query at a time.
 /// The default APIs use one workspace per thread, with a reentrant fallback.
-#[derive(Default)]
+///
+/// Visited tracking uses a generation-stamped `Vec<u16>` indexed by dense node
+/// slot so resetting between queries is O(1) and checking membership is a
+/// single array lookup without hashing.
 pub struct SearchWorkspace {
-    visited: FxHashSet<u64>,
-    candidates: BinaryHeap<(Reverse<OrderedFloat<f32>>, u64)>,
-    results: BinaryHeap<(OrderedFloat<f32>, u64)>,
+    visited: Vec<u16>,
+    visited_gen: u16,
+    candidates: BinaryHeap<(Reverse<OrderedFloat<f32>>, u32)>,
+    results: BinaryHeap<(OrderedFloat<f32>, u32)>,
+}
+
+impl Default for SearchWorkspace {
+    fn default() -> Self {
+        Self {
+            visited: Vec::new(),
+            visited_gen: 1,
+            candidates: BinaryHeap::new(),
+            results: BinaryHeap::new(),
+        }
+    }
 }
 
 thread_local! {
@@ -34,15 +49,36 @@ fn with_workspace<R>(f: impl FnOnce(&mut SearchWorkspace) -> R) -> R {
 }
 
 impl SearchWorkspace {
-    pub(super) fn reset(&mut self) {
-        self.visited.clear();
+    pub(super) fn reset(&mut self, slot_len: usize) {
+        self.visited_gen = self.visited_gen.wrapping_add(1);
+        if self.visited_gen == 0 {
+            self.visited.fill(0);
+            self.visited_gen = 1;
+        }
+        if self.visited.len() < slot_len {
+            self.visited.resize(slot_len, 0);
+        }
         self.candidates.clear();
         self.results.clear();
     }
+
+    #[inline]
+    fn mark_visited(&mut self, slot: u32) -> bool {
+        let idx = slot as usize;
+        if let Some(mark) = self.visited.get_mut(idx) {
+            if *mark == self.visited_gen {
+                return false;
+            }
+            *mark = self.visited_gen;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn trim(&mut self) {
-        // A single unusually expensive traversal must not permanently retain
-        // an unbounded allocation on every worker thread.
-        if self.visited.capacity() > 131_072 || self.candidates.capacity() > 131_072 {
+        // A single unusually expensive traversal or large index must not
+        // permanently retain an unbounded allocation on every worker thread.
+        if self.visited.capacity() > 1_048_576 || self.candidates.capacity() > 131_072 {
             *self = Self::default();
         }
     }
@@ -51,8 +87,8 @@ impl SearchWorkspace {
 impl HnswIndex {
     /// Finds at most top_k neighbors, sorted by ascending distance.
     /// top_k=0 is always a no-op; top_k>4096 is an error, not silent truncation.
-    /// Search overlaps with mutations and retries missing entry points up to
-    /// SEARCH_MAX_ATTEMPTS times; it is not a transactional graph snapshot.
+    /// Search acquires a shared read lock over the dense slot table and retries
+    /// missing entry points up to SEARCH_MAX_ATTEMPTS times.
     pub fn search(&self, query: &[bf16], top_k: usize) -> Result<Vec<(u64, f32)>, HnswError> {
         if top_k == 0 {
             return Ok(Vec::new());
@@ -121,16 +157,49 @@ impl HnswIndex {
             top_k,
             SearchOptions::default(),
         )?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let query = PreparedQuery::new(self.config.distance_metric, query);
-        let nodes = self.nodes.pin();
-        let mut results = Vec::with_capacity(ids.len());
-        for &id in ids {
-            if let Some(node) = nodes.get(&id) {
-                results.push((id, self.search_distance(&query, node)?));
+        let graph = self.graph.read();
+        // Keep only the top_k smallest `(distance, id)` entries in a bounded max-heap
+        // instead of allocating and full-sorting all `ids.len()` items.
+        #[derive(Clone, Copy)]
+        struct Hit(f32, u64);
+        impl PartialEq for Hit {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.total_cmp(&other.0).is_eq() && self.1 == other.1
             }
         }
+        impl Eq for Hit {}
+        impl PartialOrd for Hit {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Hit {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.0
+                    .total_cmp(&other.0)
+                    .then_with(|| self.1.cmp(&other.1))
+            }
+        }
+        let mut heap: BinaryHeap<Hit> = BinaryHeap::with_capacity(top_k.min(ids.len()) + 1);
+        for &id in ids {
+            if let Some(node) = graph.get_by_id(id) {
+                let hit = Hit(self.search_distance(&query, node)?, id);
+                if heap.len() < top_k {
+                    heap.push(hit);
+                } else if let Some(&worst) = heap.peek()
+                    && hit < worst
+                {
+                    heap.pop();
+                    heap.push(hit);
+                }
+            }
+        }
+        let mut results: Vec<(u64, f32)> = heap.into_iter().map(|h| (h.1, h.0)).collect();
         results.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        results.truncate(top_k);
         Ok(results)
     }
 
@@ -190,98 +259,128 @@ impl HnswIndex {
         ef: usize,
         workspace: &mut SearchWorkspace,
     ) -> Result<Vec<(u64, f32)>, HnswError> {
-        let (mut id, level) = *self.entry_point.read();
-        for layer in (1..=level).rev() {
-            id = self.greedy_search(query, id, layer)?.0;
+        let graph = self.graph.read();
+        if graph.is_empty() {
+            return Ok(Vec::new());
         }
-        let mut results = Vec::new();
-        self.search_layer_into(query, id, 0, ef, workspace, &mut results)?;
-        results.truncate(top_k);
-        Ok(results)
+        let (entry_id, level) = *self.entry_point.read();
+        let mut slot = graph
+            .slot_of(entry_id)
+            .ok_or_else(|| self.missing_node(entry_id))?;
+        for layer in (1..=level).rev() {
+            slot = self
+                .greedy_search_locked(&graph, query, slot, entry_id, layer)?
+                .0;
+        }
+        let mut slot_results = Vec::new();
+        self.search_layer_locked(
+            &graph,
+            query,
+            slot,
+            entry_id,
+            0,
+            ef,
+            workspace,
+            &mut slot_results,
+        )?;
+        slot_results.truncate(top_k);
+        Ok(slot_results
+            .into_iter()
+            .filter_map(|(s, dist)| graph.get_slot(s).map(|n| (n.id, dist)))
+            .collect())
     }
 
-    /// Allocation-free ef=1 descent. No visited set or heap is needed because
-    /// each move strictly decreases the distance.
-    pub(super) fn greedy_search(
+    /// Allocation-free ef=1 descent reusing a single graph guard and holding
+    /// the current `&GraphNode` across iterations without re-looking it up.
+    pub(super) fn greedy_search_locked(
         &self,
+        graph: &GraphTable,
         query: &PreparedQuery<'_>,
-        entry: u64,
+        entry_slot: u32,
+        entry_id: u64,
         layer: u8,
-    ) -> Result<Neighbor, HnswError> {
-        let nodes = self.nodes.pin();
-        let node = nodes.get(&entry).ok_or_else(|| self.missing_node(entry))?;
-        let mut best = (entry, self.search_distance(query, node)?);
+    ) -> Result<SlotNeighbor, HnswError> {
+        let mut current = graph
+            .get_slot(entry_slot)
+            .ok_or_else(|| self.missing_node(entry_id))?;
+        let mut best_slot = entry_slot;
+        let mut best_dist = self.search_distance(query, current)?;
         loop {
-            let previous = best.0;
-            let Some(node) = nodes.get(&previous) else {
-                return Err(self.missing_node(previous));
-            };
-            if let Some(neighbors) = node.neighbors.get(layer as usize) {
-                for &(id, _) in neighbors {
-                    if let Some(node) = nodes.get(&id)
-                        && node.layer >= layer
+            let previous = best_slot;
+            if let Some(neighbors) = current.neighbors.get(layer as usize) {
+                for &neighbor_slot in neighbors {
+                    if let Some(candidate) = graph.get_slot(neighbor_slot)
+                        && candidate.layer >= layer
                     {
-                        let distance = self.search_distance(query, node)?;
-                        if distance < best.1 {
-                            best = (id, distance);
+                        let distance = self.search_distance(query, candidate)?;
+                        if distance < best_dist {
+                            best_slot = neighbor_slot;
+                            best_dist = distance;
+                            current = candidate;
                         }
                     }
                 }
             }
-            if best.0 == previous {
-                return Ok(best);
+            if best_slot == previous {
+                return Ok((best_slot, best_dist));
             }
         }
     }
 
-    /// Beam search within one layer; output is sorted by ascending distance.
-    /// The per-layer visited set already computes each distance at most once.
-    pub(super) fn search_layer_into(
+    /// Beam search within one layer over dense `u32` slots; output is sorted by
+    /// ascending distance.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn search_layer_locked(
         &self,
+        graph: &GraphTable,
         query: &PreparedQuery<'_>,
-        entry: u64,
+        entry_slot: u32,
+        entry_id: u64,
         layer: u8,
         ef: usize,
         workspace: &mut SearchWorkspace,
-        output: &mut Vec<Neighbor>,
+        output: &mut Vec<SlotNeighbor>,
     ) -> Result<(), HnswError> {
         output.clear();
         if ef <= 1 {
-            output.push(self.greedy_search(query, entry, layer)?);
+            output.push(self.greedy_search_locked(graph, query, entry_slot, entry_id, layer)?);
             return Ok(());
         }
-        workspace.reset();
-        let nodes = self.nodes.pin();
-        let node = nodes.get(&entry).ok_or_else(|| self.missing_node(entry))?;
+        workspace.reset(graph.slot_len());
+        let node = graph
+            .get_slot(entry_slot)
+            .ok_or_else(|| self.missing_node(entry_id))?;
         let distance = self.search_distance(query, node)?;
-        workspace.visited.insert(entry);
+        workspace.mark_visited(entry_slot);
         workspace
             .candidates
-            .push((Reverse(OrderedFloat(distance)), entry));
-        workspace.results.push((OrderedFloat(distance), entry));
+            .push((Reverse(OrderedFloat(distance)), entry_slot));
+        workspace.results.push((OrderedFloat(distance), entry_slot));
 
-        while let Some((Reverse(OrderedFloat(distance)), id)) = workspace.candidates.pop() {
+        while let Some((Reverse(OrderedFloat(distance)), slot)) = workspace.candidates.pop() {
             if workspace.results.len() >= ef
                 && workspace.results.peek().is_some_and(|r| distance > r.0.0)
             {
                 break;
             }
-            if let Some(node) = nodes.get(&id)
+            if let Some(node) = graph.get_slot(slot)
                 && let Some(neighbors) = node.neighbors.get(layer as usize)
             {
-                for &(id, _) in neighbors {
-                    if workspace.visited.insert(id)
-                        && let Some(node) = nodes.get(&id)
-                        && node.layer >= layer
+                for &neighbor_slot in neighbors {
+                    if workspace.mark_visited(neighbor_slot)
+                        && let Some(candidate) = graph.get_slot(neighbor_slot)
+                        && candidate.layer >= layer
                     {
-                        let distance = self.search_distance(query, node)?;
+                        let distance = self.search_distance(query, candidate)?;
                         if workspace.results.len() < ef
                             || workspace.results.peek().is_some_and(|r| distance < r.0.0)
                         {
                             workspace
                                 .candidates
-                                .push((Reverse(OrderedFloat(distance)), id));
-                            workspace.results.push((OrderedFloat(distance), id));
+                                .push((Reverse(OrderedFloat(distance)), neighbor_slot));
+                            workspace
+                                .results
+                                .push((OrderedFloat(distance), neighbor_slot));
                             if workspace.results.len() > ef {
                                 workspace.results.pop();
                             }
@@ -291,8 +390,8 @@ impl HnswIndex {
             }
         }
         output.reserve(workspace.results.len());
-        while let Some((distance, id)) = workspace.results.pop() {
-            output.push((id, distance.0));
+        while let Some((distance, slot)) = workspace.results.pop() {
+            output.push((slot, distance.0));
         }
         output.reverse();
         Ok(())

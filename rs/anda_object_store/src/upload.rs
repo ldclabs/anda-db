@@ -200,8 +200,12 @@ pub(crate) async fn abort_upload<T: ObjectStore, M: SidecarMeta>(
 /// Slicing Bytes assembles transport parts without another ciphertext copy.
 #[derive(Default)]
 pub(crate) struct CiphertextParts {
-    chunks: VecDeque<Bytes>,
+    /// `(slice, original_chunk_len)` pairs so `compact_tail` can detect when a
+    /// tiny tail is pinning a much larger backing allocation without copying
+    /// nearly-full buffers on every multipart boundary.
+    chunks: VecDeque<(Bytes, usize)>,
     len: usize,
+    backing_len: usize,
 }
 impl CiphertextParts {
     pub(crate) fn len(&self) -> usize {
@@ -209,8 +213,10 @@ impl CiphertextParts {
     }
     pub(crate) fn push(&mut self, chunk: Bytes) {
         if !chunk.is_empty() {
-            self.len += chunk.len();
-            self.chunks.push_back(chunk);
+            let chunk_len = chunk.len();
+            self.len += chunk_len;
+            self.backing_len += chunk_len;
+            self.chunks.push_back((chunk, chunk_len));
         }
     }
     pub(crate) fn take(&mut self, size: usize) -> PutPayload {
@@ -219,14 +225,16 @@ impl CiphertextParts {
         let mut remaining = size;
         let mut parts = Vec::new();
         while remaining > 0 {
-            let chunk = self
+            let (chunk, orig_len) = self
                 .chunks
                 .pop_front()
                 .expect("ciphertext length invariant");
             let take = chunk.len().min(remaining);
             parts.push(chunk.slice(..take));
             if take < chunk.len() {
-                self.chunks.push_front(chunk.slice(take..));
+                self.chunks.push_front((chunk.slice(take..), orig_len));
+            } else {
+                self.backing_len -= orig_len;
             }
             remaining -= take;
         }
@@ -234,17 +242,18 @@ impl CiphertextParts {
     }
 
     /// Detaches a small residual tail from a much larger backing allocation.
-    /// Call this only after all complete physical parts have been removed, so
-    /// the copied amount is strictly less than the configured part size.
+    /// Copies only when at least 75% of the retained backing bytes are dead,
+    /// avoiding repeated multi-megabyte tail copies across part boundaries.
     pub(crate) fn compact_tail(&mut self) {
-        if self.len == 0 {
+        if self.len == 0 || self.len.saturating_mul(4) >= self.backing_len {
             return;
         }
         let mut tail = Vec::with_capacity(self.len);
-        while let Some(chunk) = self.chunks.pop_front() {
+        while let Some((chunk, _)) = self.chunks.pop_front() {
             tail.extend_from_slice(&chunk);
         }
-        self.chunks.push_back(Bytes::from(tail));
+        self.backing_len = tail.len();
+        self.chunks.push_back((Bytes::from(tail), self.backing_len));
     }
 }
 

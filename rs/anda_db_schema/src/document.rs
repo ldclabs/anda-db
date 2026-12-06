@@ -1,10 +1,9 @@
 //! [`Document`] and [`DocumentOwned`] — the runtime and on-disk
 //! representations of an Anda DB document.
-use cbor2::Value;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 
-use super::{Fv, IndexedFieldValues, Schema, SchemaError, error::Brief};
+use super::{Fv, IndexedFieldValues, Schema, SchemaError};
 
 /// The unique identifier for a document within a collection.
 ///
@@ -197,60 +196,14 @@ impl Document {
     where
         T: Serialize,
     {
-        let doc = Value::serialized(doc).map_err(|err| {
-            SchemaError::Serialization(format!("failed to serialize document: {err:?}"))
-        })?;
-        let doc = doc.into_map().map_err(|err| {
-            SchemaError::Validation(format!(
-                "invalid document, expected CBOR map value, got {}",
-                Brief(&err)
-            ))
-        })?;
-
-        let mut fields = IndexedFieldValues::new();
-        for (k, v) in doc {
-            let k = k.into_text().map_err(|err| {
-                SchemaError::Validation(format!(
-                    "invalid document field key, expected CBOR text value, got {}",
-                    Brief(&err)
-                ))
-            })?;
-
-            let field = schema.get_field_or_err(&k)?;
-            let value = field.extract(v, false)?;
-            // Typed extraction also enforces the write-admission budget for
-            // newly supplied values.
-            value.validate_complexity().map_err(|err| {
-                SchemaError::FieldValue(format!("field {k:?} is invalid, error: {}", err.detail()))
-            })?;
-            if fields.insert(field.idx(), value).is_some() {
-                return Err(SchemaError::Validation(format!(
-                    "duplicate field {k:?} in document"
-                )));
-            }
-        }
-
-        // `FieldEntry::extract` is strict, so every present value already conforms
-        // to its declared type; only required-field presence remains to check.
-        for field in schema.iter() {
-            if field.required() && !fields.contains_key(&field.idx()) {
-                return Err(SchemaError::Validation(format!(
-                    "field {:?} is required",
-                    field.name()
-                )));
-            }
-        }
-
+        let fields = crate::doc_serde::serialize_document(&schema, doc)?;
         Ok(Self { fields, schema })
     }
 
-    /// Deserializes the document into the specified type.
-    ///
-    /// The document is re-encoded as a CBOR byte stream and decoded from it,
-    /// avoiding a second value tree for arrays and vectors. The streaming
-    /// decoder bridges CBOR byte strings into serde sequences (`Vec<u8>` /
-    /// `[u8; N]`). Current cbor2 value-tree decoding supports that bridge too;
-    /// the byte stream remains the common path for all field types.
+    /// Deserializes the document into the specified type directly from its
+    /// stored [`FieldValue`] entries without an intermediate CBOR buffer,
+    /// preserving CBOR (`is_human_readable() == false`) semantics including
+    /// byte-string to sequence bridging (`Vec<u8>` / `[u8; N]`).
     ///
     /// # Returns
     /// * `Result<T, SchemaError>` - The deserialized value or an error
@@ -261,58 +214,7 @@ impl Document {
     where
         T: DeserializeOwned,
     {
-        for field in self.schema.iter() {
-            if field.required() && !self.fields.contains_key(&field.idx()) {
-                return Err(SchemaError::Validation(format!(
-                    "field {:?} is required",
-                    field.name()
-                )));
-            }
-        }
-
-        // Serializes the document as a name-keyed CBOR map. Fields absent
-        // from the document are omitted instead of being emitted as `null`:
-        // `#[serde(default)]` only fills in *missing* keys, so writing an
-        // explicit `null` would make `Document::try_from` -> `try_into` a
-        // one-way trip for any type that skips a field on serialization. A
-        // field that is present with a stored [`Fv::Null`] still serializes
-        // as `null`.
-        struct DocAsNamedMap<'a> {
-            schema: &'a Schema,
-            fields: &'a IndexedFieldValues,
-        }
-
-        impl Serialize for DocAsNamedMap<'_> {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                use serde::ser::SerializeMap;
-
-                // Document's constructors and setters keep every stored index
-                // in its schema; absent optional fields are already excluded.
-                let mut map = serializer.serialize_map(Some(self.fields.len()))?;
-                for field in self.schema.iter() {
-                    if let Some(value) = self.fields.get(&field.idx()) {
-                        map.serialize_entry(field.name(), value)?;
-                    }
-                }
-                map.end()
-            }
-        }
-
-        let mut buf = Vec::with_capacity(256);
-        cbor2::to_writer(
-            &DocAsNamedMap {
-                schema: &self.schema,
-                fields: &self.fields,
-            },
-            &mut buf,
-        )
-        .map_err(|err| SchemaError::Serialization(format!("Failed to serialize: {err}")))?;
-
-        cbor2::from_reader(&buf[..])
-            .map_err(|err| SchemaError::Serialization(format!("Failed to deserialize: {err}")))
+        crate::doc_serde::deserialize_document(&self.schema, self.fields)
     }
 
     /// Gets the document's unique identifier.

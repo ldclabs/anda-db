@@ -18,9 +18,8 @@
 use croaring::{Portable, Treemap};
 use half::bf16;
 use ordered_float::OrderedFloat;
-use papaya::HashMap as CoHashMap;
 use parking_lot::{Mutex, RwLock};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::{
@@ -75,13 +74,10 @@ pub struct HnswIndex {
     /// overwrite each other's neighbor-list updates.
     structural_lock: Mutex<WriterState>,
 
-    /// Lock-free id → node map backing the graph.
-    ///
-    /// Uses [`papaya::HashMap`] for wait-free reads on the hot search path.
-    /// Updates are performed with clone-then-`insert` (papaya has no in-place
-    /// update API). The returned pin guard is `!Send` and must **not** be held
-    /// across `.await` points.
-    nodes: CoHashMap<u64, Arc<GraphNode>, FxBuildHasher>,
+    /// Dense slot-indexed graph table mapping external `u64` IDs to `u32` slots
+    /// and storing immutable `Arc<GraphNode>` entries for cache-friendly,
+    /// hash-free neighbor hops during search.
+    graph: RwLock<GraphTable>,
 
     pending_ids: Option<Treemap>,
     full_saved_version: AtomicU64,
@@ -187,17 +183,158 @@ struct HnswIndexRef<'a> {
     removed_nodes: Vec<u64>,
 }
 
-type Neighbor = (u64, f32);
-/// Exact incoming references per `(target, layer)`, including asymmetric edges.
-type IncomingEdges = FxHashMap<(u64, u8), FxHashSet<u64>>;
-type PairDistanceCache = FxHashMap<(u64, u64), f32>;
-type NeighborUpdates = FxHashMap<u64, SmallVec<[(u8, (u64, bf16)); 8]>>;
+pub(super) type SlotNeighbor = (u32, f32);
+type PairDistanceCache = FxHashMap<(u32, u32), f32>;
+type NeighborUpdates = FxHashMap<u32, SmallVec<[(u8, u32); 8]>>;
+
+/// Dense slot table giving O(1) slice-indexed graph traversal and exact
+/// ABA-free reader snapshots under `RwLock`.
+#[derive(Default)]
+pub(super) struct GraphTable {
+    slots: Vec<Option<Arc<GraphNode>>>,
+    id_to_slot: FxHashMap<u64, u32>,
+    free_slots: Vec<u32>,
+}
+
+impl GraphTable {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.id_to_slot.len()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.id_to_slot.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn slot_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(super) fn contains_id(&self, id: u64) -> bool {
+        self.id_to_slot.contains_key(&id)
+    }
+
+    #[inline]
+    pub(super) fn slot_of(&self, id: u64) -> Option<u32> {
+        self.id_to_slot.get(&id).copied()
+    }
+
+    #[inline]
+    pub(super) fn get_slot(&self, slot: u32) -> Option<&Arc<GraphNode>> {
+        self.slots.get(slot as usize)?.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn get_by_id(&self, id: u64) -> Option<&Arc<GraphNode>> {
+        let slot = self.slot_of(id)?;
+        self.get_slot(slot)
+    }
+
+    pub(super) fn alloc_slot(&mut self, index_name: &str) -> Result<u32, HnswError> {
+        if let Some(slot) = self.free_slots.pop() {
+            return Ok(slot);
+        }
+        let slot = u32::try_from(self.slots.len()).map_err(|_| HnswError::Generic {
+            name: index_name.to_string(),
+            source: "HNSW index exceeds maximum supported capacity of 2^32 nodes".into(),
+        })?;
+        self.slots.push(None);
+        Ok(slot)
+    }
+
+    pub(super) fn set_node(&mut self, node: Arc<GraphNode>) {
+        let idx = node.slot as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize(idx + 1, None);
+        }
+        self.id_to_slot.insert(node.id, node.slot);
+        self.slots[idx] = Some(node);
+    }
+
+    pub(super) fn remove_id(&mut self, id: u64) -> Option<Arc<GraphNode>> {
+        let slot = self.id_to_slot.remove(&id)?;
+        self.slots.get_mut(slot as usize)?.take()
+    }
+
+    pub(super) fn recycle_slot(&mut self, slot: u32) {
+        self.free_slots.push(slot);
+    }
+
+    pub(super) fn iter_nodes(&self) -> impl Iterator<Item = &Arc<GraphNode>> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+}
+
+/// Compact exact incoming edge tracker indexed by dense `u32` target slot.
+/// Layer 0 (95%+ of nodes) is kept in a flat `Vec<Vec<u32>>` without hash-map
+/// or `FxHashSet` overhead; upper layers use a sparse map.
+#[derive(Default)]
+struct IncomingEdges {
+    layer0: Vec<Vec<u32>>,
+    upper: FxHashMap<(u32, u8), Vec<u32>>,
+}
+
+impl IncomingEdges {
+    fn clear(&mut self) {
+        self.layer0.clear();
+        self.upper.clear();
+    }
+
+    fn insert(&mut self, target: u32, layer: u8, source: u32) {
+        let list = if layer == 0 {
+            let idx = target as usize;
+            if idx >= self.layer0.len() {
+                self.layer0.resize_with(idx + 1, Vec::new);
+            }
+            &mut self.layer0[idx]
+        } else {
+            self.upper.entry((target, layer)).or_default()
+        };
+        if !list.contains(&source) {
+            list.push(source);
+        }
+    }
+
+    fn remove(&mut self, target: u32, layer: u8, source: u32) {
+        if layer == 0 {
+            if let Some(list) = self.layer0.get_mut(target as usize)
+                && let Some(pos) = list.iter().position(|&s| s == source)
+            {
+                list.swap_remove(pos);
+                if list.capacity() > 64 && list.len().saturating_mul(4) < list.capacity() {
+                    list.shrink_to(list.len().saturating_mul(2).max(16));
+                }
+            }
+        } else if let Some(list) = self.upper.get_mut(&(target, layer))
+            && let Some(pos) = list.iter().position(|&s| s == source)
+        {
+            list.swap_remove(pos);
+            if list.is_empty() {
+                self.upper.remove(&(target, layer));
+            }
+        }
+    }
+
+    fn take_sources(&mut self, target: u32, max_layer: u8, out: &mut FxHashSet<u32>) {
+        if let Some(list) = self.layer0.get_mut(target as usize) {
+            out.extend(std::mem::take(list));
+        }
+        for layer in 1..=max_layer {
+            if let Some(list) = self.upper.remove(&(target, layer)) {
+                out.extend(list);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct NeighborScratch {
-    seen: FxHashSet<u64>,
-    selected: Vec<Neighbor>,
-    discarded: Vec<Neighbor>,
+    seen: FxHashSet<u32>,
+    selected: Vec<SlotNeighbor>,
+    discarded: Vec<SlotNeighbor>,
 }
 
 /// Shared by serialized writers, so batch construction retains its allocations
@@ -206,7 +343,7 @@ struct NeighborScratch {
 struct ConstructionWorkspace {
     search: SearchWorkspace,
     vector: Vec<f32>,
-    candidates: Vec<Neighbor>,
+    candidates: Vec<SlotNeighbor>,
     distances: PairDistanceCache,
     selection: NeighborScratch,
     updates: NeighborUpdates,
@@ -284,7 +421,7 @@ impl HnswIndex {
             config: config.clone(),
             layer_gen,
             structural_lock: Mutex::new(WriterState::default()),
-            nodes: CoHashMap::with_hasher(FxBuildHasher),
+            graph: RwLock::new(GraphTable::default()),
             pending_ids: None,
             full_saved_version: AtomicU64::new(0),
             recovery: RecoveryReport::default(),
@@ -308,7 +445,7 @@ impl HnswIndex {
     ///
     /// * `usize` - Number of vectors
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.graph.read().len()
     }
 
     /// Checks if the index is empty
@@ -317,7 +454,7 @@ impl HnswIndex {
     ///
     /// * `bool` - True if the index contains no vectors
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.graph.read().is_empty()
     }
 
     /// Returns the index name
@@ -355,7 +492,7 @@ impl HnswIndex {
     /// Overlays the live atomic/runtime counters onto a snapshot of the
     /// persisted statistics so callers always observe up-to-date values.
     fn refresh_live_stats(&self, stats: &mut HnswStats) {
-        stats.num_elements = self.nodes.len() as u64;
+        stats.num_elements = self.graph.read().len() as u64;
         stats.search_count = self.search_count.load(Ordering::Relaxed);
     }
 
@@ -364,19 +501,46 @@ impl HnswIndex {
         self.ids.read().iter().collect()
     }
 
+    pub(super) fn resolve_wire_neighbors<'a>(
+        &self,
+        node: &GraphNode,
+        mut lookup: impl FnMut(u32) -> Option<&'a GraphNode>,
+    ) -> Result<Vec<Vec<(u64, bf16)>>, HnswError> {
+        let mut wire = Vec::with_capacity(node.neighbors.len());
+        for edges in &node.neighbors {
+            let mut layer = Vec::with_capacity(edges.len());
+            for &target_slot in edges {
+                if let Some(target) = lookup(target_slot) {
+                    let dist = self.config.distance_metric.stored_with_norms(
+                        &node.vector,
+                        node.norm,
+                        &target.vector,
+                        target.norm,
+                    )?;
+                    layer.push((target.id, bf16::from_f32(dist)));
+                }
+            }
+            layer.sort_unstable_by_key(|edge| edge.0);
+            wire.push(layer);
+        }
+        Ok(wire)
+    }
+
     /// Gets a node by ID and applies a function to it.
     pub fn get_node_with<R, F>(&self, id: u64, f: F) -> Result<R, HnswError>
     where
         F: FnOnce(&HnswNode) -> R,
     {
-        self.nodes
-            .pin()
-            .get(&id)
-            .map(|node| f(&node.to_public()))
-            .ok_or_else(|| HnswError::NotFound {
-                name: self.name.clone(),
-                id,
-            })
+        let graph = self.graph.read();
+        let node = graph.get_by_id(id).ok_or_else(|| HnswError::NotFound {
+            name: self.name.clone(),
+            id,
+        })?;
+        let wire =
+            self.resolve_wire_neighbors(node, |slot| graph.get_slot(slot).map(Arc::as_ref))?;
+        let public = node.to_public(wire);
+        drop(graph);
+        Ok(f(&public))
     }
 
     /// Borrows a node's stored vector and applies `f` without materializing a
@@ -385,9 +549,9 @@ impl HnswIndex {
     where
         F: FnOnce(&[bf16]) -> R,
     {
-        self.nodes
-            .pin()
-            .get(&id)
+        let graph = self.graph.read();
+        graph
+            .get_by_id(id)
             .map(|node| f(node.vector.as_ref()))
             .ok_or_else(|| HnswError::NotFound {
                 name: self.name.clone(),
@@ -443,49 +607,72 @@ impl HnswIndex {
         now_ms: u64,
         writer: &mut WriterState,
     ) -> Result<(), HnswError> {
-        let nodes = self.nodes.pin();
-        // Check if ID already exists.
-        if nodes.contains_key(&id) {
-            return Err(HnswError::AlreadyExists {
-                name: self.name.clone(),
-                id,
-            });
-        }
-
-        let first = nodes.is_empty();
-        let mut entry_point = *self.entry_point.read();
+        let (first, mut entry_point, entry_slot) = {
+            let graph = self.graph.read();
+            if graph.contains_id(id) {
+                return Err(HnswError::AlreadyExists {
+                    name: self.name.clone(),
+                    id,
+                });
+            }
+            let ep = *self.entry_point.read();
+            (graph.is_empty(), ep, graph.slot_of(ep.0))
+        };
         // Self-heal a stale entry point (e.g. left behind by interrupted
-        // bootstrap or external state corruption). Without this, every insert
-        // and search would keep failing with `NotFound`. Safe here because the
-        // structural lock is held.
-        if !first && !nodes.contains_key(&entry_point.0) {
+        // bootstrap or external state corruption).
+        let entry_slot = if !first && entry_slot.is_none() {
             self.repair_entry_point();
             entry_point = *self.entry_point.read();
-        }
+            self.graph.read().slot_of(entry_point.0)
+        } else {
+            entry_slot
+        };
+
         // Randomly determine the node's layer
         let layer = match writer.layer_rng.as_mut() {
             Some(rng) => self.layer_gen.generate_with(entry_point.1, rng),
             None => self.layer_gen.generate(entry_point.1),
         };
-        let mut node_neighbors: Vec<Vec<(u64, bf16)>> = (0..=layer)
+        let mut node_neighbors: Vec<Vec<u32>> = (0..=layer)
             .map(|layer| Vec::with_capacity(self.config.layer_limit(layer) + 1))
             .collect();
-        if !first {
-            self.link_new_node(
-                id,
+
+        // Reserve a dense slot for the new node only after duplicate check.
+        let new_slot = self.graph.write().alloc_slot(&self.name)?;
+
+        if !first && let Some(ep_slot) = entry_slot {
+            let graph = self.graph.read();
+            if let Err(err) = self.link_new_node(
+                &graph,
+                new_slot,
                 &vector,
                 layer,
-                entry_point,
+                (ep_slot, entry_point.0, entry_point.1),
                 &mut writer.scratch,
                 &mut node_neighbors,
-            )?;
+            ) {
+                drop(graph);
+                self.graph.write().recycle_slot(new_slot);
+                return Err(err);
+            }
         }
 
         // --- Phase 2: publish the new node ---
         let WriterState {
             incoming, scratch, ..
         } = writer;
-        self.put_node(incoming, GraphNode::new(id, layer, vector, node_neighbors));
+        let new_node = GraphNode::new(id, new_slot, layer, vector, node_neighbors);
+        {
+            let mut graph = self.graph.write();
+            self.put_node_locked(&mut graph, incoming, new_node);
+            // Update entry_point while holding `graph.write()` so concurrent
+            // readers never observe a non-empty graph with a stale `(0, 0)`
+            // or deleted entry point. Lock order is always `graph -> entry_point`.
+            let mut ep = self.entry_point.write();
+            if first || layer > ep.1 || !graph.contains_id(ep.0) {
+                *ep = (id, layer);
+            }
+        }
         self.ids.write().add(id);
         // A re-inserted id must not have its (new) blob purged by a pending
         // tombstone from an earlier remove().
@@ -493,15 +680,6 @@ impl HnswIndex {
 
         let mut local_dirty_nodes = BTreeSet::new();
         local_dirty_nodes.insert(id);
-
-        {
-            // Promote the first node, or one that raises the maximum layer.
-            let mut entry_point_guard = self.entry_point.write();
-            if first || layer > entry_point_guard.1 || !nodes.contains_key(&entry_point_guard.0) {
-                *entry_point_guard = (id, layer);
-            }
-            // The guard is dropped here to avoid holding two locks at once.
-        }
 
         self.update_metadata(|m| {
             m.stats.version += 1; // Increment index version
@@ -512,11 +690,8 @@ impl HnswIndex {
             m.stats.insert_count += 1;
         });
 
-        // --- Phase 3: apply reverse edges + in-place pruning in a single pass ---
-        //
-        // Each affected neighbor is cloned exactly once: reverse-edge inserts and
-        // (if needed) pruning via `select_neighbors` both mutate the local copy
-        // before a single `nodes.insert` writes it back.
+        // --- Phase 3: apply reverse edges + in-place pruning under shared read,
+        // then publish the updated Arc<GraphNode> pointers in one brief write lock. ---
         let ConstructionWorkspace {
             candidates,
             distances,
@@ -524,63 +699,64 @@ impl HnswIndex {
             updates,
             ..
         } = scratch;
-        for (neighbor_id, updates) in updates.drain() {
-            // Clone only adjacency; immutable vector storage remains shared.
-            let Some(neighbor) = nodes.get(&neighbor_id) else {
-                continue;
-            };
-            let mut neighbor_node = (**neighbor).clone();
-
-            for (update_layer, connection) in updates {
-                let Some(n_layer_list) = neighbor_node.neighbors.get_mut(update_layer as usize)
-                else {
+        let mut updated_nodes: Vec<GraphNode> = Vec::with_capacity(updates.len());
+        {
+            let graph = self.graph.read();
+            for (neighbor_slot, layer_updates) in updates.drain() {
+                let Some(neighbor) = graph.get_slot(neighbor_slot) else {
                     continue;
                 };
+                let mut neighbor_node = (**neighbor).clone();
 
-                let max_conns = self.config.layer_capacity(update_layer);
-                let should_truncate = self.config.layer_limit(update_layer);
-                if let Some(edge) = n_layer_list.iter_mut().find(|edge| edge.0 == connection.0) {
-                    *edge = connection;
-                } else {
-                    n_layer_list.push(connection);
-                }
-                if n_layer_list.len() > should_truncate {
-                    // Prune in place: re-run the neighbor-selection strategy over
-                    // the current connection list and keep only the best `max_conns`.
-                    candidates.clear();
-                    for &(cid, _) in n_layer_list.iter() {
-                        if let Some(target) = nodes.get(&cid) {
-                            // Select using fresh f32 distances, not bf16-rounded
-                            // edge weights. Legacy unrepresentable edges are dropped.
-                            if let Ok(distance) = self.node_distance(neighbor, target, distances) {
-                                candidates.push((cid, distance));
+                for (update_layer, target_slot) in layer_updates {
+                    let Some(n_layer_list) = neighbor_node.neighbors.get_mut(update_layer as usize)
+                    else {
+                        continue;
+                    };
+
+                    let max_conns = self.config.layer_capacity(update_layer);
+                    let should_truncate = self.config.layer_limit(update_layer);
+                    if !n_layer_list.contains(&target_slot) {
+                        n_layer_list.push(target_slot);
+                    }
+                    if n_layer_list.len() > should_truncate {
+                        candidates.clear();
+                        for &cslot in n_layer_list.iter() {
+                            if let Some(target) = graph.get_slot(cslot)
+                                && let Ok(distance) =
+                                    self.node_distance(neighbor, target, distances)
+                            {
+                                candidates.push((cslot, distance));
                             }
                         }
-                    }
-                    if self
-                        .select_neighbors_in_place(
-                            candidates,
-                            max_conns,
-                            self.config.select_neighbors_strategy,
-                            distances,
-                            selection,
-                            false,
-                        )
-                        .is_ok()
-                    {
-                        n_layer_list.clear();
-                        n_layer_list.extend(
-                            candidates
-                                .drain(..)
-                                .map(|(id, dist)| (id, bf16::from_f32(dist))),
-                        );
+                        if self
+                            .select_neighbors_in_place(
+                                &graph,
+                                candidates,
+                                max_conns,
+                                self.config.select_neighbors_strategy,
+                                distances,
+                                selection,
+                                false,
+                            )
+                            .is_ok()
+                        {
+                            n_layer_list.clear();
+                            n_layer_list.extend(candidates.drain(..).map(|(s, _)| s));
+                        }
                     }
                 }
-            }
 
-            neighbor_node.version += 1;
-            local_dirty_nodes.insert(neighbor_id);
-            self.put_node(incoming, neighbor_node);
+                neighbor_node.version += 1;
+                local_dirty_nodes.insert(neighbor_node.id);
+                updated_nodes.push(neighbor_node);
+            }
+        }
+        if !updated_nodes.is_empty() {
+            let mut graph = self.graph.write();
+            for neighbor_node in updated_nodes {
+                self.put_node_locked(&mut graph, incoming, neighbor_node);
+            }
         }
 
         // --- Phase 4: commit the dirty set ---
@@ -592,14 +768,16 @@ impl HnswIndex {
     /// Phase 1 of insert: descends from `entry`, selects the new node's
     /// forward edges into `node_neighbors` and queues the matching reverse
     /// edges in `scratch.updates`. Does not mutate the graph.
+    #[allow(clippy::too_many_arguments)]
     fn link_new_node(
         &self,
-        id: u64,
+        graph: &GraphTable,
+        new_slot: u32,
         vector: &[bf16],
         layer: u8,
-        (mut entry, current_max_layer): (u64, u8),
+        (mut entry_slot, entry_id, current_max_layer): (u32, u64, u8),
         scratch: &mut ConstructionWorkspace,
-        node_neighbors: &mut [Vec<(u64, bf16)>],
+        node_neighbors: &mut [Vec<u32>],
     ) -> Result<(), HnswError> {
         let ConstructionWorkspace {
             search,
@@ -609,26 +787,27 @@ impl HnswIndex {
             selection,
             updates,
         } = scratch;
-        // The new vector is exactly representable in f32, so searching with the
-        // f32 copy yields bit-identical distances while skipping the per-element
-        // bf16 promotion of the query inside every distance computation.
         vector_f32.extend(vector.iter().map(|v| v.to_f32()));
         let query = crate::distance::PreparedQuery::new(self.config.distance_metric, vector_f32);
         let mut entry_dist = f32::MAX;
         for current_layer in (layer + 1..=current_max_layer).rev() {
-            (entry, entry_dist) = self.greedy_search(&query, entry, current_layer)?;
+            (entry_slot, entry_dist) =
+                self.greedy_search_locked(graph, &query, entry_slot, entry_id, current_layer)?;
         }
 
         for current_layer in (0..=layer.min(current_max_layer)).rev() {
-            self.search_layer_into(
+            self.search_layer_locked(
+                graph,
                 &query,
-                entry,
+                entry_slot,
+                entry_id,
                 current_layer,
                 self.config.ef_construction,
                 search,
                 candidates,
             )?;
             self.select_neighbors_in_place(
+                graph,
                 candidates,
                 self.config.layer_capacity(current_layer),
                 self.config.select_neighbors_strategy,
@@ -637,24 +816,19 @@ impl HnswIndex {
                 true,
             )?;
 
-            // Selection keeps the nearest candidate first. Use it as the next
-            // layer's entry point if it improves on the running minimum.
             if let Some(&(closest, dist)) = candidates.first()
                 && dist < entry_dist
             {
-                entry = closest;
+                entry_slot = closest;
                 entry_dist = dist;
             }
 
-            // Record forward edges on the new node and queue reverse edges;
-            // every candidate is an existing node at this layer.
-            for (neighbor_id, dist) in candidates.drain(..) {
-                let dist = bf16::from_f32(dist);
-                node_neighbors[current_layer as usize].push((neighbor_id, dist));
+            for (neighbor_slot, _) in candidates.drain(..) {
+                node_neighbors[current_layer as usize].push(neighbor_slot);
                 updates
-                    .entry(neighbor_id)
+                    .entry(neighbor_slot)
                     .or_default()
-                    .push((current_layer, (id, dist)));
+                    .push((current_layer, new_slot));
             }
         }
         Ok(())
@@ -711,43 +885,33 @@ impl HnswIndex {
             incoming, scratch, ..
         } = &mut *writer;
         scratch.reset();
-        let nodes = self.nodes.pin();
-        let Some(node) = nodes.get(&id).cloned() else {
-            return false;
+        let (node, entry_was_removed, replacement_entry) = {
+            let mut graph = self.graph.write();
+            let Some(node) = graph.remove_id(id) else {
+                return false;
+            };
+            let entry_was_removed = self.entry_point.read().0 == id;
+            let replacement = if entry_was_removed {
+                let next = graph
+                    .iter_nodes()
+                    .max_by_key(|n| (n.layer, Reverse(n.id)))
+                    .map(|n| (n.id, n.layer));
+                *self.entry_point.write() = next.unwrap_or((0, 0));
+                next
+            } else {
+                None
+            };
+            (node, entry_was_removed, replacement)
         };
-
-        let entry_was_removed = self.entry_point.read().0 == id;
-        let replacement_entry = if entry_was_removed {
-            // O(N) scan for the live node on the highest layer. Entry-point
-            // deletions are rare, and the scan avoids maintaining a mirror
-            // per-layer tracker that must stay synchronized with `nodes`.
-            nodes
-                .iter()
-                .filter(|(node_id, _)| **node_id != id)
-                .max_by_key(|(_, node)| (node.layer, Reverse(node.id)))
-                .map(|(_, node)| (node.id, node.layer))
-        } else {
-            None
-        };
-        if entry_was_removed {
-            *self.entry_point.write() = replacement_entry.unwrap_or((0, 0));
-        }
-
-        nodes.remove(&id);
+        let removed_slot = node.slot;
 
         self.ids.write().remove(id);
-        // A dirty mark for a node that no longer exists is pointless; record
-        // the tombstone instead so `purge_removed_nodes` can delete the
-        // persisted blob.
         self.dirty_nodes.write().remove(&id);
         let pending_tombstones = {
             let mut removed_nodes = self.removed_nodes.write();
             removed_nodes.insert(id, Tombstone::new(false));
             removed_nodes.len()
         };
-        // Tombstones are only drained by `purge_removed_nodes`; remind the
-        // caller periodically so the set (and the persisted metadata that
-        // snapshots it) cannot grow without bound.
         if pending_tombstones >= Self::REMOVED_NODES_WARN_THRESHOLD
             && pending_tombstones.is_multiple_of(Self::REMOVED_NODES_WARN_THRESHOLD)
         {
@@ -776,28 +940,16 @@ impl HnswIndex {
             }
         });
 
-        // Track incoming references independently of outgoing edges. Pruning
-        // makes the graph asymmetric, so walking node.neighbors is insufficient.
-        let neighbor_ids = {
-            let mut affected = FxHashSet::default();
-            for layer in 0..=node.layer {
-                if let Some(sources) = incoming.remove(&(id, layer)) {
-                    affected.extend(sources);
-                }
-                for &(target, _) in &node.neighbors[layer as usize] {
-                    let key = (target, layer);
-                    if let Some(sources) = incoming.get_mut(&key) {
-                        sources.remove(&id);
-                        if sources.is_empty() {
-                            incoming.remove(&key);
-                        }
-                    }
-                }
+        // Track incoming references independently of outgoing edges.
+        let mut neighbor_slots = FxHashSet::default();
+        incoming.take_sources(removed_slot, node.layer, &mut neighbor_slots);
+        for layer in 0..=node.layer {
+            for &target_slot in &node.neighbors[layer as usize] {
+                incoming.remove(target_slot, layer, removed_slot);
             }
-            affected
-        };
+        }
 
-        // Distance cache shared by the re-link candidates and `select_neighbors`.
+        // Compute pruned/re-linked adjacency lists under shared read lock.
         let ConstructionWorkspace {
             distances: pair_distance_cache,
             selection,
@@ -805,92 +957,98 @@ impl HnswIndex {
             ..
         } = &mut *scratch;
         let mut dirty_nodes = BTreeSet::new();
-        for &neighbor_id in &neighbor_ids {
-            if let Some(n) = nodes.get(&neighbor_id) {
-                let mut updated = false;
-                let mut o = (**n).clone();
-                for layer in 0..=(n.layer as usize) {
-                    let edges = &mut o.neighbors[layer];
-                    let before = edges.len();
-                    edges.retain(|&(target, _)| target != id);
-                    if edges.len() == before {
-                        continue;
-                    }
-                    updated = true;
-
-                    // Fast path: with reconnect_on_delete disabled, deletion
-                    // only prunes the reverse edge (see the config docs for
-                    // the recall trade-off).
-                    if !self.config.reconnect_on_delete {
-                        continue;
-                    }
-
-                    // Re-link: merge the deleted node's other neighbors at
-                    // this layer into this node's candidate set and re-select
-                    // the best available edges.
-                    let Some(peers) = node.neighbors.get(layer) else {
-                        continue;
-                    };
-                    let current_list = &o.neighbors[layer];
-                    selection.seen.clear();
-                    selection
-                        .seen
-                        .extend(current_list.iter().map(|&(cid, _)| cid));
-                    candidates.clear();
-                    for &(cid, _) in current_list {
-                        if let Some(target) = nodes.get(&cid)
-                            && let Ok(distance) = self.node_distance(n, target, pair_distance_cache)
-                        {
-                            candidates.push((cid, distance));
-                        }
-                    }
-                    let existing_len = candidates.len();
-                    for &(peer, _) in peers {
-                        if peer == neighbor_id || peer == id || !selection.seen.insert(peer) {
+        let mut updated_nodes: Vec<GraphNode> = Vec::with_capacity(neighbor_slots.len());
+        {
+            let graph = self.graph.read();
+            for &neighbor_slot in &neighbor_slots {
+                if let Some(n) = graph.get_slot(neighbor_slot) {
+                    let mut updated = false;
+                    let mut o = (**n).clone();
+                    for layer in 0..=(n.layer as usize) {
+                        let edges = &mut o.neighbors[layer];
+                        let before = edges.len();
+                        edges.retain(|&target| target != removed_slot);
+                        if edges.len() == before {
                             continue;
                         }
-                        let Some(peer_node) = nodes.get(&peer) else {
+                        updated = true;
+
+                        if !self.config.reconnect_on_delete {
+                            continue;
+                        }
+
+                        let Some(peers) = node.neighbors.get(layer) else {
                             continue;
                         };
-                        if (peer_node.layer as usize) < layer {
-                            // The peer does not exist at this layer.
-                            continue;
+                        let current_list = &o.neighbors[layer];
+                        selection.seen.clear();
+                        selection.seen.extend(current_list.iter().copied());
+                        candidates.clear();
+                        for &cslot in current_list {
+                            if let Some(target) = graph.get_slot(cslot)
+                                && let Ok(distance) =
+                                    self.node_distance(n, target, pair_distance_cache)
+                            {
+                                candidates.push((cslot, distance));
+                            }
                         }
-                        let Ok(dist) = self.node_distance(n, peer_node, pair_distance_cache) else {
-                            continue;
-                        };
-                        candidates.push((peer, dist));
-                    }
+                        let existing_len = candidates.len();
+                        for &peer_slot in peers {
+                            if peer_slot == neighbor_slot
+                                || peer_slot == removed_slot
+                                || !selection.seen.insert(peer_slot)
+                            {
+                                continue;
+                            }
+                            let Some(peer_node) = graph.get_slot(peer_slot) else {
+                                continue;
+                            };
+                            if (peer_node.layer as usize) < layer {
+                                continue;
+                            }
+                            let Ok(dist) = self.node_distance(n, peer_node, pair_distance_cache)
+                            else {
+                                continue;
+                            };
+                            candidates.push((peer_slot, dist));
+                        }
 
-                    if candidates.len() > existing_len {
-                        let max_conns = self.config.layer_capacity(layer as u8);
-                        if self
-                            .select_neighbors_in_place(
-                                candidates,
-                                max_conns,
-                                self.config.select_neighbors_strategy,
-                                pair_distance_cache,
-                                selection,
-                                false,
-                            )
-                            .is_ok()
-                        {
-                            let layer_list = &mut o.neighbors[layer];
-                            layer_list.clear();
-                            layer_list.extend(
-                                candidates
-                                    .drain(..)
-                                    .map(|(cid, dist)| (cid, bf16::from_f32(dist))),
-                            );
+                        if candidates.len() > existing_len {
+                            let max_conns = self.config.layer_capacity(layer as u8);
+                            if self
+                                .select_neighbors_in_place(
+                                    &graph,
+                                    candidates,
+                                    max_conns,
+                                    self.config.select_neighbors_strategy,
+                                    pair_distance_cache,
+                                    selection,
+                                    false,
+                                )
+                                .is_ok()
+                            {
+                                let layer_list = &mut o.neighbors[layer];
+                                layer_list.clear();
+                                layer_list.extend(candidates.drain(..).map(|(s, _)| s));
+                            }
                         }
                     }
-                }
-                if updated {
-                    o.version += 1;
-                    dirty_nodes.insert(neighbor_id);
-                    self.put_node(incoming, o);
+                    if updated {
+                        o.version += 1;
+                        dirty_nodes.insert(o.id);
+                        updated_nodes.push(o);
+                    }
                 }
             }
+        }
+        {
+            let mut graph = self.graph.write();
+            for o in updated_nodes {
+                self.put_node_locked(&mut graph, incoming, o);
+            }
+            // Safe to recycle the slot only after every incoming edge to it has
+            // been pruned from the live graph table.
+            graph.recycle_slot(removed_slot);
         }
 
         if !dirty_nodes.is_empty() {
@@ -907,10 +1065,10 @@ impl HnswIndex {
         b: &GraphNode,
         cache: &mut PairDistanceCache,
     ) -> Result<f32, HnswError> {
-        let key = if a.id < b.id {
-            (a.id, b.id)
+        let key = if a.slot < b.slot {
+            (a.slot, b.slot)
         } else {
-            (b.id, a.id)
+            (b.slot, a.slot)
         };
         match cache.entry(key) {
             Entry::Occupied(entry) => Ok(*entry.get()),
@@ -927,9 +1085,11 @@ impl HnswIndex {
 
     /// Selects in reusable buffers. Callers hold the structural lock; sorted
     /// layer-search output can bypass sorting, while pruning sorts fresh scores.
+    #[allow(clippy::too_many_arguments)]
     fn select_neighbors_in_place(
         &self,
-        candidates: &mut Vec<Neighbor>,
+        graph: &GraphTable,
+        candidates: &mut Vec<SlotNeighbor>,
         m: usize,
         strategy: SelectNeighborsStrategy,
         distance_cache: &mut PairDistanceCache,
@@ -940,10 +1100,9 @@ impl HnswIndex {
             candidates.clear();
             return Ok(());
         }
-        let nodes = self.nodes.pin();
         scratch.seen.clear();
-        candidates.retain(|(id, distance)| {
-            distance.is_finite() && nodes.contains_key(id) && scratch.seen.insert(*id)
+        candidates.retain(|&(slot, distance)| {
+            distance.is_finite() && graph.get_slot(slot).is_some() && scratch.seen.insert(slot)
         });
         if candidates.len() <= m {
             return Ok(());
@@ -962,17 +1121,14 @@ impl HnswIndex {
             if scratch.selected.len() >= m {
                 break;
             }
-            let Some(node) = nodes.get(&candidate.0) else {
+            let Some(node) = graph.get_slot(candidate.0) else {
                 continue;
             };
             let mut keep = true;
-            for &(selected_id, _) in &scratch.selected {
-                let Some(selected) = nodes.get(&selected_id) else {
+            for &(selected_slot, _) in &scratch.selected {
+                let Some(selected) = graph.get_slot(selected_slot) else {
                     continue;
                 };
-                // Duplicate vectors add no direction. Defer them to backfill
-                // so they cannot fill every slot before a distinct candidate
-                // is considered. This also covers zero vectors and inner product.
                 if node.vector == selected.vector
                     || self.node_distance(node, selected, distance_cache)? < candidate.1
                 {
@@ -997,36 +1153,41 @@ impl HnswIndex {
     #[cfg(test)]
     fn select_neighbors(
         &self,
-        mut candidates: Vec<Neighbor>,
+        candidates: Vec<(u64, f32)>,
         m: usize,
         strategy: SelectNeighborsStrategy,
         cache: &mut PairDistanceCache,
-    ) -> Result<Vec<Neighbor>, HnswError> {
+    ) -> Result<Vec<(u64, f32)>, HnswError> {
+        let graph = self.graph.read();
+        let mut slot_candidates: Vec<SlotNeighbor> = candidates
+            .into_iter()
+            .filter_map(|(id, d)| graph.slot_of(id).map(|s| (s, d)))
+            .collect();
         self.select_neighbors_in_place(
-            &mut candidates,
+            &graph,
+            &mut slot_candidates,
             m,
             strategy,
             cache,
             &mut NeighborScratch::default(),
             false,
         )?;
-        Ok(candidates)
+        Ok(slot_candidates
+            .into_iter()
+            .filter_map(|(s, d)| graph.get_slot(s).map(|n| (n.id, d)))
+            .collect())
     }
 
     /// Repairs the entry point by selecting the live node with the highest layer.
-    ///
     fn repair_entry_point(&self) -> u8 {
-        let nodes = self.nodes.pin();
-        let max_layer = if let Some((_, node)) = nodes
-            .iter()
-            .max_by_key(|(_, node)| (node.layer, Reverse(node.id)))
-        {
-            *self.entry_point.write() = (node.id, node.layer);
-            node.layer
-        } else {
-            *self.entry_point.write() = (0, 0);
-            0
-        };
+        let next_ep = self
+            .graph
+            .read()
+            .iter_nodes()
+            .max_by_key(|node| (node.layer, Reverse(node.id)))
+            .map_or((0, 0), |node| (node.id, node.layer));
+        *self.entry_point.write() = next_ep;
+        let max_layer = next_ep.1;
 
         if log::log_enabled!(log::Level::Debug) {
             let entry_point = self.entry_point.read();
@@ -1100,15 +1261,19 @@ impl HnswIndex {
     }
 
     /// Publishes one immutable node and maintains the exact reverse references.
-    /// `incoming` comes from the held structural lock (or exclusive bootstrap).
-    fn put_node(&self, incoming: &mut IncomingEdges, mut node: GraphNode) {
+    fn put_node_locked(
+        &self,
+        graph: &mut GraphTable,
+        incoming: &mut IncomingEdges,
+        mut node: GraphNode,
+    ) {
         for (layer, neighbors) in node.neighbors.iter_mut().enumerate() {
-            neighbors.sort_unstable_by_key(|edge| edge.0);
-            neighbors.dedup_by_key(|edge| edge.0);
+            neighbors.sort_unstable();
+            neighbors.dedup();
             neighbors.shrink_to(self.config.layer_limit(layer as u8) + 1);
         }
-        let nodes = self.nodes.pin();
-        let previous = nodes.get(&node.id);
+        let source_slot = node.slot;
+        let previous = graph.get_slot(source_slot);
         for layer in 0..node
             .neighbors
             .len()
@@ -1118,48 +1283,38 @@ impl HnswIndex {
                 .and_then(|n| n.neighbors.get(layer))
                 .map_or(&[][..], |n| n.as_slice());
             let new = node.neighbors.get(layer).map_or(&[][..], |n| n.as_slice());
-            let mut old = old.iter().peekable();
-            let mut new = new.iter().peekable();
+            let mut old = old.iter().copied().peekable();
+            let mut new = new.iter().copied().peekable();
             loop {
-                match (old.peek(), new.peek()) {
-                    (Some(a), Some(b)) if a.0 == b.0 => {
+                match (old.peek().copied(), new.peek().copied()) {
+                    (Some(a), Some(b)) if a == b => {
                         old.next();
                         new.next();
                     }
-                    (Some(a), b) if b.is_none_or(|b| a.0 < b.0) => {
-                        let key = (a.0, layer as u8);
-                        if let Some(sources) = incoming.get_mut(&key) {
-                            sources.remove(&node.id);
-                            if sources.is_empty() {
-                                incoming.remove(&key);
-                            }
-                        }
+                    (Some(a), b) if b.is_none_or(|b| a < b) => {
+                        incoming.remove(a, layer as u8, source_slot);
                         old.next();
                     }
                     (_, Some(b)) => {
-                        incoming
-                            .entry((b.0, layer as u8))
-                            .or_default()
-                            .insert(node.id);
+                        incoming.insert(b, layer as u8, source_slot);
                         new.next();
                     }
                     _ => break,
                 }
             }
         }
-        nodes.insert(node.id, Arc::new(node));
+        graph.set_node(Arc::new(node));
     }
 
     fn rebuild_incoming(&mut self) {
         let incoming = &mut self.structural_lock.get_mut().incoming;
         incoming.clear();
-        for (id, node) in self.nodes.pin().iter() {
+        let graph = self.graph.get_mut();
+        for node in graph.iter_nodes() {
+            let source_slot = node.slot;
             for (layer, neighbors) in node.neighbors.iter().enumerate() {
-                for &(target, _) in neighbors {
-                    incoming
-                        .entry((target, layer as u8))
-                        .or_default()
-                        .insert(*id);
+                for &target_slot in neighbors {
+                    incoming.insert(target_slot, layer as u8, source_slot);
                 }
             }
         }

@@ -558,7 +558,9 @@ async fn replay_prefetches_distinct_documents_with_a_bounded_window() {
             .await
             .unwrap();
         let c = db
-            .create_collection(schema(&[("body", Ft::Text)], 1), cc(), async |_| Ok(()))
+            .create_collection(schema(&[("body", Ft::Text)], 1), cc(), async |c| {
+                c.create_btree_index(&["body"]).await
+            })
             .await
             .unwrap();
         for _ in 0..6 {

@@ -148,6 +148,8 @@ impl Store {
             // so the field's structural budget never bounds a transaction.
             let text = serde_json::to_string(&plan)
                 .map_err(|e| KipError::internal_error(e.to_string()))?;
+            let mut commit_guard = self.track_commit_row();
+            commit_guard.mark_inserted();
             let id = self
                 .commit_log()
                 .add_from(&CommitLogRow {
@@ -169,6 +171,7 @@ impl Store {
                 .flush(crate::tx::now_ms())
                 .await
                 .map_err(db_error)?;
+            commit_guard.complete();
             self.find_transaction(&plan.cx.tx_id)
                 .await?
                 .ok_or_else(|| KipError::internal_error("committed journal missing"))
@@ -246,6 +249,7 @@ impl Store {
                 table.remove(id).await.map_err(db_error)?;
                 table.flush(crate::tx::now_ms()).await.map_err(db_error)?;
             }
+            self.clear_commit_recovery();
             Ok(())
         })
     }

@@ -78,6 +78,10 @@ struct Cli {
     #[clap(long, env = "MAX_DATABASES", default_value = "64")]
     max_databases: usize,
 
+    /// Maximum shared object-cache size in bytes per open database (0 disables caching)
+    #[clap(long, env = "CACHE_MAX_BYTES", default_value = "67108864")]
+    cache_max_bytes: u64,
+
     /// Grace period for in-flight RPC drain; a final durable DB close may take longer
     #[clap(long, env = "SHUTDOWN_TIMEOUT_SECS", default_value = "30")]
     shutdown_timeout_secs: u64,
@@ -144,6 +148,10 @@ async fn main() -> Result<(), BoxError> {
             shutdown_timeout: Duration::from_secs(cli.shutdown_timeout_secs.max(1)),
             max_body_size: cli.max_body_size.max(1024),
             max_databases: cli.max_databases.max(1),
+            storage: anda_db::storage::StorageConfig {
+                cache_max_bytes: Some(cli.cache_max_bytes),
+                ..Default::default()
+            },
             ..Default::default()
         },
     )

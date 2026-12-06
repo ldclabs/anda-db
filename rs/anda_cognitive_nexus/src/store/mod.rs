@@ -1,9 +1,9 @@
 //! # The storage layer
 //!
-//! Twelve `anda_db` collections: one per Core element kind (Spec §6.1), plus the
-//! MemorySpace registry, the transaction journal, the Schema Package and Schema
-//! Environment registries, the element version log, protected controls and the
-//! durable commit log. The Governance Control
+//! Thirteen `anda_db` collections: one per Core element kind (Spec §6.1), plus
+//! the MemorySpace registry, the transaction journal, the Schema Package and
+//! Schema Environment registries, the element version log, protected controls,
+//! the durable commit log, and the exposure log. The Governance Control
 //! Plane's eight collections live beside them under
 //! [`governance`](crate::governance::store), in the same database and behind
 //! the same flush — but semantically a different plane, and reachable from no
@@ -64,9 +64,11 @@ use anda_db::{
 use anda_db_schema::{Document, Fv};
 use anda_db_tfs::jieba_tokenizer;
 use anda_kip::{ElementKind, KipError, KipErrorCode};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{db_error, reopen_error, schema_error};
 use crate::id::ElementId;
@@ -98,6 +100,88 @@ pub const CONTROL_RECORDS: &str = "kip_control_records";
 pub const COMMIT_LOG: &str = "kip_commit_log";
 /// The exposure log collection name (Spec §66.8).
 pub const EXPOSURES: &str = "kip_exposures";
+
+/// Maximum number of resolved `(space, version)` Schema Environments kept in
+/// memory per [`Store`].
+const MAX_CACHED_ENVIRONMENTS: usize = 256;
+
+#[derive(Debug, Default)]
+pub(crate) struct EnvironmentCache {
+    entries: FxHashMap<(String, u64), (Arc<SchemaEnvironment>, u64)>,
+    tick: u64,
+}
+
+impl EnvironmentCache {
+    pub(crate) fn get(&mut self, space_id: &str, version: u64) -> Option<Arc<SchemaEnvironment>> {
+        let (_, (env, last_used)) = self
+            .entries
+            .iter_mut()
+            .find(|((space, ver), _)| *ver == version && space == space_id)?;
+        self.tick = self.tick.wrapping_add(1);
+        *last_used = self.tick;
+        Some(Arc::clone(env))
+    }
+
+    pub(crate) fn insert(&mut self, space_id: &str, version: u64, env: Arc<SchemaEnvironment>) {
+        self.tick = self.tick.wrapping_add(1);
+        let stamp = self.tick;
+        let key = (space_id.to_string(), version);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = env;
+            entry.1 = stamp;
+            return;
+        }
+        if self.entries.len() >= MAX_CACHED_ENVIRONMENTS
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (env, stamp));
+    }
+}
+
+/// RAII guard tracking an in-flight durable commit-log row so concurrent
+/// readers in other spaces do not mistake an active commit for a crash.
+pub(crate) struct CommitRowGuard<'a> {
+    store: &'a Store,
+    active: bool,
+    completed: bool,
+}
+
+impl<'a> CommitRowGuard<'a> {
+    pub(crate) fn mark_inserted(&mut self) {
+        if !self.active {
+            self.store.active_commit_rows.fetch_add(1, Ordering::AcqRel);
+            self.active = true;
+        }
+    }
+
+    pub(crate) fn complete(mut self) {
+        self.completed = true;
+        if self.active {
+            self.store.active_commit_rows.fetch_sub(1, Ordering::AcqRel);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for CommitRowGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.store
+                .commit_recovery_needed
+                .store(true, Ordering::Release);
+            if self.active {
+                self.store.active_commit_rows.fetch_sub(1, Ordering::AcqRel);
+                self.active = false;
+            }
+        }
+    }
+}
 
 /// A collection handle that survives poisoning.
 #[derive(Clone, Debug)]
@@ -146,15 +230,16 @@ macro_rules! collections {
             pub(crate) search_scopes: Arc<parking_lot::Mutex<std::collections::VecDeque<(String, Arc<anda_db_tfs::PreparedScope>)>>>,
             pub(crate) search_corpora: Arc<parking_lot::Mutex<std::collections::VecDeque<(String, Arc<crate::meta::inspect::AuthorizedCorpus>)>>>,
             $($field: Slot,)*
-            /// Resolved Schema Environments, keyed by Space and version.
+            /// Resolved Schema Environments, keyed by Space and version (bounded LRU).
             ///
-            /// Safe to keep forever, and that is a property of the data rather than a
-            /// bet: activation only ever mints a *new* version (§20.8), and an installed
-            /// package is immutable by reference (§20.4). So one `(space, version)`
-            /// resolves to one environment for the life of the database. Without this,
-            /// every KQL, KML and META command re-read every installed artifact and
-            /// re-parsed it — tens of KB of JSON before the command looked at any data.
-            environments: Arc<parking_lot::RwLock<BTreeMap<(String, u64), SchemaEnvironment>>>,
+            /// Activation only ever mints a *new* version (§20.8), and an installed
+            /// package is immutable by reference (§20.4), so a `(space, version)`
+            /// entry is immutable once resolved and shared via `Arc`.
+            environments: Arc<parking_lot::Mutex<EnvironmentCache>>,
+            /// Number of `commit_log` rows owned by currently active writers.
+            active_commit_rows: Arc<AtomicUsize>,
+            /// Set if a writer aborted/dropped mid-commit so recovery runs next.
+            commit_recovery_needed: Arc<AtomicBool>,
         }
 
         impl Store {
@@ -162,18 +247,22 @@ macro_rules! collections {
             pub fn open(db: Arc<AndaDB>) -> impl Future<Output = Result<Self, KipError>> + Send {
                 Box::pin(async move {
                     $(
-                        let $field = Slot::new(
-                            db.open_or_create_collection(
-                                versioned(<$row>::schema().map_err(schema_error)?, $name),
-                                collection_config($name, $description),
-                                $init,
-                            )
-                            .await
-                            .map_err(db_error)?,
-                        );
+                        let $field = {
+                            let db = db.clone();
+                            let schema = versioned(<$row>::schema().map_err(schema_error)?, $name);
+                            let config = collection_config($name, $description);
+                            Box::pin(async move {
+                                db.open_or_create_collection(schema, config, $init)
+                                    .await
+                                    .map(Slot::new)
+                                    .map_err(db_error)
+                            })
+                        };
                     )*
-                    let governance =
-                        crate::governance::store::GovernanceStore::open(db.clone()).await?;
+                    let governance_fut = Box::pin(
+                        crate::governance::store::GovernanceStore::open(db.clone()),
+                    );
+                    let ($($field,)* governance) = futures::try_join!($($field,)* governance_fut)?;
                     let opened = Self {
                         db,
                         governance,
@@ -183,8 +272,13 @@ macro_rules! collections {
                         search_scopes: Arc::new(parking_lot::Mutex::new(Default::default())),
                         search_corpora: Arc::new(parking_lot::Mutex::new(Default::default())),
                         $($field,)*
-                        environments: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+                        environments: Arc::new(parking_lot::Mutex::new(EnvironmentCache::default())),
+                        active_commit_rows: Arc::new(AtomicUsize::new(0)),
+                        commit_recovery_needed: Arc::new(AtomicBool::new(false)),
                     };
+                    if !opened.commit_log().is_empty() {
+                        opened.commit_recovery_needed.store(true, Ordering::Release);
+                    }
                     opened.attach_control_notifications();
                     Ok(opened)
                 })
@@ -200,9 +294,36 @@ macro_rules! collections {
                 Box::pin(async move {
                     self.search_scopes.lock().clear();
                     self.search_corpora.lock().clear();
-                    $(self.$field.set(self.reload($name, $init).await?);)*
-                    self.governance.reopen().await
+                    $(
+                        let $field = Box::pin(self.reload($name, $init));
+                    )*
+                    let governance_fut = Box::pin(self.governance.reopen());
+                    let ($($field,)* ()) = futures::try_join!($($field,)* governance_fut)?;
+                    $(self.$field.set($field);)*
+                    Ok(())
                 })
+            }
+
+            pub(crate) fn track_commit_row(&self) -> CommitRowGuard<'_> {
+                CommitRowGuard {
+                    store: self,
+                    active: false,
+                    completed: false,
+                }
+            }
+
+            pub(crate) fn has_pending_commit_recovery(&self) -> bool {
+                if self.commit_recovery_needed.load(Ordering::Acquire) {
+                    return true;
+                }
+                let active = self.active_commit_rows.load(Ordering::Acquire);
+                self.commit_log().len() > active
+            }
+
+            pub(crate) fn clear_commit_recovery(&self) {
+                if self.commit_log().is_empty() {
+                    self.commit_recovery_needed.store(false, Ordering::Release);
+                }
             }
 
             /// Every collection handle, for the passes that touch all of them.

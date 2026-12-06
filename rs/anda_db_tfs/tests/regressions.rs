@@ -197,17 +197,20 @@ fn buffered_failure_preserves_dirty_state_and_can_retry() {
     assert_eq!(loaded.len(), 1);
 }
 
+const TWO_BUCKET_ALPHA: &str = "alpha________________________________";
+const TWO_BUCKET_BETA: &str = "beta_________________________________";
+
 fn two_buckets() -> Store {
     let index = BM25Index::new(
         "partial".into(),
         RawTokenizer::default(),
         Some(BM25Config {
-            bucket_overload_size: 1,
+            bucket_overload_size: BM25Config::MIN_BUCKET_OVERLOAD_SIZE,
             ..Default::default()
         }),
     );
-    index.insert(1, "alpha", 0).unwrap();
-    index.insert(2, "beta", 0).unwrap();
+    index.insert(1, TWO_BUCKET_ALPHA, 0).unwrap();
+    index.insert(2, TWO_BUCKET_BETA, 0).unwrap();
     let mut store = Store::default();
     save(&index, &mut store);
     assert_eq!(store.buckets.len(), 2);
@@ -232,7 +235,7 @@ fn partial_load_is_read_only_and_can_be_completed() {
     assert!(!partial.is_fully_loaded());
     let before = partial.metadata().buckets;
     assert!(partial.insert(9, "new", 0).is_err());
-    assert!(!partial.remove(1, "alpha", 0));
+    assert!(!partial.remove(1, TWO_BUCKET_ALPHA, 0));
     assert_eq!(partial.purge_ids(&BTreeSet::from([1]), 0), 0);
     assert_eq!(partial.compact_buckets(), (2, 2));
     assert!(
@@ -254,8 +257,8 @@ fn partial_load_is_read_only_and_can_be_completed() {
     .unwrap();
     assert!(partial.is_fully_loaded());
     assert_eq!(partial.len(), 2);
-    assert_eq!(partial.search("alpha", 10, None).len(), 1);
-    assert_eq!(partial.search("beta", 10, None).len(), 1);
+    assert_eq!(partial.search(TWO_BUCKET_ALPHA, 10, None).len(), 1);
+    assert_eq!(partial.search(TWO_BUCKET_BETA, 10, None).len(), 1);
 }
 
 #[test]
@@ -305,7 +308,7 @@ fn failed_load_can_resume_without_losing_already_loaded_lengths() {
     .unwrap();
     assert!(index.is_fully_loaded());
     assert_eq!(index.len(), 2);
-    assert_eq!(index.search("alpha", 10, None).len(), 1);
+    assert_eq!(index.search(TWO_BUCKET_ALPHA, 10, None).len(), 1);
     assert_eq!(index.stats().avg_doc_tokens, 1.0);
 }
 

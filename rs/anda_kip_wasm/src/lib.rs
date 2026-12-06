@@ -17,41 +17,59 @@
 //! ABI stable across wasm-bindgen versions and makes the payload trivially
 //! inspectable when the two parsers disagree.
 
-use anda_kip::{CommandType, ErrorObject, KipError, KipErrorCode, parse_kip};
+use anda_kip::{Command, CommandType, ErrorObject, KipError, KipErrorCode, parse_kip};
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 /// Semantic version of this grammar, reported so a differential run can say
 /// which revision it compared against.
 const PARSER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Serialize)]
+struct OkEnvelope<'a> {
+    ok: &'a Command,
+}
+
+#[derive(Serialize)]
+struct ErrEnvelope {
+    error: ErrorObject,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ParseEnvelope {
+    Ok { ok: Command },
+    Err { error: ErrorObject },
+}
+
+#[derive(Serialize)]
+struct ErrorCatalogEntry {
+    code: &'static str,
+    name: &'static str,
+    category: &'static str,
+    retry: &'static str,
+    hint: &'static str,
+}
+
 /// Renders a `KipError` as the same JSON envelope the engine puts on the wire
 /// (§86.1), so a parse failure and an execution failure are indistinguishable
 /// to the client.
-///
-/// Every member matters downstream: `hint` is the spec's agent-facing recovery
-/// instruction and is what makes KIP errors self-correcting, and `retry` is
-/// what lets a client's recovery policy switch on the outcome instead of
-/// reading prose — `outcome_lookup_required` in particular must never be
-/// flattened into "it failed".
 fn error_json(err: &KipError) -> String {
-    serde_json::json!({ "error": ErrorObject::from(err.clone()) }).to_string()
+    serde_json::to_string(&ErrEnvelope {
+        error: ErrorObject::from(err.clone()),
+    })
+    .unwrap_or_else(|_| r#"{"error":{"code":"KIP_1001","name":"INVALID_SYNTAX","message":"failed to serialize error","hint":""}}"#.to_string())
 }
 
 /// Parses a KIP command (KQL, KML or META) into its AST.
 ///
 /// Returns a JSON string of either `{"ok": <Command>}` or
-/// `{"error": {code, name, message, hint}}`. A `Result`-shaped envelope is
-/// used instead of a thrown exception because wasm-bindgen's error path
-/// stringifies through JS, which would lose the structured code/name/hint
-/// that the whole KIP error contract rests on.
+/// `{"error": {code, name, message, hint}}`.
 #[wasm_bindgen]
 pub fn parse(input: &str) -> String {
     match parse_kip(input) {
-        Ok(command) => match serde_json::to_string(&serde_json::json!({ "ok": command })) {
+        Ok(command) => match serde_json::to_string(&OkEnvelope { ok: &command }) {
             Ok(json) => json,
-            // The AST is `Serialize` by construction, so this is unreachable
-            // in practice; report it as a parse failure rather than panicking
-            // inside a Worker, where a panic aborts the whole isolate.
             Err(err) => error_json(&KipError::invalid_syntax(format!(
                 "failed to serialize the parsed AST: {err}"
             ))),
@@ -61,14 +79,6 @@ pub fn parse(input: &str) -> String {
 }
 
 /// Parses a batch of commands in one call.
-///
-/// Parse several independent command strings in one JS/WASM call.
-///
-/// Input is a JSON array of strings; output is a JSON array of the same
-/// envelopes [`parse`] returns, positionally aligned with the input. A
-/// payload that does not decode as an array of strings yields a one-element
-/// array carrying the decode error, so the output is an array in every case
-/// and a consumer's `.map` never explodes on a bare object.
 #[wasm_bindgen]
 pub fn parse_batch(inputs_json: &str) -> String {
     let inputs: Vec<String> = match serde_json::from_str(inputs_json) {
@@ -81,15 +91,22 @@ pub fn parse_batch(inputs_json: &str) -> String {
         }
     };
 
-    let results: Vec<serde_json::Value> = inputs
+    let results: Vec<ParseEnvelope> = inputs
         .iter()
         .map(|input| match parse_kip(input) {
-            Ok(command) => serde_json::json!({ "ok": command }),
-            Err(err) => serde_json::json!({ "error": ErrorObject::from(err) }),
+            Ok(command) => ParseEnvelope::Ok { ok: command },
+            Err(err) => ParseEnvelope::Err {
+                error: ErrorObject::from(err),
+            },
         })
         .collect();
 
-    serde_json::Value::Array(results).to_string()
+    serde_json::to_string(&results).unwrap_or_else(|err| {
+        let envelope = error_json(&KipError::invalid_syntax(format!(
+            "failed to serialize batch ASTs: {err}"
+        )));
+        format!("[{envelope}]")
+    })
 }
 
 /// Returns the grammar version this module was built from.
@@ -99,32 +116,19 @@ pub fn parser_version() -> String {
 }
 
 /// Dumps the complete KIP error taxonomy as JSON.
-///
-/// `scripts/codegen-errors.mjs` turns this into `src/errors.generated.ts` so
-/// the TypeScript engine cannot drift from the Rust definitions. Transcribing
-/// the registry's codes, categories, retry classes and agent-facing hints by
-/// hand is exactly the kind of task that looks done and is subtly wrong — a
-/// wrong `hint` degrades the agent's self-correction loop silently, and a wrong
-/// `retry` class turns a lost write into a duplicated one, neither with a test
-/// to catch it.
-///
-/// The registry is enumerated from [`KipErrorCode::ALL`], so a code added to
-/// `anda_kip` appears here without anyone remembering to add it.
 #[wasm_bindgen]
 pub fn error_catalog() -> String {
-    let entries: Vec<serde_json::Value> = KipErrorCode::ALL
+    let entries: Vec<ErrorCatalogEntry> = KipErrorCode::ALL
         .iter()
-        .map(|code| {
-            serde_json::json!({
-                "code": code.name(),
-                "name": code.name(),
-                "category": code.category().as_str(),
-                "retry": code.retry_class().as_str(),
-                "hint": code.hint(),
-            })
+        .map(|code| ErrorCatalogEntry {
+            code: code.name(),
+            name: code.name(),
+            category: code.category().as_str(),
+            retry: code.retry_class().as_str(),
+            hint: code.hint(),
         })
         .collect();
-    serde_json::Value::Array(entries).to_string()
+    serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Returns the parsed command's family, or a JSON error envelope on failure.

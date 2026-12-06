@@ -3334,7 +3334,7 @@ async fn test_flush_skips_posting_listed_by_a_non_owning_bucket() {
         .get_mut(&1)
         .unwrap()
         .fields
-        .insert(apple.clone());
+        .insert(SharedKey::new(apple.clone()));
 
     flush_to(&index, &mut store, now_ms()).await;
     assert!(!index.has_dirty_buckets());

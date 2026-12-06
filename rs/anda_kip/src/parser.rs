@@ -74,19 +74,57 @@ pub const MAX_KIP_BATCH_COMMANDS: usize = 256;
 /// assert!(matches!(meta, Command::Meta(_)));
 /// ```
 pub fn parse_kip(input: &str) -> Result<Command, KipError> {
-    let command = parse_with(
-        input,
-        context(
-            "a KIP command: FIND (KQL), a mutation (KML), or DESCRIBE/LIST/SEARCH/… (META)",
-            alt((
-                map(kql::parse_kql_query, Command::Kql),
-                map(kml::parse_kml_statement, Command::Kml),
-                map(meta::parse_meta_command, Command::Meta),
-            )),
-        ),
-    )?;
+    // Fast-path keyword dispatch avoids allocating failed `VerboseError`
+    // traces for the other two surfaces on valid KML/META commands; any error
+    // falls through to the full `alt` so diagnostic output stays identical.
+    validate_parser_budget(input)?;
+    let trimmed = json::peek_after_ws(input);
+    let fast = if starts_with_keyword_ci(trimmed, "FIND") {
+        all_consuming(json::ws(map(kql::parse_kql_query, Command::Kql))).parse(input)
+    } else if starts_with_meta_keyword_ci(trimmed) {
+        all_consuming(json::ws(map(meta::parse_meta_command, Command::Meta))).parse(input)
+    } else {
+        all_consuming(json::ws(map(kml::parse_kml_statement, Command::Kml))).parse(input)
+    };
+    let command = match fast {
+        Ok((_, cmd)) => cmd,
+        Err(_) => {
+            let (_, cmd) = all_consuming(json::ws(context(
+                "a KIP command: FIND (KQL), a mutation (KML), or DESCRIBE/LIST/SEARCH/… (META)",
+                alt((
+                    map(kql::parse_kql_query, Command::Kql),
+                    map(kml::parse_kml_statement, Command::Kml),
+                    map(meta::parse_meta_command, Command::Meta),
+                )),
+            )))
+            .parse(input)
+            .map_err(|err| format_nom_error(input, err))?;
+            cmd
+        }
+    };
     validate_shape(&command)?;
     Ok(command)
+}
+
+fn starts_with_keyword_ci(input: &str, keyword: &str) -> bool {
+    let bytes = input.as_bytes();
+    let kw = keyword.as_bytes();
+    if bytes.len() < kw.len() || !bytes[..kw.len()].eq_ignore_ascii_case(kw) {
+        return false;
+    }
+    bytes
+        .get(kw.len())
+        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+}
+
+fn starts_with_meta_keyword_ci(input: &str) -> bool {
+    const META_KEYWORDS: &[&str] = &[
+        "DESCRIBE", "LIST", "SEARCH", "VERIFY", "VALIDATE", "PREVIEW", "HISTORY", "CHANGES",
+        "EXPORT",
+    ];
+    META_KEYWORDS
+        .iter()
+        .any(|kw| starts_with_keyword_ci(input, kw))
 }
 
 /// Re-runs every schema-independent rule the grammar enforces while parsing.
@@ -135,16 +173,347 @@ pub(crate) fn validate_shape(command: &Command) -> Result<(), KipError> {
     }
 }
 
-/// Holds a transported tree's numbers to the portable profile (§9.3).
-///
-/// Text never needs this — the lexer admits only portable numbers — but a tree
-/// decoded from JSON by an ordinary deserializer can carry any `f64` or `u64`.
-/// It is the one check that needs the tree as JSON, so it serializes once.
+/// Holds a transported tree's numbers to the portable profile (§9.3) and
+/// enforces the JSON nesting depth ceiling (128) via a zero-allocation `serde`
+/// walk, avoiding constructing an intermediate `serde_json::Value` DOM tree.
 pub(crate) fn validate_ast_numbers(command: &Command) -> Result<(), KipError> {
-    crate::validate_json(
-        &serde_json::to_value(command)
-            .map_err(|e| KipError::invalid_request_envelope(e.to_string()))?,
-    )
+    use serde::Serialize;
+    command
+        .serialize(AstNumberCheck { depth: 0 })
+        .map_err(|err| err.0)
+}
+
+#[derive(Debug)]
+struct AstCheckError(KipError);
+
+impl std::fmt::Display for AstCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for AstCheckError {}
+
+impl serde::ser::Error for AstCheckError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(KipError::invalid_request_envelope(msg.to_string()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AstNumberCheck {
+    depth: usize,
+}
+
+impl AstNumberCheck {
+    #[inline]
+    fn check_depth(depth: usize) -> Result<(), AstCheckError> {
+        if depth > 128 {
+            return Err(AstCheckError(KipError::resource_exhausted(
+                "JSON nesting exceeds 128",
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn bad_number() -> AstCheckError {
+        AstCheckError(KipError::invalid_request_envelope(
+            "KIP numbers must be finite binary64 with safe integral values",
+        ))
+    }
+
+    #[inline]
+    fn check_f64(value: f64) -> Result<(), AstCheckError> {
+        if value.is_finite()
+            && (value.fract() != 0.0 || value.abs() <= crate::MAX_SAFE_INTEGER as f64)
+        {
+            Ok(())
+        } else {
+            Err(Self::bad_number())
+        }
+    }
+}
+
+impl serde::Serializer for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    type SerializeSeq = Self;
+    type SerializeTuple = Self;
+    type SerializeTupleStruct = Self;
+    type SerializeTupleVariant = Self;
+    type SerializeMap = Self;
+    type SerializeStruct = Self;
+    type SerializeStructVariant = Self;
+
+    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_i64(self, v: i64) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        if v.unsigned_abs() > crate::MAX_SAFE_INTEGER {
+            Err(Self::bad_number())
+        } else {
+            Ok(())
+        }
+    }
+    fn serialize_i128(self, v: i128) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        if v.unsigned_abs() > crate::MAX_SAFE_INTEGER as u128 {
+            Err(Self::bad_number())
+        } else {
+            Ok(())
+        }
+    }
+    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_u64(self, v: u64) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        if v > crate::MAX_SAFE_INTEGER {
+            Err(Self::bad_number())
+        } else {
+            Ok(())
+        }
+    }
+    fn serialize_u128(self, v: u128) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        if v > crate::MAX_SAFE_INTEGER as u128 {
+            Err(Self::bad_number())
+        } else {
+            Ok(())
+        }
+    }
+    fn serialize_f32(self, v: f32) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        Self::check_f64(f64::from(v))
+    }
+    fn serialize_f64(self, v: f64) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        Self::check_f64(v)
+    }
+    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_none(self) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_unit(self) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+    ) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)
+    }
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(self)
+    }
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        Self::check_depth(self.depth)?;
+        value.serialize(Self {
+            depth: self.depth + 1,
+        })
+    }
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Ok(Self {
+            depth: self.depth + 1,
+        })
+    }
+    fn serialize_tuple(self, _: usize) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Ok(Self {
+            depth: self.depth + 1,
+        })
+    }
+    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Ok(Self {
+            depth: self.depth + 1,
+        })
+    }
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Self::check_depth(self.depth + 1)?;
+        Ok(Self {
+            depth: self.depth + 2,
+        })
+    }
+    fn serialize_map(self, _: Option<usize>) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Ok(Self {
+            depth: self.depth + 1,
+        })
+    }
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Ok(Self {
+            depth: self.depth + 1,
+        })
+    }
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self, Self::Error> {
+        Self::check_depth(self.depth)?;
+        Self::check_depth(self.depth + 1)?;
+        Ok(Self {
+            depth: self.depth + 2,
+        })
+    }
+}
+
+impl serde::ser::SerializeSeq for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTuple for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeMap for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+        key.serialize(*self)
+    }
+    fn serialize_value<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStruct for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl serde::ser::SerializeStructVariant for AstNumberCheck {
+    type Ok = ();
+    type Error = AstCheckError;
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        value.serialize(*self)
+    }
+    fn end(self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 /// Every schema-independent rule a KQL query must satisfy.
@@ -273,21 +642,19 @@ fn validate_parser_budget(input: &str) -> Result<(), KipError> {
         )));
     }
 
-    let mut stack = Vec::new();
+    // All tracked delimiters are ASCII (< 0x80), which never appear inside
+    // multi-byte UTF-8 sequences, so scanning raw bytes with a fixed stack
+    // array avoids UTF-8 decoding and heap allocation on every parse.
+    let mut stack = [0u8; MAX_KIP_NESTING_DEPTH];
+    let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    // Comments and strings must be delimited exactly as the real parser
-    // delimits them, or this scan desynchronizes from it and the guard stops
-    // guarding. A single `"` inside a comment would latch `in_string` for the
-    // rest of the input; so would running past the end of a string the lexer
-    // has already closed. Either way every bracket after it goes uncounted and
-    // the depth ceiling silently stops existing.
     let mut in_line_comment = false;
     let mut prev_slash = false;
 
-    for ch in input.chars() {
+    for &b in input.as_bytes() {
         if in_line_comment {
-            if ch == '\n' {
+            if b == b'\n' {
                 in_line_comment = false;
             }
             continue;
@@ -295,13 +662,7 @@ fn validate_parser_budget(input: &str) -> Result<(), KipError> {
 
         if in_string {
             prev_slash = false;
-            // A newline ends the string here whether or not a backslash
-            // precedes it, because `character()` admits neither: it refuses
-            // every char below U+0020, and `\n` is not among the escapes it
-            // accepts. An unterminated string is a syntax error, and the scan
-            // must go on counting brackets so that it is *this* guard that
-            // rejects `"` + newline + a thousand `[`.
-            if ch == '\n' {
+            if b == b'\n' {
                 in_string = false;
                 escaped = false;
                 continue;
@@ -310,15 +671,15 @@ fn validate_parser_budget(input: &str) -> Result<(), KipError> {
                 escaped = false;
                 continue;
             }
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_string = false,
+            match b {
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
                 _ => {}
             }
             continue;
         }
 
-        if ch == '/' {
+        if b == b'/' {
             if prev_slash {
                 in_line_comment = true;
                 prev_slash = false;
@@ -329,30 +690,27 @@ fn validate_parser_budget(input: &str) -> Result<(), KipError> {
         }
         prev_slash = false;
 
-        match ch {
-            '"' => in_string = true,
-            '(' | '[' | '{' => {
-                stack.push(ch);
-                if stack.len() > MAX_KIP_NESTING_DEPTH {
+        match b {
+            b'"' => in_string = true,
+            b'(' | b'[' | b'{' => {
+                if depth >= MAX_KIP_NESTING_DEPTH {
                     return Err(KipError::resource_exhausted(format!(
                         "KIP input nesting exceeds maximum {MAX_KIP_NESTING_DEPTH}"
                     )));
                 }
+                stack[depth] = b;
+                depth += 1;
             }
-            ')' => {
-                if matches!(stack.last(), Some('(')) {
-                    stack.pop();
+            b')' => {
+                if depth > 0 && stack[depth - 1] == b'(' {
+                    depth -= 1;
                 }
             }
-            ']' => {
-                if matches!(stack.last(), Some('[')) {
-                    stack.pop();
-                }
+            b']' if depth > 0 && stack[depth - 1] == b'[' => {
+                depth -= 1;
             }
-            '}' => {
-                if matches!(stack.last(), Some('{')) {
-                    stack.pop();
-                }
+            b'}' if depth > 0 && stack[depth - 1] == b'{' => {
+                depth -= 1;
             }
             _ => {}
         }

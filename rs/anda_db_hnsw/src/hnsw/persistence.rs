@@ -32,6 +32,10 @@ struct FlushSnapshot {
     entry_point: (u64, u8),
     dirty_ids: Vec<u64>,
     nodes: Vec<Arc<GraphNode>>,
+    /// Immutable neighbor node references captured under `structural_lock` so
+    /// `(target_id, bf16)` wire edges can be computed outside the lock without
+    /// racing concurrent deletes or slot recycling.
+    neighbor_refs: FxHashMap<u32, Arc<GraphNode>>,
     ids: Treemap,
     removed: BTreeMap<u64, Tombstone>,
 }
@@ -124,13 +128,12 @@ impl HnswIndex {
                         }
                     })?;
                 Self::validate_loaded_node(name, config, id, &saved)?;
-                let generation = saved.generation;
-                Ok((id, Some((saved.into_graph(), generation))))
+                Ok((id, Some(saved)))
             })
             .buffer_unordered(Self::LOAD_NODES_CONCURRENCY);
         while let Some((id, node)) = stream.try_next().await? {
             if let Some(node) = node {
-                loaded.insert(id, (Arc::new(node.0), node.1));
+                loaded.insert(id, node);
             } else {
                 missing += 1;
             }
@@ -141,34 +144,31 @@ impl HnswIndex {
         let saved_version = metadata.stats.version;
         let max_generation = loaded
             .values()
-            .map(|(_, generation)| *generation)
+            .map(|node| node.generation)
             .max()
             .unwrap_or(0)
             .max(saved_version);
-        let mixed = loaded
-            .values()
-            .any(|(_, generation)| *generation > saved_version);
+        let mixed = loaded.values().any(|node| node.generation > saved_version);
         let rebuild_safe = mixed
-            && loaded.values().all(|(node, _)| {
+            && loaded.values().all(|node| {
                 self.config
                     .distance_metric
                     .validate_stored(&node.vector, &self.name)
                     .is_ok()
             });
-        let layers: FxHashMap<_, _> = loaded.iter().map(|(&id, (n, _))| (id, n.layer)).collect();
+        let layers: FxHashMap<_, _> = loaded.iter().map(|(&id, n)| (id, n.layer)).collect();
         let repair_distances = mixed && !rebuild_safe;
-        let vectors: FxHashMap<_, _> = if repair_distances || loaded.values().any(|(_, g)| *g == 0)
-        {
-            loaded
-                .iter()
-                .map(|(&id, (node, _))| (id, node.vector.clone()))
-                .collect()
-        } else {
-            FxHashMap::default()
-        };
+        let vectors: FxHashMap<_, _> =
+            if repair_distances || loaded.values().any(|n| n.generation == 0) {
+                loaded
+                    .iter()
+                    .map(|(&id, node)| (id, node.vector.clone()))
+                    .collect()
+            } else {
+                FxHashMap::default()
+            };
         let mut repaired = BTreeSet::new();
-        for (&id, (node, generation)) in &mut loaded {
-            let node = Arc::make_mut(node);
+        for (&id, node) in &mut loaded {
             let mut changed = false;
             for (layer, edges) in node.neighbors.iter_mut().enumerate() {
                 let old_len = edges.len();
@@ -182,7 +182,7 @@ impl HnswIndex {
             // Old snapshots may contain stale distances after ID reuse. A
             // mixed image containing a legacy-range vector cannot safely use
             // normal insertion to rebuild, so repair all of its edges here.
-            if *generation == 0 || repair_distances {
+            if node.generation == 0 || repair_distances {
                 for edges in &mut node.neighbors {
                     edges.retain_mut(|(target, distance)| {
                         let Ok(fresh) = self
@@ -205,67 +205,90 @@ impl HnswIndex {
                 repaired.insert(id);
             }
         }
+        drop(vectors);
 
         let mut replacement = Self::new_with_config(self.name.clone(), self.config.clone());
-        let mut live = Treemap::new();
-        for (&id, (node, _)) in &loaded {
-            live.add(id);
-            replacement.nodes.pin().insert(id, node.clone());
-        }
-        *replacement.ids.get_mut() = live;
-        *replacement.entry_point.get_mut() = *self.entry_point.read();
-        let old_entry = *replacement.entry_point.read();
-        let actual_max = loaded
-            .values()
-            .map(|(node, _)| node.layer)
-            .max()
-            .unwrap_or(0);
+        let mut rebuilt = mixed && rebuild_safe;
+        let old_entry = *self.entry_point.read();
+        let actual_max = loaded.values().map(|node| node.layer).max().unwrap_or(0);
         let entry_valid = loaded
             .get(&old_entry.0)
-            .is_some_and(|(node, _)| node.layer == old_entry.1 && node.layer == actual_max);
-        if !entry_valid {
-            replacement.repair_entry_point();
-        }
-        let entry_changed = old_entry != *replacement.entry_point.read();
-        // A coherent image can legitimately be disconnected after cheap
-        // deletion or approximate pruning. Preserve both modern and legacy
-        // graphs on round-trip; only a node generation newer than metadata is
-        // proof of an interrupted flush. Rebuild when every vector satisfies
-        // current insertion bounds; otherwise the edge pass above provides a
-        // compatible in-place repair for historical large finite vectors.
-        let mut rebuilt = mixed && rebuild_safe;
+            .is_some_and(|node| node.layer == old_entry.1 && node.layer == actual_max);
 
         if rebuilt && !loaded.is_empty() {
             replacement = Self::try_new_seeded(self.name.clone(), Some(self.config.clone()), 0)?;
-            for (&id, (node, _)) in &loaded {
-                replacement.insert(id, node.vector.to_vec(), metadata.stats.last_inserted)?;
+            let mut old_versions = Vec::with_capacity(loaded.len());
+            for (id, saved) in loaded {
+                old_versions.push((id, saved.version));
+                replacement.insert(id, saved.vector, metadata.stats.last_inserted)?;
+                repaired.insert(id);
             }
-            // Approximate pruning can isolate duplicate-vector nodes. A single
-            // reserved ring edge per node provides reachability after recovery.
             if !replacement.base_reachable() {
                 replacement.add_recovery_ring()?;
             }
-            let nodes = replacement.nodes.pin();
-            for (&id, (old, _)) in &loaded {
-                if let Some(node) = nodes.get(&id) {
-                    let mut node = (**node).clone();
-                    node.version = old.version.saturating_add(1);
-                    nodes.insert(id, Arc::new(node));
+            {
+                let graph = replacement.graph.get_mut();
+                for (id, old_version) in old_versions {
+                    if let Some(node) = graph.get_by_id(id) {
+                        let mut updated = (**node).clone();
+                        updated.version = old_version.saturating_add(1);
+                        graph.set_node(Arc::new(updated));
+                    }
                 }
             }
-            repaired.extend(loaded.keys().copied());
-        } else if loaded.is_empty() {
-            rebuilt = mixed;
+        } else {
+            if loaded.is_empty() {
+                rebuilt = mixed;
+            }
+            let mut live = Treemap::new();
+            let mut id_to_slot: FxHashMap<u64, u32> =
+                FxHashMap::with_capacity_and_hasher(loaded.len(), Default::default());
+            for (idx, &id) in loaded.keys().enumerate() {
+                let slot = u32::try_from(idx)
+                    .map_err(|_| self.operation_error("HNSW index exceeds 2^32 nodes"))?;
+                id_to_slot.insert(id, slot);
+                live.add(id);
+            }
+            {
+                let graph = replacement.graph.get_mut();
+                for (id, saved) in loaded {
+                    let slot = id_to_slot[&id];
+                    let neighbors: Vec<Vec<u32>> = saved
+                        .neighbors
+                        .into_iter()
+                        .map(|edges| {
+                            let mut slots: Vec<u32> = edges
+                                .into_iter()
+                                .filter_map(|(target, _)| id_to_slot.get(&target).copied())
+                                .collect();
+                            slots.sort_unstable();
+                            slots.dedup();
+                            slots.shrink_to_fit();
+                            slots
+                        })
+                        .collect();
+                    let mut node = GraphNode::new(id, slot, saved.layer, saved.vector, neighbors);
+                    node.version = saved.version;
+                    graph.set_node(Arc::new(node));
+                }
+            }
+            *replacement.ids.get_mut() = live;
+            *replacement.entry_point.get_mut() = old_entry;
+            if !entry_valid {
+                replacement.repair_entry_point();
+            }
         }
+        let entry_changed = old_entry != *replacement.entry_point.read();
         replacement.rebuild_incoming();
         let max_layer = replacement.entry_point.read().1;
+        let loaded_len = replacement.graph.get_mut().len() as u64;
         let changed = rebuilt
             || mixed
             || missing > 0
             || !repaired.is_empty()
             || entry_changed
             || metadata.stats.max_layer != max_layer
-            || metadata.stats.num_elements != loaded.len() as u64;
+            || metadata.stats.num_elements != loaded_len;
         if changed {
             metadata.stats.version = max_generation
                 .checked_add(1)
@@ -284,13 +307,16 @@ impl HnswIndex {
             .full_saved_version
             .store(saved_version, Ordering::Relaxed);
         *replacement.dirty_nodes.get_mut() = repaired;
-        *replacement.removed_nodes.get_mut() = self
+        let live_graph = replacement.graph.read();
+        let kept_removed = self
             .removed_nodes
             .read()
             .iter()
-            .filter(|(id, _)| !loaded.contains_key(id))
+            .filter(|(id, _)| !live_graph.contains_id(**id))
             .map(|(&id, t)| (id, t.clone()))
             .collect();
+        drop(live_graph);
+        *replacement.removed_nodes.get_mut() = kept_removed;
         if replacement.removed_nodes.read().len() != self.removed_nodes.read().len() && !changed {
             replacement.update_metadata(|m| m.stats.version = m.stats.version.saturating_add(1));
         }
@@ -356,20 +382,24 @@ impl HnswIndex {
     }
 
     fn base_reachable(&self) -> bool {
-        if self.is_empty() {
+        let entry_id = self.entry_point.read().0;
+        let graph = self.graph.read();
+        if graph.is_empty() {
             return true;
         }
-        let nodes = self.nodes.pin();
+        let Some(start) = graph.slot_of(entry_id) else {
+            return false;
+        };
         let mut seen = FxHashSet::default();
-        let mut pending = vec![self.entry_point.read().0];
-        while let Some(id) = pending.pop() {
-            if seen.insert(id)
-                && let Some(node) = nodes.get(&id)
+        let mut pending = vec![start];
+        while let Some(slot) = pending.pop() {
+            if seen.insert(slot)
+                && let Some(node) = graph.get_slot(slot)
             {
-                pending.extend(node.neighbors[0].iter().map(|&(id, _)| id));
+                pending.extend(node.neighbors[0].iter().copied());
             }
         }
-        seen.len() == nodes.len()
+        seen.len() == graph.len()
     }
 
     fn add_recovery_ring(&self) -> Result<(), HnswError> {
@@ -377,21 +407,22 @@ impl HnswIndex {
         if ids.len() < 2 {
             return Ok(());
         }
-        let nodes = self.nodes.pin();
+        let mut graph = self.graph.write();
         for (position, &id) in ids.iter().enumerate() {
-            let next = ids[(position + 1) % ids.len()];
-            let mut node = (**nodes.get(&id).expect("live id")).clone();
-            let target = nodes.get(&next).expect("live id");
-            let distance = self
+            let next_id = ids[(position + 1) % ids.len()];
+            let mut node = (**graph.get_by_id(id).expect("live id")).clone();
+            let target = graph.get_by_id(next_id).expect("live id");
+            let next_slot = target.slot;
+            let _ = self
                 .config
                 .distance_metric
                 .stored(&node.vector, &target.vector)?;
             let neighbors = &mut node.neighbors[0];
-            neighbors.retain(|&(id, _)| id != next);
+            neighbors.retain(|&s| s != next_slot);
             neighbors.truncate(self.config.layer_capacity(0) - 1);
-            neighbors.push((next, bf16::from_f32(distance)));
-            neighbors.sort_unstable_by_key(|edge| edge.0);
-            nodes.insert(id, Arc::new(node));
+            neighbors.push(next_slot);
+            neighbors.sort_unstable();
+            graph.set_node(Arc::new(node));
         }
         Ok(())
     }
@@ -423,14 +454,29 @@ impl HnswIndex {
             return None;
         }
         metadata.stats.last_saved = metadata.stats.last_saved.max(now_ms);
-        let nodes = self.nodes.pin();
+        let graph = self.graph.read();
+        let nodes: Vec<Arc<GraphNode>> = dirty_ids
+            .iter()
+            .filter_map(|&id| graph.get_by_id(id).cloned())
+            .collect();
+        let mut neighbor_refs: FxHashMap<u32, Arc<GraphNode>> = FxHashMap::default();
+        for node in &nodes {
+            for layer in &node.neighbors {
+                for &slot in layer {
+                    if let Entry::Vacant(entry) = neighbor_refs.entry(slot)
+                        && let Some(target) = graph.get_slot(slot)
+                    {
+                        entry.insert(Arc::clone(target));
+                    }
+                }
+            }
+        }
+        drop(graph);
         Some(FlushSnapshot {
             metadata,
             entry_point: *self.entry_point.read(),
-            nodes: dirty_ids
-                .iter()
-                .filter_map(|id| nodes.get(id).cloned())
-                .collect(),
+            nodes,
+            neighbor_refs,
             dirty_ids,
             ids: self.ids.read().clone(),
             removed: self.removed_nodes.read().clone(),
@@ -469,22 +515,23 @@ impl HnswIndex {
 
     fn commit_flush_snapshot(&self, snapshot: &FlushSnapshot) {
         let _gate = self.structural_lock.lock();
-        let nodes = self.nodes.pin();
+        let graph = self.graph.read();
         let mut dirty = self.dirty_nodes.write();
         for node in &snapshot.nodes {
-            if nodes
-                .get(&node.id)
+            if graph
+                .get_by_id(node.id)
                 .is_some_and(|current| Arc::ptr_eq(current, node))
             {
                 dirty.remove(&node.id);
             }
         }
-        for id in &snapshot.dirty_ids {
-            if !nodes.contains_key(id) {
-                dirty.remove(id);
+        for &id in &snapshot.dirty_ids {
+            if !graph.contains_id(id) {
+                dirty.remove(&id);
             }
         }
         drop(dirty);
+        drop(graph);
         let mut removed = self.removed_nodes.write();
         for (id, saved) in &snapshot.removed {
             if let Some(current) = removed.get_mut(id)
@@ -578,14 +625,20 @@ impl HnswIndex {
             return Ok(FlushOutcome::NoChanges);
         };
         let generation = snapshot.metadata.stats.version;
-        let node_sizes = snapshot
+        let node_wire_and_sizes = snapshot
             .nodes
             .iter()
-            .map(|node| node.encoded_size(generation))
+            .map(|node| {
+                let wire = self.resolve_wire_neighbors(node, |slot| {
+                    snapshot.neighbor_refs.get(&slot).map(Arc::as_ref)
+                })?;
+                let size = node.encoded_size(&wire, generation)?;
+                Ok::<_, HnswError>((wire, size))
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        if node_sizes
+        if node_wire_and_sizes
             .iter()
-            .any(|&size| size > options.max_in_flight_bytes)
+            .any(|(_, size)| *size > options.max_in_flight_bytes)
         {
             return Err(self.operation_error("A node exceeds the configured flush byte budget"));
         }
@@ -622,11 +675,12 @@ impl HnswIndex {
                 && pending.len() < options.node_concurrency
             {
                 let node = &snapshot.nodes[offset];
-                let size = node_sizes[offset];
+                let (wire, size) = &node_wire_and_sizes[offset];
+                let size = *size;
                 if size > options.max_in_flight_bytes - in_flight_bytes {
                     break;
                 }
-                let bytes = match node.encode_sized(generation, size) {
+                let bytes = match node.encode_sized(wire, generation, size) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         first_error = Some(error);
@@ -701,7 +755,10 @@ impl HnswIndex {
         // AsyncFnMut can borrow its captures across await, so this compatibility
         // adapter deliberately uploads one borrowed buffer at a time.
         for node in &snapshot.nodes {
-            let bytes = node.encode(generation)?;
+            let wire = self.resolve_wire_neighbors(node, |slot| {
+                snapshot.neighbor_refs.get(&slot).map(Arc::as_ref)
+            })?;
+            let bytes = node.encode(&wire, generation)?;
             if !f(node.id, &bytes)
                 .await
                 .map_err(|e| self.operation_error(e))?
@@ -768,7 +825,7 @@ impl HnswIndex {
                     .read()
                     .get(&id)
                     .is_some_and(|t| t.committed && Arc::ptr_eq(&token, &t.token));
-                if !eligible || self.nodes.pin().contains_key(&id) {
+                if !eligible || self.graph.read().contains_id(id) {
                     continue;
                 }
             }
@@ -863,24 +920,33 @@ impl HnswIndex {
                 if !self.dirty_nodes.read().contains(&id) {
                     continue;
                 }
-                let node = self.nodes.pin().get(&id).cloned();
+                let graph = self.graph.read();
+                let node = graph.get_by_id(id).cloned();
+                let wire = match &node {
+                    Some(node) => Some(self.resolve_wire_neighbors(node, |slot| {
+                        graph.get_slot(slot).map(Arc::as_ref)
+                    })?),
+                    None => None,
+                };
+                drop(graph);
                 if node.is_none() {
                     self.dirty_nodes.write().remove(&id);
                 }
-                node.map(|node| (self.metadata.read().stats.version, node))
+                node.zip(wire)
+                    .map(|(node, wire)| (self.metadata.read().stats.version, node, wire))
             };
-            let Some((generation, node)) = snapshot else {
+            let Some((generation, node, wire)) = snapshot else {
                 continue;
             };
-            let bytes = node.encode(generation)?;
+            let bytes = node.encode(&wire, generation)?;
             if !f(id, &bytes).await.map_err(|e| self.operation_error(e))? {
                 return Ok(());
             }
             let _gate = self.structural_lock.lock();
             if self
-                .nodes
-                .pin()
-                .get(&id)
+                .graph
+                .read()
+                .get_by_id(id)
                 .is_some_and(|current| Arc::ptr_eq(current, &node))
             {
                 self.dirty_nodes.write().remove(&id);

@@ -266,15 +266,62 @@ impl LayerGen {
     }
 }
 
-/// Element types that promote losslessly to `f32` for distance computation.
+/// Element types that promote losslessly to `f32` for distance computation,
+/// with monomorphized double-dispatch into explicit SIMD kernels (NEON on
+/// `aarch64`, AVX2+FMA on `x86_64`) and an 8-lane scalar fallback.
 pub(crate) trait AsF32: Copy {
     fn as_f32(self) -> f32;
+    fn dot_with<B: AsF32>(a: &[Self], b: &[B]) -> f32;
+    fn dot_from_f32(a: &[f32], b: &[Self]) -> f32;
+    fn dot_from_bf16(a: &[bf16], b: &[Self]) -> f32;
+    fn l2_sq_with<B: AsF32>(a: &[Self], b: &[B]) -> f32;
+    fn l2_sq_from_f32(a: &[f32], b: &[Self]) -> f32;
+    fn l2_sq_from_bf16(a: &[bf16], b: &[Self]) -> f32;
+    fn l1_with<B: AsF32>(a: &[Self], b: &[B]) -> f32;
+    fn l1_from_f32(a: &[f32], b: &[Self]) -> f32;
+    fn l1_from_bf16(a: &[bf16], b: &[Self]) -> f32;
 }
 
 impl AsF32 for f32 {
     #[inline(always)]
     fn as_f32(self) -> f32 {
         self
+    }
+    #[inline(always)]
+    fn dot_with<B: AsF32>(a: &[Self], b: &[B]) -> f32 {
+        B::dot_from_f32(a, b)
+    }
+    #[inline(always)]
+    fn dot_from_f32(a: &[f32], b: &[Self]) -> f32 {
+        simd::dot_f32_f32(a, b)
+    }
+    #[inline(always)]
+    fn dot_from_bf16(a: &[bf16], b: &[Self]) -> f32 {
+        simd::dot_f32_bf16(b, a)
+    }
+    #[inline(always)]
+    fn l2_sq_with<B: AsF32>(a: &[Self], b: &[B]) -> f32 {
+        B::l2_sq_from_f32(a, b)
+    }
+    #[inline(always)]
+    fn l2_sq_from_f32(a: &[f32], b: &[Self]) -> f32 {
+        simd::l2_sq_f32_f32(a, b)
+    }
+    #[inline(always)]
+    fn l2_sq_from_bf16(a: &[bf16], b: &[Self]) -> f32 {
+        simd::l2_sq_f32_bf16(b, a)
+    }
+    #[inline(always)]
+    fn l1_with<B: AsF32>(a: &[Self], b: &[B]) -> f32 {
+        B::l1_from_f32(a, b)
+    }
+    #[inline(always)]
+    fn l1_from_f32(a: &[f32], b: &[Self]) -> f32 {
+        simd::l1_f32_f32(a, b)
+    }
+    #[inline(always)]
+    fn l1_from_bf16(a: &[bf16], b: &[Self]) -> f32 {
+        simd::l1_f32_bf16(b, a)
     }
 }
 
@@ -284,16 +331,68 @@ impl AsF32 for bf16 {
         // Branchless widening; half's NaN-quieting branch blocks vectorization.
         f32::from_bits((self.to_bits() as u32) << 16)
     }
+    #[inline(always)]
+    fn dot_with<B: AsF32>(a: &[Self], b: &[B]) -> f32 {
+        B::dot_from_bf16(a, b)
+    }
+    #[inline(always)]
+    fn dot_from_f32(a: &[f32], b: &[Self]) -> f32 {
+        simd::dot_f32_bf16(a, b)
+    }
+    #[inline(always)]
+    fn dot_from_bf16(a: &[bf16], b: &[Self]) -> f32 {
+        simd::dot_bf16_bf16(a, b)
+    }
+    #[inline(always)]
+    fn l2_sq_with<B: AsF32>(a: &[Self], b: &[B]) -> f32 {
+        B::l2_sq_from_bf16(a, b)
+    }
+    #[inline(always)]
+    fn l2_sq_from_f32(a: &[f32], b: &[Self]) -> f32 {
+        simd::l2_sq_f32_bf16(a, b)
+    }
+    #[inline(always)]
+    fn l2_sq_from_bf16(a: &[bf16], b: &[Self]) -> f32 {
+        simd::l2_sq_bf16_bf16(a, b)
+    }
+    #[inline(always)]
+    fn l1_with<B: AsF32>(a: &[Self], b: &[B]) -> f32 {
+        B::l1_from_bf16(a, b)
+    }
+    #[inline(always)]
+    fn l1_from_f32(a: &[f32], b: &[Self]) -> f32 {
+        simd::l1_f32_bf16(a, b)
+    }
+    #[inline(always)]
+    fn l1_from_bf16(a: &[bf16], b: &[Self]) -> f32 {
+        simd::l1_bf16_bf16(a, b)
+    }
 }
 
-/// Unroll width for the distance kernels below. Eight independent `f32`
-/// accumulators break the floating-point add dependency chain so the loop can
-/// be pipelined / auto-vectorized; the slight change in summation order is
-/// well within `bf16` quantization noise.
+/// Unroll width for scalar fallback distance kernels.
 const LANES: usize = 8;
 
+#[allow(dead_code)]
 #[inline]
-fn euclidean_distance<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
+fn scalar_dot<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
+    let mut acc = [0.0f32; LANES];
+    let (chunks_a, remainder_a) = a.as_chunks::<LANES>();
+    let (chunks_b, remainder_b) = b.as_chunks::<LANES>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+        for i in 0..LANES {
+            acc[i] += ca[i].as_f32() * cb[i].as_f32();
+        }
+    }
+    let mut dot: f32 = acc.iter().sum();
+    for (&x, &y) in remainder_a.iter().zip(remainder_b) {
+        dot += x.as_f32() * y.as_f32();
+    }
+    dot
+}
+
+#[allow(dead_code)]
+#[inline]
+fn scalar_l2_sq<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
     let mut acc = [0.0f32; LANES];
     let (chunks_a, remainder_a) = a.as_chunks::<LANES>();
     let (chunks_b, remainder_b) = b.as_chunks::<LANES>();
@@ -308,9 +407,894 @@ fn euclidean_distance<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
         let d = x.as_f32() - y.as_f32();
         sum += d * d;
     }
+    sum
+}
+
+#[allow(dead_code)]
+#[inline]
+fn scalar_l1<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
+    let mut acc = [0.0f32; LANES];
+    let (chunks_a, remainder_a) = a.as_chunks::<LANES>();
+    let (chunks_b, remainder_b) = b.as_chunks::<LANES>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
+        for i in 0..LANES {
+            acc[i] += (ca[i].as_f32() - cb[i].as_f32()).abs();
+        }
+    }
+    let mut sum: f32 = acc.iter().sum();
+    for (&x, &y) in remainder_a.iter().zip(remainder_b) {
+        sum += (x.as_f32() - y.as_f32()).abs();
+    }
+    sum
+}
+
+mod simd {
+    #[allow(unused_imports)]
+    use super::{AsF32, scalar_dot, scalar_l1, scalar_l2_sq};
+    use half::bf16;
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon {
+        use super::{AsF32, bf16};
+        use std::arch::aarch64::*;
+
+        #[inline(always)]
+        unsafe fn load_bf16x4(ptr: *const u16) -> float32x4_t {
+            unsafe { vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(ptr))) }
+        }
+
+        #[inline]
+        pub(super) fn dot_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), load_bf16x4(pb.add(i)));
+                    s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), load_bf16x4(pb.add(i + 4)));
+                    s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), load_bf16x4(pb.add(i + 8)));
+                    s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), load_bf16x4(pb.add(i + 12)));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), load_bf16x4(pb.add(i)));
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    sum += *a.get_unchecked(i) * b.get_unchecked(i).as_f32();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn dot_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr().cast::<u16>();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    s0 = vfmaq_f32(s0, load_bf16x4(pa.add(i)), load_bf16x4(pb.add(i)));
+                    s1 = vfmaq_f32(s1, load_bf16x4(pa.add(i + 4)), load_bf16x4(pb.add(i + 4)));
+                    s2 = vfmaq_f32(s2, load_bf16x4(pa.add(i + 8)), load_bf16x4(pb.add(i + 8)));
+                    s3 = vfmaq_f32(s3, load_bf16x4(pa.add(i + 12)), load_bf16x4(pb.add(i + 12)));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    s0 = vfmaq_f32(s0, load_bf16x4(pa.add(i)), load_bf16x4(pb.add(i)));
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    sum += a.get_unchecked(i).as_f32() * b.get_unchecked(i).as_f32();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn dot_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                    s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+                    s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
+                    s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn l2_sq_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    let d0 = vsubq_f32(vld1q_f32(pa.add(i)), load_bf16x4(pb.add(i)));
+                    let d1 = vsubq_f32(vld1q_f32(pa.add(i + 4)), load_bf16x4(pb.add(i + 4)));
+                    let d2 = vsubq_f32(vld1q_f32(pa.add(i + 8)), load_bf16x4(pb.add(i + 8)));
+                    let d3 = vsubq_f32(vld1q_f32(pa.add(i + 12)), load_bf16x4(pb.add(i + 12)));
+                    s0 = vfmaq_f32(s0, d0, d0);
+                    s1 = vfmaq_f32(s1, d1, d1);
+                    s2 = vfmaq_f32(s2, d2, d2);
+                    s3 = vfmaq_f32(s3, d3, d3);
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    let d0 = vsubq_f32(vld1q_f32(pa.add(i)), load_bf16x4(pb.add(i)));
+                    s0 = vfmaq_f32(s0, d0, d0);
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    let d = *a.get_unchecked(i) - b.get_unchecked(i).as_f32();
+                    sum += d * d;
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn l2_sq_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr().cast::<u16>();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    let d0 = vsubq_f32(load_bf16x4(pa.add(i)), load_bf16x4(pb.add(i)));
+                    let d1 = vsubq_f32(load_bf16x4(pa.add(i + 4)), load_bf16x4(pb.add(i + 4)));
+                    let d2 = vsubq_f32(load_bf16x4(pa.add(i + 8)), load_bf16x4(pb.add(i + 8)));
+                    let d3 = vsubq_f32(load_bf16x4(pa.add(i + 12)), load_bf16x4(pb.add(i + 12)));
+                    s0 = vfmaq_f32(s0, d0, d0);
+                    s1 = vfmaq_f32(s1, d1, d1);
+                    s2 = vfmaq_f32(s2, d2, d2);
+                    s3 = vfmaq_f32(s3, d3, d3);
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    let d0 = vsubq_f32(load_bf16x4(pa.add(i)), load_bf16x4(pb.add(i)));
+                    s0 = vfmaq_f32(s0, d0, d0);
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    let d = a.get_unchecked(i).as_f32() - b.get_unchecked(i).as_f32();
+                    sum += d * d;
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn l2_sq_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    let d0 = vsubq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                    let d1 = vsubq_f32(vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+                    let d2 = vsubq_f32(vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
+                    let d3 = vsubq_f32(vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+                    s0 = vfmaq_f32(s0, d0, d0);
+                    s1 = vfmaq_f32(s1, d1, d1);
+                    s2 = vfmaq_f32(s2, d2, d2);
+                    s3 = vfmaq_f32(s3, d3, d3);
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    let d0 = vsubq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+                    s0 = vfmaq_f32(s0, d0, d0);
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    let d = *a.get_unchecked(i) - *b.get_unchecked(i);
+                    sum += d * d;
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn l1_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), load_bf16x4(pb.add(i))));
+                    s1 = vaddq_f32(
+                        s1,
+                        vabdq_f32(vld1q_f32(pa.add(i + 4)), load_bf16x4(pb.add(i + 4))),
+                    );
+                    s2 = vaddq_f32(
+                        s2,
+                        vabdq_f32(vld1q_f32(pa.add(i + 8)), load_bf16x4(pb.add(i + 8))),
+                    );
+                    s3 = vaddq_f32(
+                        s3,
+                        vabdq_f32(vld1q_f32(pa.add(i + 12)), load_bf16x4(pb.add(i + 12))),
+                    );
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), load_bf16x4(pb.add(i))));
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    sum += (*a.get_unchecked(i) - b.get_unchecked(i).as_f32()).abs();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn l1_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr().cast::<u16>();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    s0 = vaddq_f32(
+                        s0,
+                        vabdq_f32(load_bf16x4(pa.add(i)), load_bf16x4(pb.add(i))),
+                    );
+                    s1 = vaddq_f32(
+                        s1,
+                        vabdq_f32(load_bf16x4(pa.add(i + 4)), load_bf16x4(pb.add(i + 4))),
+                    );
+                    s2 = vaddq_f32(
+                        s2,
+                        vabdq_f32(load_bf16x4(pa.add(i + 8)), load_bf16x4(pb.add(i + 8))),
+                    );
+                    s3 = vaddq_f32(
+                        s3,
+                        vabdq_f32(load_bf16x4(pa.add(i + 12)), load_bf16x4(pb.add(i + 12))),
+                    );
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    s0 = vaddq_f32(
+                        s0,
+                        vabdq_f32(load_bf16x4(pa.add(i)), load_bf16x4(pb.add(i))),
+                    );
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    sum += (a.get_unchecked(i).as_f32() - b.get_unchecked(i).as_f32()).abs();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[inline]
+        pub(super) fn l1_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = vdupq_n_f32(0.0);
+                let mut s1 = vdupq_n_f32(0.0);
+                let mut s2 = vdupq_n_f32(0.0);
+                let mut s3 = vdupq_n_f32(0.0);
+                while i + 16 <= n {
+                    s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i))));
+                    s1 = vaddq_f32(
+                        s1,
+                        vabdq_f32(vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4))),
+                    );
+                    s2 = vaddq_f32(
+                        s2,
+                        vabdq_f32(vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8))),
+                    );
+                    s3 = vaddq_f32(
+                        s3,
+                        vabdq_f32(vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12))),
+                    );
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i))));
+                    i += 4;
+                }
+                let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+                while i < n {
+                    sum += (*a.get_unchecked(i) - *b.get_unchecked(i)).abs();
+                    i += 1;
+                }
+                sum
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod avx2 {
+        use super::{AsF32, bf16};
+        use std::arch::x86_64::*;
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn load_bf16x8(ptr: *const u16) -> __m256 {
+            unsafe {
+                let raw = _mm_loadu_si128(ptr.cast::<__m128i>());
+                _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(raw)))
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn hsum256(v: __m256) -> f32 {
+            let hi = _mm256_extractf128_ps::<1>(v);
+            let lo = _mm256_castps256_ps128(v);
+            let sum = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(sum);
+            let sums = _mm_add_ps(sum, shuf);
+            let shuf = _mm_movehl_ps(shuf, sums);
+            _mm_cvtss_f32(_mm_add_ss(sums, shuf))
+        }
+
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn dot_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), load_bf16x8(pb.add(i)), s0);
+                    s1 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(pa.add(i + 8)),
+                        load_bf16x8(pb.add(i + 8)),
+                        s1,
+                    );
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), load_bf16x8(pb.add(i)), s0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    sum += *a.get_unchecked(i) * b.get_unchecked(i).as_f32();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn dot_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr().cast::<u16>();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    s0 = _mm256_fmadd_ps(load_bf16x8(pa.add(i)), load_bf16x8(pb.add(i)), s0);
+                    s1 =
+                        _mm256_fmadd_ps(load_bf16x8(pa.add(i + 8)), load_bf16x8(pb.add(i + 8)), s1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    s0 = _mm256_fmadd_ps(load_bf16x8(pa.add(i)), load_bf16x8(pb.add(i)), s0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    sum += a.get_unchecked(i).as_f32() * b.get_unchecked(i).as_f32();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn dot_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    s0 =
+                        _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
+                    s1 = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(pa.add(i + 8)),
+                        _mm256_loadu_ps(pb.add(i + 8)),
+                        s1,
+                    );
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    s0 =
+                        _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn l2_sq_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), load_bf16x8(pb.add(i)));
+                    let d1 =
+                        _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), load_bf16x8(pb.add(i + 8)));
+                    s0 = _mm256_fmadd_ps(d0, d0, s0);
+                    s1 = _mm256_fmadd_ps(d1, d1, s1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), load_bf16x8(pb.add(i)));
+                    s0 = _mm256_fmadd_ps(d0, d0, s0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    let d = *a.get_unchecked(i) - b.get_unchecked(i).as_f32();
+                    sum += d * d;
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn l2_sq_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr().cast::<u16>();
+            let pb = b.as_ptr().cast::<u16>();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    let d0 = _mm256_sub_ps(load_bf16x8(pa.add(i)), load_bf16x8(pb.add(i)));
+                    let d1 = _mm256_sub_ps(load_bf16x8(pa.add(i + 8)), load_bf16x8(pb.add(i + 8)));
+                    s0 = _mm256_fmadd_ps(d0, d0, s0);
+                    s1 = _mm256_fmadd_ps(d1, d1, s1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let d0 = _mm256_sub_ps(load_bf16x8(pa.add(i)), load_bf16x8(pb.add(i)));
+                    s0 = _mm256_fmadd_ps(d0, d0, s0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    let d = a.get_unchecked(i).as_f32() - b.get_unchecked(i).as_f32();
+                    sum += d * d;
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2", enable = "fma")]
+        pub(super) unsafe fn l2_sq_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
+                    let d1 = _mm256_sub_ps(
+                        _mm256_loadu_ps(pa.add(i + 8)),
+                        _mm256_loadu_ps(pb.add(i + 8)),
+                    );
+                    s0 = _mm256_fmadd_ps(d0, d0, s0);
+                    s1 = _mm256_fmadd_ps(d1, d1, s1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
+                    s0 = _mm256_fmadd_ps(d0, d0, s0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    let d = *a.get_unchecked(i) - *b.get_unchecked(i);
+                    sum += d * d;
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn l1_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr().cast::<u16>();
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    let d0 = _mm256_and_ps(
+                        _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), load_bf16x8(pb.add(i))),
+                        abs_mask,
+                    );
+                    let d1 = _mm256_and_ps(
+                        _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), load_bf16x8(pb.add(i + 8))),
+                        abs_mask,
+                    );
+                    s0 = _mm256_add_ps(s0, d0);
+                    s1 = _mm256_add_ps(s1, d1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let d0 = _mm256_and_ps(
+                        _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), load_bf16x8(pb.add(i))),
+                        abs_mask,
+                    );
+                    s0 = _mm256_add_ps(s0, d0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    sum += (*a.get_unchecked(i) - b.get_unchecked(i).as_f32()).abs();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn l1_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr().cast::<u16>();
+            let pb = b.as_ptr().cast::<u16>();
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    let d0 = _mm256_and_ps(
+                        _mm256_sub_ps(load_bf16x8(pa.add(i)), load_bf16x8(pb.add(i))),
+                        abs_mask,
+                    );
+                    let d1 = _mm256_and_ps(
+                        _mm256_sub_ps(load_bf16x8(pa.add(i + 8)), load_bf16x8(pb.add(i + 8))),
+                        abs_mask,
+                    );
+                    s0 = _mm256_add_ps(s0, d0);
+                    s1 = _mm256_add_ps(s1, d1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let d0 = _mm256_and_ps(
+                        _mm256_sub_ps(load_bf16x8(pa.add(i)), load_bf16x8(pb.add(i))),
+                        abs_mask,
+                    );
+                    s0 = _mm256_add_ps(s0, d0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    sum += (a.get_unchecked(i).as_f32() - b.get_unchecked(i).as_f32()).abs();
+                    i += 1;
+                }
+                sum
+            }
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub(super) unsafe fn l1_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+            let n = a.len().min(b.len());
+            let pa = a.as_ptr();
+            let pb = b.as_ptr();
+            let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+            let mut i = 0usize;
+            unsafe {
+                let mut s0 = _mm256_setzero_ps();
+                let mut s1 = _mm256_setzero_ps();
+                while i + 16 <= n {
+                    let d0 = _mm256_and_ps(
+                        _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i))),
+                        abs_mask,
+                    );
+                    let d1 = _mm256_and_ps(
+                        _mm256_sub_ps(
+                            _mm256_loadu_ps(pa.add(i + 8)),
+                            _mm256_loadu_ps(pb.add(i + 8)),
+                        ),
+                        abs_mask,
+                    );
+                    s0 = _mm256_add_ps(s0, d0);
+                    s1 = _mm256_add_ps(s1, d1);
+                    i += 16;
+                }
+                while i + 8 <= n {
+                    let d0 = _mm256_and_ps(
+                        _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i))),
+                        abs_mask,
+                    );
+                    s0 = _mm256_add_ps(s0, d0);
+                    i += 8;
+                }
+                let mut sum = hsum256(_mm256_add_ps(s0, s1));
+                while i < n {
+                    sum += (*a.get_unchecked(i) - *b.get_unchecked(i)).abs();
+                    i += 1;
+                }
+                sum
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn dot_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::dot_f32_bf16(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { avx2::dot_f32_bf16(a, b) };
+            }
+            scalar_dot(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_dot(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn dot_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::dot_bf16_bf16(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { avx2::dot_bf16_bf16(a, b) };
+            }
+            scalar_dot(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_dot(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn dot_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::dot_f32_f32(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { avx2::dot_f32_f32(a, b) };
+            }
+            scalar_dot(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_dot(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn l2_sq_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::l2_sq_f32_bf16(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { avx2::l2_sq_f32_bf16(a, b) };
+            }
+            scalar_l2_sq(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_l2_sq(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn l2_sq_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::l2_sq_bf16_bf16(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { avx2::l2_sq_bf16_bf16(a, b) };
+            }
+            scalar_l2_sq(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_l2_sq(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn l2_sq_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::l2_sq_f32_f32(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { avx2::l2_sq_f32_f32(a, b) };
+            }
+            scalar_l2_sq(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_l2_sq(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn l1_f32_bf16(a: &[f32], b: &[bf16]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::l1_f32_bf16(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                return unsafe { avx2::l1_f32_bf16(a, b) };
+            }
+            scalar_l1(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_l1(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn l1_bf16_bf16(a: &[bf16], b: &[bf16]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::l1_bf16_bf16(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                return unsafe { avx2::l1_bf16_bf16(a, b) };
+            }
+            scalar_l1(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_l1(a, b)
+        }
+    }
+
+    #[inline]
+    pub(super) fn l1_f32_f32(a: &[f32], b: &[f32]) -> f32 {
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::l1_f32_f32(a, b)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") {
+                return unsafe { avx2::l1_f32_f32(a, b) };
+            }
+            scalar_l1(a, b)
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            scalar_l1(a, b)
+        }
+    }
+}
+
+#[inline]
+fn euclidean_distance<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
+    let sum = A::l2_sq_with(a, b);
     if sum < f32::MIN_POSITIVE {
+        // Exact duplicates avoid widening to f64 and calling sqrt.
+        if sum == 0.0 && a.iter().zip(b).all(|(x, y)| x.as_f32() == y.as_f32()) {
+            return 0.0;
+        }
         // Squared differences may underflow even when the final distance is
-        // representable in f32. The cold path also handles exact duplicates.
+        // representable in f32.
         return a
             .iter()
             .zip(b)
@@ -466,36 +1450,12 @@ fn cosine_with_norms<A: AsF32, B: AsF32>(
 
 #[inline]
 fn inner_product<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
-    let mut acc = [0.0f32; LANES];
-    let (chunks_a, remainder_a) = a.as_chunks::<LANES>();
-    let (chunks_b, remainder_b) = b.as_chunks::<LANES>();
-    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
-        for i in 0..LANES {
-            acc[i] += ca[i].as_f32() * cb[i].as_f32();
-        }
-    }
-    let mut dot: f32 = acc.iter().sum();
-    for (&x, &y) in remainder_a.iter().zip(remainder_b) {
-        dot += x.as_f32() * y.as_f32();
-    }
-    -dot
+    -A::dot_with(a, b)
 }
 
 #[inline]
 fn manhattan_distance<A: AsF32, B: AsF32>(a: &[A], b: &[B]) -> f32 {
-    let mut acc = [0.0f32; LANES];
-    let (chunks_a, remainder_a) = a.as_chunks::<LANES>();
-    let (chunks_b, remainder_b) = b.as_chunks::<LANES>();
-    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
-        for i in 0..LANES {
-            acc[i] += (ca[i].as_f32() - cb[i].as_f32()).abs();
-        }
-    }
-    let mut sum: f32 = acc.iter().sum();
-    for (&x, &y) in remainder_a.iter().zip(remainder_b) {
-        sum += (x.as_f32() - y.as_f32()).abs();
-    }
-    sum
+    A::l1_with(a, b)
 }
 
 #[cfg(test)]

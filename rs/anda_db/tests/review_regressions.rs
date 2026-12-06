@@ -434,7 +434,7 @@ async fn regression_bm25_compaction_same_bucket_count_does_not_flush() {
         Arc::new(InMemory::new()),
         StorageConfig {
             compress_level: 0,
-            bucket_overload_size: 1,
+            bucket_overload_size: 64,
             ..Default::default()
         },
     )
@@ -443,7 +443,15 @@ async fn regression_bm25_compaction_same_bucket_count_does_not_flush() {
     let index = BM25::new(vec!["body".into()], default_tokenizer(), storage.clone(), 1)
         .await
         .unwrap();
-    for (id, text) in ["aaaa", "bbbb", "cccc", "dddd"].into_iter().enumerate() {
+    for (id, text) in [
+        "aaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccc",
+        "dddddddddddddddddddd",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         index.insert(id as u64 + 1, text, 2).unwrap();
     }
     index.flush(3).await.unwrap();

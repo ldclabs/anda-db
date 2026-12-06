@@ -617,7 +617,7 @@ impl Session {
         limit: usize,
     ) -> impl Future<Output = Result<Json, KipError>> + Send {
         Box::pin(async move {
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space).await?;
             let authority = self.effective_authority(space).await?;
             authority
                 .authorize(

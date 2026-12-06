@@ -55,7 +55,7 @@ pub fn execute(
     auth: &AuthContext,
 ) -> impl Future<Output = Response> + Send {
     Box::pin(async move {
-        let mut cx = match crate::kql::Context::open(
+        let mut cx = match crate::kql::Context::open_lazy(
             store,
             space,
             request.parameters.as_ref(),

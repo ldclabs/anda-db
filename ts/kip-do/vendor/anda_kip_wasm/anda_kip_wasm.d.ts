@@ -3,17 +3,6 @@
 
 /**
  * Dumps the complete KIP error taxonomy as JSON.
- *
- * `scripts/codegen-errors.mjs` turns this into `src/errors.generated.ts` so
- * the TypeScript engine cannot drift from the Rust definitions. Transcribing
- * the registry's codes, categories, retry classes and agent-facing hints by
- * hand is exactly the kind of task that looks done and is subtly wrong — a
- * wrong `hint` degrades the agent's self-correction loop silently, and a wrong
- * `retry` class turns a lost write into a duplicated one, neither with a test
- * to catch it.
- *
- * The registry is enumerated from [`KipErrorCode::ALL`], so a code added to
- * `anda_kip` appears here without anyone remembering to add it.
  */
 export function error_catalog(): string;
 
@@ -21,23 +10,12 @@ export function error_catalog(): string;
  * Parses a KIP command (KQL, KML or META) into its AST.
  *
  * Returns a JSON string of either `{"ok": <Command>}` or
- * `{"error": {code, name, message, hint}}`. A `Result`-shaped envelope is
- * used instead of a thrown exception because wasm-bindgen's error path
- * stringifies through JS, which would lose the structured code/name/hint
- * that the whole KIP error contract rests on.
+ * `{"error": {code, name, message, hint}}`.
  */
 export function parse(input: string): string;
 
 /**
  * Parses a batch of commands in one call.
- *
- * Parse several independent command strings in one JS/WASM call.
- *
- * Input is a JSON array of strings; output is a JSON array of the same
- * envelopes [`parse`] returns, positionally aligned with the input. A
- * payload that does not decode as an array of strings yields a one-element
- * array carrying the decode error, so the output is an array in every case
- * and a consumer's `.map` never explodes on a bare object.
  */
 export function parse_batch(inputs_json: string): string;
 

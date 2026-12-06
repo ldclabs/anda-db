@@ -822,29 +822,55 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             RangeQuery::Gt(start_key) => {
                 let btree = self.btree.read();
                 self.walk_keys(
-                    btree.range((Bound::Excluded(start_key), Bound::Unbounded)),
+                    btree
+                        .range::<FV, _>((Bound::Excluded(&start_key), Bound::Unbounded))
+                        .map(|k| &**k),
                     descending,
                     &mut f,
                 )
             }
             RangeQuery::Ge(start_key) => {
                 let btree = self.btree.read();
-                self.walk_keys(btree.range(start_key..), descending, &mut f)
+                self.walk_keys(
+                    btree
+                        .range::<FV, _>((Bound::Included(&start_key), Bound::Unbounded))
+                        .map(|k| &**k),
+                    descending,
+                    &mut f,
+                )
             }
             RangeQuery::Lt(end_key) => {
                 let btree = self.btree.read();
-                self.walk_keys(btree.range(..end_key), descending, &mut f)
+                self.walk_keys(
+                    btree
+                        .range::<FV, _>((Bound::Unbounded, Bound::Excluded(&end_key)))
+                        .map(|k| &**k),
+                    descending,
+                    &mut f,
+                )
             }
             RangeQuery::Le(end_key) => {
                 let btree = self.btree.read();
-                self.walk_keys(btree.range(..=end_key), descending, &mut f)
+                self.walk_keys(
+                    btree
+                        .range::<FV, _>((Bound::Unbounded, Bound::Included(&end_key)))
+                        .map(|k| &**k),
+                    descending,
+                    &mut f,
+                )
             }
             RangeQuery::Between(start_key, end_key) => {
                 if start_key > end_key {
                     return Ok(Vec::new()); // empty result for invalid range
                 }
                 let btree = self.btree.read();
-                self.walk_keys(btree.range(start_key..=end_key), descending, &mut f)
+                self.walk_keys(
+                    btree
+                        .range::<FV, _>((Bound::Included(&start_key), Bound::Included(&end_key)))
+                        .map(|k| &**k),
+                    descending,
+                    &mut f,
+                )
             }
             RangeQuery::Include(mut keys) => {
                 keys.sort_unstable();
@@ -856,7 +882,8 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                 let btree = self.btree.read();
                 let keys = spans
                     .into_iter()
-                    .flat_map(|bounds| btree.range::<FV, _>(bounds));
+                    .flat_map(|bounds| btree.range::<FV, _>(bounds))
+                    .map(|k| &**k);
                 self.walk_keys(keys, descending, &mut f)
             }
         })
@@ -923,12 +950,12 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     /// * `Vec<FV>` - Vector of field values (keys) in the index
     ///
     pub fn keys(&self, cursor: Option<FV>, limit: Option<usize>) -> Vec<FV> {
-        let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+        let start = cursor.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
         self.btree
             .read()
-            .range((start, Bound::Unbounded))
+            .range::<FV, _>((start, Bound::Unbounded))
             .take(limit.unwrap_or(usize::MAX))
-            .cloned()
+            .map(|k| (**k).clone())
             .collect()
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use futures::stream::{self, FuturesUnordered, StreamExt};
 
 impl<T: Tokenizer> BM25Index<T> {
     /// Loads a complete index (metadata and all buckets) in one call.
@@ -43,6 +44,24 @@ impl<T: Tokenizer> BM25Index<T> {
         Ok(index)
     }
 
+    /// Like [`Self::load_all_strict`], fetching up to `concurrency` (clamped to
+    /// `1..=64`) bucket objects in parallel while applying them in ascending
+    /// `bucket_id` order.
+    pub async fn load_all_strict_concurrent<R: Read, F, Fut>(
+        tokenizer: T,
+        metadata: R,
+        concurrency: usize,
+        f: F,
+    ) -> Result<Self, BM25Error>
+    where
+        F: Fn(BucketObject) -> Fut,
+        Fut: Future<Output = Result<Option<Vec<u8>>, BoxError>>,
+    {
+        let mut index = Self::load_metadata(tokenizer, metadata)?;
+        index.load_buckets_strict_concurrent(concurrency, f).await?;
+        Ok(index)
+    }
+
     /// Loads only the index metadata, returning an empty shell.
     ///
     /// The returned index contains the correct configuration, statistics and
@@ -55,36 +74,43 @@ impl<T: Tokenizer> BM25Index<T> {
     /// are refused until every referenced bucket has been loaded; compaction
     /// is a no-op. A clean shell's metadata can still be persisted safely.
     pub fn load_metadata<R: Read>(tokenizer: T, r: R) -> Result<Self, BM25Error> {
-        let index: BM25IndexOwned =
+        let decoded: BM25IndexForLoad =
             cbor2::from_reader(r).map_err(|err| BM25Error::Serialization {
                 name: "unknown".to_string(),
                 source: err.into(),
             })?;
-        let max_bucket_id = AtomicU32::new(index.metadata.stats.max_bucket_id);
-        let max_document_id = AtomicU64::new(index.metadata.stats.max_document_id);
-        let search_count = AtomicU64::new(index.metadata.stats.search_count);
-        let last_saved_version = AtomicU64::new(index.metadata.stats.version);
+        let legacy_format = decoded.metadata.buckets.is_none();
+        let mut metadata = BM25Metadata {
+            name: decoded.metadata.name,
+            config: decoded.metadata.config,
+            stats: decoded.metadata.stats,
+            buckets: decoded.metadata.buckets.unwrap_or_default(),
+        };
+        metadata.config.clamp();
+        let max_bucket_id = AtomicU32::new(metadata.stats.max_bucket_id);
+        let max_document_id = AtomicU64::new(metadata.stats.max_document_id);
+        let search_count = AtomicU64::new(metadata.stats.search_count);
+        let last_saved_version = AtomicU64::new(metadata.stats.version);
 
         // A flush rebuilds the manifest from the in-memory bucket map, so
         // every referenced bucket needs a placeholder that keeps its
         // committed generation until `load_buckets` replaces it.
-        let buckets: DashMap<u32, Bucket> = index
-            .metadata
+        let buckets: DashMap<u32, Bucket> = metadata
             .buckets
             .keys()
             .map(|bucket_id| (*bucket_id, Bucket::default()))
             .chain([(0, Bucket::default())])
             .collect();
 
-        let unloaded_buckets = index.metadata.buckets.keys().copied().collect();
+        let unloaded_buckets = metadata.buckets.keys().copied().collect();
         Ok(BM25Index {
-            name: index.metadata.name.clone(),
+            name: metadata.name.clone(),
             tokenizer,
-            config: index.metadata.config.clone(),
+            config: metadata.config.clone(),
             doc_tokens: DashMap::default(),
             postings: DashMap::new(),
             buckets,
-            metadata: RwLock::new(index.metadata),
+            metadata: RwLock::new(metadata),
             max_bucket_id,
             max_document_id,
             search_count,
@@ -97,6 +123,7 @@ impl<T: Tokenizer> BM25Index<T> {
             mutation_gate: RwLock::new(()),
             doc_locks: std::array::from_fn(|_| Mutex::new(())),
             load_state: LoadState::MetadataOnly,
+            legacy_format,
             unloaded_buckets,
         })
     }
@@ -139,17 +166,55 @@ impl<T: Tokenizer> BM25Index<T> {
         self.load_buckets_impl(f, true).await
     }
 
-    async fn load_buckets_impl<F>(&mut self, mut f: F, strict: bool) -> Result<(), BM25Error>
+    /// Like [`Self::load_buckets_strict`], fetching up to `concurrency`
+    /// (clamped to `1..=64`) bucket objects in parallel while applying them in
+    /// ascending `bucket_id` order.
+    pub async fn load_buckets_strict_concurrent<F, Fut>(
+        &mut self,
+        concurrency: usize,
+        f: F,
+    ) -> Result<(), BM25Error>
     where
-        F: AsyncFnMut(BucketObject) -> Result<Option<Vec<u8>>, BoxError>,
+        F: Fn(BucketObject) -> Fut,
+        Fut: Future<Output = Result<Option<Vec<u8>>, BoxError>>,
     {
+        let concurrency = concurrency.clamp(1, 64);
+        let (legacy, objects) = self.prepare_bucket_load()?;
+        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
+        let f = &f;
+        let mut fetches = stream::iter(objects)
+            .map(|object| async move { (object, f(object).await) })
+            .buffered(concurrency);
+        while let Some((object, result)) = fetches.next().await {
+            let data = result.map_err(|err| BM25Error::Generic {
+                name: self.name.clone(),
+                source: err,
+            })?;
+            self.apply_loaded_bucket(object, data, legacy, true, &mut loaded_bucket_ids)?;
+        }
+        self.finish_bucket_load(legacy, &loaded_bucket_ids);
+        Ok(())
+    }
+
+    fn prepare_bucket_load(&mut self) -> Result<(bool, Vec<BucketObject>), BM25Error> {
         // A failed/cancelled load cannot leave a writable half-populated index.
         self.load_state = LoadState::Partial;
 
         let manifest = { self.metadata.read().buckets.clone() };
-        let legacy = manifest.is_empty();
+        let legacy = self.legacy_format;
         let objects: Vec<BucketObject> = if legacy {
-            (0..=self.max_bucket_id.load(Ordering::Relaxed))
+            let max_bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
+            if max_bucket_id > MAX_LEGACY_BUCKET_ID {
+                return Err(BM25Error::Generic {
+                    name: self.name.clone(),
+                    source: format!(
+                        "legacy metadata max_bucket_id {max_bucket_id} exceeds the supported \
+                         scan range {MAX_LEGACY_BUCKET_ID}; the metadata is corrupted"
+                    )
+                    .into(),
+                });
+            }
+            (0..=max_bucket_id)
                 .map(|bucket_id| BucketObject {
                     bucket_id,
                     generation: 0,
@@ -164,99 +229,91 @@ impl<T: Tokenizer> BM25Index<T> {
                 })
                 .collect()
         };
+        Ok((legacy, objects))
+    }
 
-        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
-        for object in objects {
-            let i = object.bucket_id;
-            let data = f(object).await.map_err(|err| BM25Error::Generic {
-                name: self.name.clone(),
-                source: err,
-            })?;
-            if data.is_none() && !legacy {
-                if strict {
-                    return Err(BM25Error::Generic {
-                        name: self.name.clone(),
-                        source: format!(
-                            "missing referenced bucket {} generation {}",
-                            object.bucket_id, object.generation
-                        )
-                        .into(),
-                    });
-                }
-                // The manifest references this bucket but the caller skipped
-                // (or lost) its object. Keep an empty placeholder so the next
-                // flush carries the manifest entry forward instead of
-                // silently dropping the durable object.
-                self.buckets.entry(i).or_default();
-                continue;
+    fn apply_loaded_bucket(
+        &mut self,
+        object: BucketObject,
+        data: Option<Vec<u8>>,
+        legacy: bool,
+        strict: bool,
+        loaded_bucket_ids: &mut Vec<u32>,
+    ) -> Result<(), BM25Error> {
+        let i = object.bucket_id;
+        if data.is_none() && !legacy {
+            if strict {
+                return Err(BM25Error::Generic {
+                    name: self.name.clone(),
+                    source: format!(
+                        "missing referenced bucket {} generation {}",
+                        object.bucket_id, object.generation
+                    )
+                    .into(),
+                });
             }
-            if let Some(data) = data {
-                loaded_bucket_ids.push(i);
-                let bucket: BucketOwned =
-                    cbor2::from_reader(&data[..]).map_err(|err| BM25Error::Serialization {
-                        name: self.name.clone(),
-                        source: err.into(),
-                    })?;
-
-                let mut b = Bucket {
-                    size: data.len(),
-                    ..Default::default()
-                };
-                if !bucket.doc_tokens.is_empty() {
-                    b.doc_ids = bucket.doc_tokens.keys().copied().collect();
-                    for (doc_id, token_count) in bucket.doc_tokens {
-                        // Keep lengths alongside published postings even if a
-                        // later read fails or is cancelled. An incremental
-                        // retry may skip this already loaded bucket.
-                        let previous = self.doc_tokens.insert(doc_id, token_count).unwrap_or(0);
-                        let total = self.total_tokens.get_mut();
-                        *total = *total + token_count as u64 - previous as u64;
-                    }
-                }
-
-                if !bucket.postings.is_empty() {
-                    for (token, mut posting) in bucket.postings {
-                        // The bucket file path is the source of truth for ownership.
-                        // If a stale lower-numbered bucket is still present after a
-                        // partial flush, later buckets win and the old bucket is
-                        // marked dirty so the stale token is removed on the next flush.
-                        posting.0 = i;
-                        if let Some(previous) = self.postings.insert(token.clone(), posting) {
-                            let previous_bucket_id = previous.0;
-                            if previous_bucket_id != i
-                                && let Some(mut previous_bucket) =
-                                    self.buckets.get_mut(&previous_bucket_id)
-                                && previous_bucket.tokens.remove(&token)
-                            {
-                                let previous_size = cbor_serialized_size(&(&token, &previous)) + 2;
-                                previous_bucket.size =
-                                    previous_bucket.size.saturating_sub(previous_size);
-                                previous_bucket.mark_dirty();
-                            }
-                        }
-
-                        b.tokens.insert(token);
-                    }
-                }
-
-                self.buckets.insert(i, b);
-                self.unloaded_buckets.remove(&i);
-            }
+            self.buckets.entry(i).or_default();
+            return Ok(());
         }
+        if let Some(data) = data {
+            loaded_bucket_ids.push(i);
+            let bucket: BucketOwned =
+                cbor2::from_reader(&data[..]).map_err(|err| BM25Error::Serialization {
+                    name: self.name.clone(),
+                    source: err.into(),
+                })?;
 
+            let mut b = Bucket {
+                size: data.len(),
+                ..Default::default()
+            };
+            if !bucket.doc_tokens.is_empty() {
+                b.doc_ids = bucket.doc_tokens.keys().copied().collect();
+                for (doc_id, token_count) in bucket.doc_tokens {
+                    let previous = self.doc_tokens.insert(doc_id, token_count).unwrap_or(0);
+                    let total = self.total_tokens.get_mut();
+                    *total = total
+                        .saturating_sub(previous as u64)
+                        .saturating_add(token_count as u64);
+                }
+            }
+
+            if !bucket.postings.is_empty() {
+                b.tokens.reserve(bucket.postings.len());
+                for (token, mut posting) in bucket.postings {
+                    let token = SharedToken::new(token);
+                    posting.0 = i;
+                    if let Some(previous) = self.postings.insert(token.clone(), posting) {
+                        let previous_bucket_id = previous.0;
+                        if previous_bucket_id != i
+                            && let Some(mut previous_bucket) =
+                                self.buckets.get_mut(&previous_bucket_id)
+                            && previous_bucket.tokens.remove(&token)
+                        {
+                            let previous_size = cbor_serialized_size(&(&token, &previous)) + 2;
+                            previous_bucket.size =
+                                previous_bucket.size.saturating_sub(previous_size);
+                            previous_bucket.mark_dirty();
+                        }
+                    }
+
+                    b.tokens.insert(token);
+                }
+            }
+
+            self.buckets.insert(i, b);
+            self.unloaded_buckets.remove(&i);
+        }
+        Ok(())
+    }
+
+    fn finish_bucket_load(&mut self, legacy: bool, loaded_bucket_ids: &[u32]) {
         let mut doc_ids_by_bucket: FxHashMap<u32, FxHashSet<u64>> = FxHashMap::default();
         let mut referenced: FxHashSet<u64> = FxHashSet::default();
         let mut removals = Removals::default();
         for mut entry in self.postings.iter_mut() {
             let (token, posting) = entry.pair_mut();
             let doc_ids = doc_ids_by_bucket.entry(posting.0).or_default();
-            // Prune entries whose document has no token length anywhere.
-            // Buckets are self-contained (a bucket's doc_tokens cover every
-            // document referenced by its postings), so after loading, an entry
-            // without a token length can only be a stale leftover of an older
-            // release. Dropping it here makes the index self-healing on
-            // reload. Documents from buckets that were intentionally skipped
-            // (partial load) are not affected.
             removals.retain(token, posting, |(id, _)| {
                 let live = self.doc_tokens.contains_key(id);
                 if live {
@@ -280,12 +337,12 @@ impl<T: Tokenizer> BM25Index<T> {
             }
         }
 
-        let total_tokens: usize = self.doc_tokens.iter().map(|r| *r.value()).sum();
-        self.total_tokens
-            .store(total_tokens as u64, Ordering::Relaxed);
+        let total_tokens: u64 = self
+            .doc_tokens
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(*r.value() as u64));
+        self.total_tokens.store(total_tokens, Ordering::Relaxed);
 
-        // From here the bucket map mirrors the committed layout, so rebuilding
-        // the manifest from it is safe.
         self.load_state = if self.unloaded_buckets.is_empty() {
             LoadState::Complete
         } else {
@@ -293,15 +350,27 @@ impl<T: Tokenizer> BM25Index<T> {
         };
 
         if legacy && !loaded_bucket_ids.is_empty() {
-            // Record in memory where each loaded bucket's durable object
-            // lives (generation 0 = legacy object). The next flush commits a
-            // real manifest whose clean buckets keep referencing these legacy
-            // objects until they are rewritten.
             self.update_metadata(|m| {
                 m.buckets = loaded_bucket_ids.iter().map(|id| (*id, 0)).collect();
             });
         }
+        self.legacy_format = false;
+    }
 
+    async fn load_buckets_impl<F>(&mut self, mut f: F, strict: bool) -> Result<(), BM25Error>
+    where
+        F: AsyncFnMut(BucketObject) -> Result<Option<Vec<u8>>, BoxError>,
+    {
+        let (legacy, objects) = self.prepare_bucket_load()?;
+        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
+        for object in objects {
+            let data = f(object).await.map_err(|err| BM25Error::Generic {
+                name: self.name.clone(),
+                source: err,
+            })?;
+            self.apply_loaded_bucket(object, data, legacy, strict, &mut loaded_bucket_ids)?;
+        }
+        self.finish_bucket_load(legacy, &loaded_bucket_ids);
         Ok(())
     }
 
@@ -403,6 +472,26 @@ impl<T: Tokenizer> BM25Index<T> {
         &self,
         now_ms: u64,
         metadata_f: M,
+        f: F,
+    ) -> Result<FlushOutcome, BM25Error>
+    where
+        M: FnOnce(Vec<u8>) -> MFut,
+        MFut: Future<Output = Result<(), BoxError>>,
+        F: FnMut(BucketObject, Vec<u8>) -> FFut,
+        FFut: Future<Output = Result<(), BoxError>>,
+    {
+        self.flush_concurrent_with(now_ms, 1, usize::MAX, metadata_f, f)
+            .await
+    }
+
+    /// Like [`Self::flush_with`], uploading up to `concurrency` (clamped to
+    /// `1..=64`) dirty buckets concurrently within `max_in_flight_bytes`.
+    pub async fn flush_concurrent_with<M, MFut, F, FFut>(
+        &self,
+        now_ms: u64,
+        concurrency: usize,
+        max_in_flight_bytes: usize,
+        metadata_f: M,
         mut f: F,
     ) -> Result<FlushOutcome, BM25Error>
     where
@@ -411,6 +500,8 @@ impl<T: Tokenizer> BM25Index<T> {
         F: FnMut(BucketObject, Vec<u8>) -> FFut,
         FFut: Future<Output = Result<(), BoxError>>,
     {
+        let concurrency = concurrency.clamp(1, 64);
+        let max_in_flight_bytes = max_in_flight_bytes.max(1);
         let has_dirty = self.has_dirty_buckets();
         if has_dirty || self.load_state == LoadState::Partial {
             self.require_loaded()?;
@@ -419,33 +510,14 @@ impl<T: Tokenizer> BM25Index<T> {
             return Ok(FlushOutcome::default());
         }
 
-        // A bucket object only becomes reachable through the manifest, so
-        // dirty buckets always require a metadata commit. Loading can mark
-        // buckets dirty (stale-entry pruning) without bumping the stats
-        // version; force a fresh version in that case.
         if has_dirty && !self.has_pending_metadata_flush() {
             self.update_metadata(|m| m.stats.version += 1);
         }
 
         let mut meta = self.metadata();
         meta.stats.last_saved = now_ms.max(meta.stats.last_saved);
-        // This flush's generation: unique per committed manifest because the
-        // stats version increases monotonically and is claimed exactly once.
         let generation = meta.stats.version;
 
-        // Build the new manifest: dirty buckets move to this generation,
-        // clean buckets keep their committed object. In-memory buckets that
-        // were never persisted (e.g. the empty initial bucket) stay out, and
-        // so do buckets without tokens other than the tail — including empty
-        // objects written by earlier releases: new tokens only go to the
-        // tail, so they would stay empty objects fetched on every open. The
-        // tail is kept so a manifest never becomes empty, which would select
-        // the legacy load path. A metadata-only shell's placeholders have no
-        // tokens yet either, so only a fully loaded index drops clean ones.
-        //
-        // Freeze only the small version list. The caller excludes mutations
-        // across the entire flush; each payload is serialized just before its
-        // upload, bounding extra payload memory to the largest dirty bucket.
         let tail = self.max_bucket_id.load(Ordering::Relaxed);
         let committed = meta.buckets.clone();
         let mut dirty = Vec::new();
@@ -478,8 +550,6 @@ impl<T: Tokenizer> BM25Index<T> {
             }
         })?;
 
-        // Objects the previous manifest referenced that the new one replaces
-        // or drops (bucket rewrites, compaction leftovers, legacy objects).
         let obsolete: Vec<BucketObject> = committed
             .iter()
             .filter(|(id, generation)| manifest.get(id) != Some(generation))
@@ -489,36 +559,98 @@ impl<T: Tokenizer> BM25Index<T> {
             })
             .collect();
 
-        // NOTE: the callbacks are plain `FnMut`/`FnOnce` closures returning a
-        // named future type and take owned `Vec<u8>` blobs: `AsyncFn*` bounds
-        // here make the resulting future's `Send`-ness non-generalizable over
-        // lifetimes (rustc: "implementation of `Send` is not general
-        // enough"), which would break every downstream `tokio::spawn` of a
-        // flush.
-
         // Phase 1: write every dirty bucket to its new immutable object.
-        // Unreachable until the commit below, so any failure here leaves the
-        // previous durable snapshot fully intact.
-        for &(bucket_id, _) in &dirty {
-            let buf = self
-                .serialize_bucket(bucket_id)?
-                .ok_or_else(|| BM25Error::Generic {
+        if concurrency == 1 {
+            for &(bucket_id, _) in &dirty {
+                let buf = self
+                    .serialize_bucket(bucket_id)?
+                    .ok_or_else(|| BM25Error::Generic {
+                        name: self.name.clone(),
+                        source:
+                            "bucket changed during flush; caller must exclude concurrent mutations"
+                                .into(),
+                    })?;
+                f(
+                    BucketObject {
+                        bucket_id,
+                        generation,
+                    },
+                    buf,
+                )
+                .await
+                .map_err(|source| BM25Error::Generic {
                     name: self.name.clone(),
-                    source: "bucket changed during flush; caller must exclude concurrent mutations"
-                        .into(),
+                    source,
                 })?;
-            f(
-                BucketObject {
-                    bucket_id,
-                    generation,
-                },
-                buf,
-            )
-            .await
-            .map_err(|source| BM25Error::Generic {
-                name: self.name.clone(),
-                source,
-            })?;
+            }
+        } else {
+            let mut pending = FuturesUnordered::new();
+            let mut offset = 0usize;
+            let mut in_flight_bytes = 0usize;
+            let mut staged: Option<(u32, Vec<u8>)> = None;
+            let mut first_error: Option<BM25Error> = None;
+
+            while offset < dirty.len() || staged.is_some() || !pending.is_empty() {
+                while first_error.is_none()
+                    && pending.len() < concurrency
+                    && (staged.is_some() || offset < dirty.len())
+                {
+                    let (bucket_id, buf) = match staged.take() {
+                        Some(pair) => pair,
+                        None => {
+                            let bucket_id = dirty[offset].0;
+                            offset += 1;
+                            match self.serialize_bucket(bucket_id) {
+                                Ok(Some(buf)) => (bucket_id, buf),
+                                Ok(None) => {
+                                    first_error = Some(BM25Error::Generic {
+                                        name: self.name.clone(),
+                                        source: "bucket changed during flush; caller must exclude concurrent mutations"
+                                            .into(),
+                                    });
+                                    break;
+                                }
+                                Err(err) => {
+                                    first_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let size = buf.len();
+                    if !pending.is_empty()
+                        && in_flight_bytes.saturating_add(size) > max_in_flight_bytes
+                    {
+                        staged = Some((bucket_id, buf));
+                        break;
+                    }
+                    let fut = f(
+                        BucketObject {
+                            bucket_id,
+                            generation,
+                        },
+                        buf,
+                    );
+                    pending.push(async move { (size, fut.await) });
+                    in_flight_bytes = in_flight_bytes.saturating_add(size);
+                }
+                if let Some((size, result)) = pending.next().await {
+                    in_flight_bytes = in_flight_bytes.saturating_sub(size);
+                    if let Err(source) = result
+                        && first_error.is_none()
+                    {
+                        first_error = Some(BM25Error::Generic {
+                            name: self.name.clone(),
+                            source,
+                        });
+                    }
+                } else if first_error.is_some() {
+                    break;
+                }
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
         }
 
         // Phase 2: the manifest commit — the single atomic point.

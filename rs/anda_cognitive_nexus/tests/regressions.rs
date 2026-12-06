@@ -981,7 +981,8 @@ mod tests {
             .schema_environment(DEFAULT_SPACE)
             .await
             .unwrap()
-            .lock;
+            .lock
+            .clone();
         lock.states.insert(
             "kip://profiles/cognitive-memory".into(),
             PackageState::ValidationOnly,

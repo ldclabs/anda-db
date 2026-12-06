@@ -691,32 +691,43 @@ fn check_get_preconditions(
     }
 
     // Legacy payloads supply the dates; resolve only ETags locally.
-    // The use of the invalid etag "*" means no ETag is equivalent to never matching.
-    let e_tag = logical_e_tag.unwrap_or("*");
     let if_match = options.if_match.take();
     let if_none_match = options.if_none_match.take();
 
     if let Some(if_match) = if_match {
         options.if_unmodified_since = None;
-        if if_match != "*" && if_match.split(',').map(str::trim).all(|tag| tag != e_tag) {
+        let matched = if_match == "*"
+            || logical_e_tag
+                .is_some_and(|e_tag| if_match.split(',').map(str::trim).any(|tag| tag == e_tag));
+        if !matched {
             return Err(Error::Precondition {
                 path: location.to_string(),
-                source: format!("{e_tag} does not match {if_match}").into(),
+                source: format!(
+                    "{} does not match {if_match}",
+                    logical_e_tag.unwrap_or("<none>")
+                )
+                .into(),
             });
         }
     }
 
     if let Some(if_none_match) = if_none_match {
         options.if_modified_since = None;
-        if if_none_match == "*"
-            || if_none_match
-                .split(',')
-                .map(str::trim)
-                .any(|tag| tag == e_tag)
-        {
+        let matched = if_none_match == "*"
+            || logical_e_tag.is_some_and(|e_tag| {
+                if_none_match
+                    .split(',')
+                    .map(str::trim)
+                    .any(|tag| tag == e_tag)
+            });
+        if matched {
             return Err(Error::NotModified {
                 path: location.to_string(),
-                source: format!("{e_tag} matches {if_none_match}").into(),
+                source: format!(
+                    "{} matches {if_none_match}",
+                    logical_e_tag.unwrap_or("<none>")
+                )
+                .into(),
             });
         }
     }

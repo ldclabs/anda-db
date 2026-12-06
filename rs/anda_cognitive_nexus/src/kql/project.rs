@@ -140,9 +140,8 @@ impl Context<'_> {
             // A projection result is a value, not an element, and `?b.status`
             // has to read out of it exactly as `?c.name` reads out of a
             // Concept.
-            Binding::Literal(value) | Binding::Virtual { value, .. } => {
-                crate::view::read_path_in(&self.env, value, &path.path)
-            }
+            Binding::Literal(value) => crate::view::read_path_in(&self.env, value, &path.path),
+            Binding::Virtual(vb) => crate::view::read_path_in(&self.env, &vb.value, &path.path),
             _ => match binding.element().and_then(|id| self.cached_view(id)) {
                 Some(view) => crate::view::read_path_in(&self.env, &view, &path.path),
                 None => Json::Null,

@@ -201,14 +201,28 @@ async fn test_legacy_load_reconciles_duplicate_token_bucket_ownership() {
         .expect("bucket 0 must be persisted")
         .clone();
 
+    #[derive(Serialize)]
+    struct LegacyBM25Metadata<'a> {
+        name: &'a str,
+        config: &'a BM25Config,
+        stats: &'a BM25Stats,
+    }
+    #[derive(Serialize)]
+    struct LegacyBM25IndexRef<'a> {
+        metadata: LegacyBM25Metadata<'a>,
+    }
+
     let mut metadata = index.metadata();
     metadata.stats.version += 1;
     metadata.stats.max_bucket_id = 1;
-    metadata.buckets = BTreeMap::new(); // legacy: no manifest
     let mut metadata_buf = Vec::new();
     cbor2::to_writer(
-        &BM25IndexRef {
-            metadata: &metadata,
+        &LegacyBM25IndexRef {
+            metadata: LegacyBM25Metadata {
+                name: &metadata.name,
+                config: &metadata.config,
+                stats: &metadata.stats,
+            },
         },
         &mut metadata_buf,
     )
@@ -292,14 +306,28 @@ async fn test_legacy_format_loads_and_upgrades_on_first_flush() {
         "scenario must span several buckets"
     );
 
+    #[derive(Serialize)]
+    struct LegacyBM25Metadata<'a> {
+        name: &'a str,
+        config: &'a BM25Config,
+        stats: &'a BM25Stats,
+    }
+    #[derive(Serialize)]
+    struct LegacyBM25IndexRef<'a> {
+        metadata: LegacyBM25Metadata<'a>,
+    }
+
     // Transform the store into the legacy layout: strip the manifest from
     // the metadata and re-key every bucket object to generation 0.
-    let mut legacy_meta = index.metadata();
-    legacy_meta.buckets = BTreeMap::new();
+    let legacy_meta = index.metadata();
     let mut metadata_buf = Vec::new();
     cbor2::to_writer(
-        &BM25IndexRef {
-            metadata: &legacy_meta,
+        &LegacyBM25IndexRef {
+            metadata: LegacyBM25Metadata {
+                name: &legacy_meta.name,
+                config: &legacy_meta.config,
+                stats: &legacy_meta.stats,
+            },
         },
         &mut metadata_buf,
     )
@@ -910,13 +938,20 @@ async fn test_flush_drops_empty_non_tail_buckets_but_shell_keeps_placeholders() 
         "empty_buckets".to_string(),
         default_tokenizer(),
         Some(BM25Config {
-            bucket_overload_size: 1,
+            bucket_overload_size: BM25Config::MIN_BUCKET_OVERLOAD_SIZE,
             ..Default::default()
         }),
     );
-    index.insert(1, "alpha", 0).unwrap();
-    index.insert(2, "bravo", 0).unwrap();
-    index.insert(3, "charlie", 0).unwrap();
+    // Two 14-char tokens (~48 B + doc_entry) exceed half of
+    // MIN_BUCKET_OVERLOAD_SIZE (64), so each document starts a fresh bucket.
+    let alpha = "alphaaaaaaaaaa alphaaaaaaaaaab";
+    let bravo = "bravoooooooooo bravoooooooooop";
+    let charlie = "charlieeeeeeee charlieeeeeeeef";
+    let delta = "deltaaaaaaaaaa deltaaaaaaaaaab";
+    let charlie_delta = format!("{charlie} {delta}");
+    index.insert(1, alpha, 0).unwrap();
+    index.insert(2, bravo, 0).unwrap();
+    index.insert(3, charlie, 0).unwrap();
     let mut store = MemStore::default();
     flush_to(&index, &mut store, 1).await;
     assert_eq!(store.buckets.len(), 3);
@@ -938,7 +973,7 @@ async fn test_flush_drops_empty_non_tail_buckets_but_shell_keeps_placeholders() 
     // A fully loaded index drops the empty bucket at its next flush.
     let loaded = load_from(&store).await;
     assert_eq!(loaded.len(), 2);
-    loaded.insert(4, "charlie delta", 3).unwrap();
+    loaded.insert(4, &charlie_delta, 3).unwrap();
     let outcome = flush_to(&loaded, &mut store, 4).await;
     assert!(outcome.obsolete.contains(&bucket0));
     assert!(!loaded.buckets.contains_key(&0));
@@ -946,17 +981,82 @@ async fn test_flush_drops_empty_non_tail_buckets_but_shell_keeps_placeholders() 
 
     // Emptying a non-tail bucket drops it; the tail stays even when empty.
     let tail = loaded.max_bucket_id.load(Ordering::Relaxed);
-    assert!(loaded.remove(2, "bravo", 5));
-    assert!(loaded.remove(4, "charlie delta", 5));
+    assert!(loaded.remove(2, bravo, 5));
+    assert!(loaded.remove(4, &charlie_delta, 5));
     flush_to(&loaded, &mut store, 6).await;
     let reloaded = load_from(&store).await;
     assert_eq!(reloaded.len(), 1);
-    assert_eq!(reloaded.search("charlie", 10, None).len(), 1);
+    assert_eq!(reloaded.search(charlie, 10, None).len(), 1);
     let ids: BTreeSet<u32> = store.buckets.keys().map(|o| o.bucket_id).collect();
     assert!(ids.contains(&tail));
     assert!(!ids.contains(&1));
     reloaded.insert(5, "echo", 7).unwrap();
     assert_eq!(reloaded.search("echo", 10, None).len(), 1);
+}
+
+#[tokio::test]
+async fn test_legacy_max_bucket_id_guard_and_config_clamp() {
+    let index = BM25Index::new(
+        "clamped".to_string(),
+        default_tokenizer(),
+        Some(BM25Config {
+            bucket_overload_size: 1,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        index.metadata().config.bucket_overload_size,
+        BM25Config::MIN_BUCKET_OVERLOAD_SIZE
+    );
+
+    #[derive(Serialize)]
+    struct LegacyMeta<'a> {
+        name: &'a str,
+        config: &'a BM25Config,
+        stats: &'a BM25Stats,
+    }
+    #[derive(Serialize)]
+    struct LegacyRoot<'a> {
+        metadata: LegacyMeta<'a>,
+    }
+    let mut meta = index.metadata();
+    meta.stats.max_bucket_id = MAX_LEGACY_BUCKET_ID + 1;
+    let mut raw = Vec::new();
+    cbor2::to_writer(
+        &LegacyRoot {
+            metadata: LegacyMeta {
+                name: &meta.name,
+                config: &meta.config,
+                stats: &meta.stats,
+            },
+        },
+        &mut raw,
+    )
+    .unwrap();
+    let mut loaded = BM25Index::load_metadata(default_tokenizer(), &raw[..]).unwrap();
+    let err = loaded
+        .load_buckets(async |_| Ok(None))
+        .await
+        .expect_err("corrupted legacy max_bucket_id must be rejected");
+    assert!(err.to_string().contains("max_bucket_id"), "{err}");
+
+    // Present empty manifest must NOT trigger legacy scan of generation-0 buckets.
+    let mut empty_modern = Vec::new();
+    let mut modern_meta = index.metadata();
+    modern_meta.stats.max_bucket_id = 0;
+    modern_meta.buckets = BTreeMap::new();
+    cbor2::to_writer(
+        &BM25IndexRef {
+            metadata: &modern_meta,
+        },
+        &mut empty_modern,
+    )
+    .unwrap();
+    let mut modern = BM25Index::load_metadata(default_tokenizer(), &empty_modern[..]).unwrap();
+    modern
+        .load_buckets_strict(async |_| panic!("modern empty manifest must not probe bucket 0"))
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -1602,7 +1702,7 @@ async fn test_remove_keeps_bucket_token_recreated_by_concurrent_insert() {
         // insert's phase 2 would only bump this bucket's accounting.
         index
             .postings
-            .insert("alpha".to_string(), (0, vec![(2u64, 1usize)]));
+            .insert(SharedToken::new("alpha"), (0, vec![(2u64, 1usize)]));
         index.doc_tokens.insert(2, 1);
         index.total_tokens.fetch_add(1, Ordering::Relaxed);
         bucket0.doc_ids.insert(2);
@@ -2224,7 +2324,7 @@ fn posting_snapshot(index: &BM25Index<TokenizerChain>) -> BTreeMap<String, Vec<(
         .map(|entry| {
             let mut docs: Vec<(u64, usize)> = entry.value().1.to_vec();
             docs.sort_unstable();
-            (entry.key().clone(), docs)
+            (entry.key().to_string(), docs)
         })
         .collect()
 }

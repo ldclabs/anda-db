@@ -120,7 +120,7 @@ fn provisioning_a_caller_fits_the_stack_budget() {
             .unwrap();
         let environment = nexus.store.schema_environment(DEFAULT_SPACE).await.unwrap();
         nexus
-            .ensure_schema("tenant_space", environment.lock)
+            .ensure_schema("tenant_space", environment.lock.clone())
             .await
             .unwrap();
     });

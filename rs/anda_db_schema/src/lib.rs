@@ -48,6 +48,7 @@
 // are used inside this crate itself (e.g. by [`Resource`]).
 extern crate self as anda_db_schema;
 
+mod doc_serde;
 mod document;
 mod error;
 mod field;

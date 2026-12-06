@@ -102,24 +102,26 @@ fn script_runs(text: &str) -> Vec<(&str, bool)> {
 
 /// Collects segmenter output under the pipeline's tail rules: noise filter,
 /// order-preserving dedupe, per-text cap.
+///
+/// Borrows deduplication keys directly from the normalized input string so each
+/// unique token allocates only once (in `tokens`).
 #[derive(Default)]
-struct TokenSink {
-    seen: HashSet<String>,
+struct TokenSink<'a> {
+    seen: HashSet<&'a str>,
     tokens: Vec<String>,
 }
 
-impl TokenSink {
-    fn push(&mut self, raw: &str) {
+impl<'a> TokenSink<'a> {
+    fn push(&mut self, raw: &'a str) {
         let token = raw.trim();
         // Keep only tokens that carry at least one letter or digit: pure
         // punctuation/whitespace/emoji segments are FTS noise.
         if !token.chars().any(char::is_alphanumeric) {
             return;
         }
-        if self.is_full() || self.seen.contains(token) {
+        if self.is_full() || !self.seen.insert(token) {
             return;
         }
-        self.seen.insert(token.to_owned());
         self.tokens.push(token.to_owned());
     }
 
@@ -134,7 +136,14 @@ impl TokenSink {
 /// every other run — Latin, Cyrillic, Arabic, digits — splits on UAX#29 word
 /// boundaries, which jieba cannot do outside ASCII.
 pub fn tokenize_for_search(text: &str) -> Vec<String> {
-    let truncated: String = text.chars().take(MAX_CHARS_PER_TEXT).collect();
+    let truncated = if text.len() <= MAX_CHARS_PER_TEXT {
+        text
+    } else {
+        match text.char_indices().nth(MAX_CHARS_PER_TEXT) {
+            Some((end, _)) => &text[..end],
+            None => text,
+        }
+    };
     // NFKC first (full-width → half-width, compatibility forms), then a full
     // Unicode lowercase, then per-script search folding — so "ＡＩ" and "Ai"
     // both index as "ai", "партнёр" as "партнер".

@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 cbor2 = { workspace = true }
 dashmap = { workspace = true }
+futures = { workspace = true, features = ["alloc"] }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

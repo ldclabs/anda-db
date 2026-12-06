@@ -149,12 +149,15 @@ impl Context<'_> {
             .await?;
         self.charge(ids.len())?;
         for aid in ids {
-            let Some(Element::Activity(row)) = self.load_unattached(aid).await? else {
+            let Some(loaded) = self.load_unattached(aid).await? else {
+                continue;
+            };
+            let Element::Activity(row) = loaded.as_ref() else {
                 continue;
             };
             if !self
                 .authority
-                .may_read(&Element::Activity(row.clone()), self.auth)
+                .may_read(&loaded, self.auth)
                 .is_some_and(|v| v.content)
             {
                 continue;

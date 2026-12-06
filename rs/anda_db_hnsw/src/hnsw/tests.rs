@@ -1077,18 +1077,19 @@ fn test_forward_edges_never_point_below_their_layer() {
         "the corpus never raised the max layer, so nothing was exercised"
     );
 
-    let nodes = index.nodes.pin();
-    for (_, node) in nodes.iter() {
+    let graph = index.graph.read();
+    for node in graph.iter_nodes() {
         for (layer, neighbors) in node.neighbors.iter().enumerate() {
-            for &(neighbor_id, _) in neighbors.iter() {
-                let neighbor = nodes
-                    .get(&neighbor_id)
-                    .unwrap_or_else(|| panic!("edge to unknown node {neighbor_id}"));
+            for &neighbor_slot in neighbors.iter() {
+                let neighbor = graph
+                    .get_slot(neighbor_slot)
+                    .unwrap_or_else(|| panic!("edge to unknown slot {neighbor_slot}"));
                 assert!(
                     neighbor.layer as usize >= layer,
-                    "node {} has a layer-{layer} edge to node {neighbor_id}, \
+                    "node {} has a layer-{layer} edge to node {}, \
                      which only exists up to layer {}",
                     node.id,
+                    neighbor.id,
                     neighbor.layer
                 );
             }
@@ -1103,32 +1104,25 @@ fn test_remove_repairs_entry_point_and_max_layer() {
         ..Default::default()
     };
     let index = HnswIndex::new("anda_db_hnsw".to_string(), Some(config));
-    let nodes = index.nodes.pin();
-    nodes.insert(
-        1,
-        Arc::new(GraphNode::from(HnswNode {
-            id: 1,
-            layer: 3,
-            vector: vec![bf16::from_f32(1.0), bf16::from_f32(1.0)],
-            neighbors: vec![
-                SmallVec::new(),
-                SmallVec::new(),
-                SmallVec::new(),
-                SmallVec::new(),
-            ],
-            version: 1,
-        })),
-    );
-    nodes.insert(
-        2,
-        Arc::new(GraphNode::from(HnswNode {
-            id: 2,
-            layer: 1,
-            vector: vec![bf16::from_f32(2.0), bf16::from_f32(2.0)],
-            neighbors: vec![SmallVec::new(), SmallVec::new()],
-            version: 1,
-        })),
-    );
+    {
+        let mut graph = index.graph.write();
+        let s1 = graph.alloc_slot("test").unwrap();
+        graph.set_node(Arc::new(GraphNode::new(
+            1,
+            s1,
+            3,
+            vec![bf16::from_f32(1.0), bf16::from_f32(1.0)],
+            vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        )));
+        let s2 = graph.alloc_slot("test").unwrap();
+        graph.set_node(Arc::new(GraphNode::new(
+            2,
+            s2,
+            1,
+            vec![bf16::from_f32(2.0), bf16::from_f32(2.0)],
+            vec![Vec::new(), Vec::new()],
+        )));
+    }
     index.ids.write().add(1);
     index.ids.write().add(2);
     *index.entry_point.write() = (1, 3);
@@ -1423,9 +1417,12 @@ fn test_select_neighbors_invalid_bf16_and_pending_metadata_flush() {
     assert!(index.has_pending_metadata_flush());
 
     let mut layer_cache = SearchWorkspace::default();
+    let graph = index.graph.read();
     assert!(matches!(
-        index.search_layer_into(
+        index.search_layer_locked(
+            &graph,
             &crate::distance::PreparedQuery::new(DistanceMetric::Euclidean, &[0.0, 0.0]),
+            u32::MAX,
             u64::MAX,
             0,
             0,
@@ -1434,6 +1431,7 @@ fn test_select_neighbors_invalid_bf16_and_pending_metadata_flush() {
         ),
         Err(HnswError::NotFound { id: u64::MAX, .. })
     ));
+    drop(graph);
 
     let mut pair_cache = FxHashMap::default();
     let simple = index
@@ -1617,7 +1615,7 @@ fn test_corrupt_entry_point_fails_search_but_insert_self_heals() {
     // The next insert self-heals the entry point and search recovers.
     index.insert_f32(2, vec![2.0, 2.0], 0).unwrap();
     let entry_id = index.entry_point.read().0;
-    assert!(index.nodes.pin().contains_key(&entry_id));
+    assert!(index.graph.read().contains_id(entry_id));
     let results = index.search_f32(&[1.0, 1.0], 2).unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].0, 1);

@@ -440,7 +440,8 @@ async fn a_promotion_joins_the_lineages_and_keeps_exact_references() {
         .schema_environment(DEFAULT_SPACE)
         .await
         .unwrap()
-        .lock;
+        .lock
+        .clone();
     lock.packages
         .insert("kip://test/music".into(), "1.1.0".into());
     nexus.activate_schema(DEFAULT_SPACE, lock).await.unwrap();

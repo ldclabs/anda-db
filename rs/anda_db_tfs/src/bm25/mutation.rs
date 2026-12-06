@@ -67,9 +67,9 @@ impl<T: Tokenizer> BM25Index<T> {
         }
         for (owner, size) in charges {
             let mut bucket = self.buckets.entry(owner).or_default();
-            bucket.size += size;
+            bucket.size = bucket.size.saturating_add(size);
             if bucket.doc_ids.insert(id) {
-                bucket.size += doc_entry;
+                bucket.size = bucket.size.saturating_add(doc_entry);
             }
             bucket.mark_dirty();
         }
@@ -86,10 +86,11 @@ impl<T: Tokenizer> BM25Index<T> {
     /// No posting is ever exposed with a temporary owner. Each new token visits
     /// only the current tail and, if full, the next tail: no pending-list rescan.
     fn append_posting(&self, token: String, id: u64, freq: usize, doc_entry: usize) -> Option<u32> {
-        if let Some(mut posting) = self.postings.get_mut(&token) {
+        if let Some(mut posting) = self.postings.get_mut(token.as_str()) {
             posting.1.push((id, freq));
             return Some(posting.0);
         }
+        let token = SharedToken::new(token);
         loop {
             let owner = self.max_bucket_id.load(Ordering::Acquire);
             // The same bucket -> posting order as unlist_if_unowned.
@@ -107,11 +108,13 @@ impl<T: Tokenizer> BM25Index<T> {
                     } else {
                         doc_entry
                     };
+                    let next_owner = owner.checked_add(1);
                     if bucket.tokens.is_empty()
+                        || next_owner.is_none()
                         || bucket.size.saturating_add(size).saturating_add(extra_doc)
                             < self.config.bucket_overload_size
                     {
-                        bucket.size += size + extra_doc;
+                        bucket.size = bucket.size.saturating_add(size).saturating_add(extra_doc);
                         bucket.tokens.insert(token);
                         bucket.doc_ids.insert(id);
                         bucket.mark_dirty();
@@ -123,9 +126,11 @@ impl<T: Tokenizer> BM25Index<T> {
             }
             drop(bucket);
             // A competing writer may already have opened a tail. Reuse it.
-            self.max_bucket_id
-                .compare_exchange(owner, owner + 1, Ordering::AcqRel, Ordering::Acquire)
-                .ok();
+            if let Some(next) = owner.checked_add(1) {
+                self.max_bucket_id
+                    .compare_exchange(owner, next, Ordering::AcqRel, Ordering::Acquire)
+                    .ok();
+            }
         }
     }
 
@@ -147,7 +152,7 @@ impl<T: Tokenizer> BM25Index<T> {
     /// Rechecks emptiness under the posting lock, releases it, then rechecks
     /// ownership under the bucket lock. A concurrent insert may append to or
     /// recreate a list between either check and must keep its registration.
-    fn remove_empty_postings(&self, tokens: Vec<(u32, String)>) {
+    fn remove_empty_postings(&self, tokens: Vec<(u32, SharedToken)>) {
         for (owner, token) in tokens {
             if self
                 .postings
@@ -226,8 +231,11 @@ impl<T: Tokenizer> BM25Index<T> {
         let mut removals = Removals::default();
         let mut removed_freqs = 0usize;
         for token in token_freqs.keys() {
-            if let Some(mut posting) = self.postings.get_mut(token) {
-                removed_freqs += removals.retain(token, &mut posting, |(doc_id, _)| *doc_id != id);
+            if let Some(mut entry) = self.postings.get_mut(token.as_str()) {
+                let (key, posting) = entry.pair_mut();
+                removed_freqs =
+                    removed_freqs
+                        .saturating_add(removals.retain(key, posting, |(doc_id, _)| *doc_id != id));
             }
         }
         // A document's entries add up to its token count. Any other total
@@ -328,7 +336,7 @@ impl<T: Tokenizer> BM25Index<T> {
         for id in ids {
             if let Some((_, tokens)) = self.doc_tokens.remove(id) {
                 removed_docs += 1;
-                removed_tokens += tokens as u64;
+                removed_tokens = removed_tokens.saturating_add(tokens as u64);
                 token_counts.insert(*id, tokens);
             }
         }

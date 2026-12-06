@@ -63,7 +63,7 @@ pub struct Transaction {
     /// Captured once at the start: a transaction evaluates against one
     /// consistent environment snapshot (§32.5), so an activation racing
     /// alongside cannot change what half of it means.
-    pub env: SchemaEnvironment,
+    pub env: std::sync::Arc<SchemaEnvironment>,
     /// Whether this run may become durable.
     pub dry_run: bool,
     /// What the caller may do here, resolved before the transaction opened.
@@ -181,7 +181,7 @@ impl Transaction {
     fn at_context(
         store: &Store,
         cx: WriteContext,
-        env: SchemaEnvironment,
+        env: std::sync::Arc<SchemaEnvironment>,
         dry_run: bool,
         authority: EffectiveAuthority,
         auth: AuthContext,

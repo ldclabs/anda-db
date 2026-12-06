@@ -44,6 +44,11 @@ where
     delimited(skip_ws_and_comments, f, skip_ws_and_comments)
 }
 
+/// Returns the slice remaining after skipping leading whitespace and `//` line comments.
+pub(crate) fn peek_after_ws(input: &str) -> &str {
+    skip_ws_and_comments(input).map_or(input, |(rest, ())| rest)
+}
+
 /// Skips whitespace and line comments.
 pub(super) fn skip_ws_and_comments(input: &str) -> IResult<&str, (), VerboseError<&str>> {
     let mut remaining = input;

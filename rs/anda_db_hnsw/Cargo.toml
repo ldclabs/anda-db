@@ -20,7 +20,6 @@ half = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true, features = ["serde", "const_new"] }
 parking_lot = { workspace = true }
-papaya = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 log = { workspace = true }
 rustc-hash = { workspace = true }

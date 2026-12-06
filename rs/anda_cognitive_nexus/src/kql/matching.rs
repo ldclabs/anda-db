@@ -990,7 +990,10 @@ impl Context<'_> {
                 if self.existential {
                     self.charge(1)?;
                 }
-                let Some(crate::store::Element::Proposition(row)) = self.load(id).await? else {
+                let Some(loaded) = self.load(id).await? else {
+                    continue;
+                };
+                let crate::store::Element::Proposition(row) = loaded.as_ref() else {
                     continue;
                 };
                 if !self.readable_tuple(id) {
@@ -1001,7 +1004,7 @@ impl Context<'_> {
                 // down at all, so the whole tuple is.
                 if !tuple_matches(
                     &self.env,
-                    &row,
+                    row,
                     subject_keys.as_deref(),
                     object_keys.as_deref(),
                     &predicates,
@@ -1305,7 +1308,7 @@ impl Context<'_> {
                                 &vars,
                                 &mut solution,
                                 edge,
-                                Binding::Virtual { identity, value },
+                                Binding::virtual_value(identity, value),
                             ) {
                                 continue 'references;
                             }
@@ -1754,7 +1757,10 @@ impl Context<'_> {
         let historical = self.is_historical();
         let mut out = Vec::new();
         for id in ids {
-            let Some(crate::store::Element::Proposition(row)) = self.load(id).await? else {
+            let Some(loaded) = self.load(id).await? else {
+                continue;
+            };
+            let crate::store::Element::Proposition(row) = loaded.as_ref() else {
                 continue;
             };
             if !self.readable_tuple(id) {
@@ -1816,7 +1822,10 @@ impl Context<'_> {
             let mut subjects: Vec<Endpoint> = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for id in ids {
-                let Some(crate::store::Element::Proposition(row)) = self.load(id).await? else {
+                let Some(loaded) = self.load(id).await? else {
+                    continue;
+                };
+                let crate::store::Element::Proposition(row) = loaded.as_ref() else {
                     continue;
                 };
                 if !self.readable_tuple(id) {
@@ -2089,7 +2098,7 @@ fn value_binding(value: Json, is_reference: bool) -> Binding {
 fn belief_binding(target: Json, value: Json) -> Binding {
     let identity =
         super::binding::value_key(&serde_json::json!(["belief", target, value.get("basis")]));
-    Binding::Virtual { identity, value }
+    Binding::virtual_value(identity, value)
 }
 
 fn identity_matcher(matcher: &ObjectMatcher) -> bool {
@@ -2168,7 +2177,7 @@ impl Context<'_> {
     ) -> impl Future<Output = Result<Solutions, KipError>> + Send {
         Box::pin(async move {
             self.projected = true;
-            let policy = self.policy.clone();
+            let policy = self.ensure_policy().await?.clone();
             let at = self.at.clone();
 
             // When the target is a variable an earlier pattern bound, the result
@@ -2324,7 +2333,7 @@ impl Context<'_> {
     ) -> impl Future<Output = Result<Solutions, KipError>> + Send {
         Box::pin(async move {
             self.projected = true;
-            let policy = self.policy.clone();
+            let policy = self.ensure_policy().await?.clone();
             let at = self.at.clone();
 
             let predicate_ref = match self.predicate_atom(predicate)? {

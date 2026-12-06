@@ -80,7 +80,20 @@ impl Collection {
         // id forever; a cancelled add poisons the handle and the reopen
         // repair scan (bounded by the allocation watermark) recovers or
         // retires the id.
-        let id = self.max_document_id.fetch_add(1, Ordering::Acquire) + 1;
+        let id = loop {
+            let cur = self.max_document_id.load(Ordering::Acquire);
+            let next = cur.checked_add(1).ok_or_else(|| DBError::Generic {
+                name: self.name.clone(),
+                source: "document id counter exhausted (u64::MAX)".into(),
+            })?;
+            if self
+                .max_document_id
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break next;
+            }
+        };
         doc.set_id(id);
         let path = Self::doc_path(id);
         let data = self.storage.encode_document(&path, &doc)?;
@@ -291,14 +304,17 @@ impl Collection {
             .get::<DocumentOwned>(&Self::doc_path(id))
             .await?;
         let mut doc = Document::try_from_doc(self.schema(), doc)?;
-        let old_doc = doc.clone();
 
-        // apply the new values
+        // Apply the new values, recording previous values only for changed
+        // fields so no-op and non-indexed updates skip cloning the full doc.
         let mut fields_keys = FxHashSet::default();
+        let mut prev_fields: Vec<(String, Option<Fv>)> = Vec::with_capacity(fields.len());
         for (field_name, fv) in fields {
+            let prev = doc.get_field(&field_name).cloned();
             doc.set_field(&field_name, fv)?;
-            if doc.get_field(&field_name) != old_doc.get_field(&field_name) {
-                fields_keys.insert(field_name);
+            if doc.get_field(&field_name) != prev.as_ref() {
+                fields_keys.insert(field_name.clone());
+                prev_fields.push((field_name, prev));
             }
         }
 
@@ -308,98 +324,132 @@ impl Collection {
         let path = Self::doc_path(id);
         let data = self.storage.encode_document(&path, &doc)?;
 
-        // The stored document was structurally validated above, and set_field
-        // validates every replacement against the write budget. Revalidating
-        // unchanged fields against newer admission limits would prevent even
-        // a status update on a valid, oversized legacy conversation.
-
-        let _keys = self.unique_key_lease(&[&old_doc, &doc]).await?;
-
-        // Persist the old indexable values before changing either side of the
-        // document/index pair. The intent is cleared only by a successful
-        // full flush after both sides are durable.
-        self.record_mutation_intent(id, Some(&old_doc), Some(&doc))
-            .await?;
+        // Check whether any index depends on any changed field. When no index
+        // is affected, the single conditional `PutMode::Update(ver)` is already
+        // atomic, so we can skip cloning `old_doc`, unique-key leases, and the
+        // mutation-intent object write altogether.
+        let touches_btree = self.btree_indexes.iter().any(|index| {
+            fields_keys
+                .iter()
+                .any(|field| self.index_hooks.btree_index_depends_on(index, field))
+        });
+        let touches_bm25 = self.bm25_indexes.iter().any(|index| {
+            let vf = index.virtual_field();
+            fields_keys.iter().any(|v| vf.contains(v))
+        });
+        let touches_hnsw = self
+            .hnsw_indexes
+            .iter()
+            .any(|index| fields_keys.contains(index.field_name()));
+        let touches_any_index = touches_btree || touches_bm25 || touches_hnsw;
 
         let now_ms = unix_ms();
-
+        let old_doc = if touches_any_index {
+            let mut old = doc.clone();
+            for (field_name, prev) in prev_fields {
+                match prev {
+                    Some(v) => {
+                        old.set_field(&field_name, v)?;
+                    }
+                    None => {
+                        old.remove_field(&field_name);
+                    }
+                }
+            }
+            Some(old)
+        } else {
+            None
+        };
         let mut undo = Vec::new();
+        let _keys = if let Some(old_doc) = old_doc.as_ref() {
+            let keys = self.unique_key_lease(&[old_doc, &doc]).await?;
+            // Persist the old indexable values before changing either side of
+            // the document/index pair. The intent is cleared only by a
+            // successful full flush after both sides are durable.
+            self.record_mutation_intent(id, Some(old_doc), Some(&doc))
+                .await?;
 
-        // update the indexes
-        let rt: Result<(), DBError> = (|| {
-            for index in &self.btree_indexes {
-                if fields_keys
-                    .iter()
-                    .any(|field| self.index_hooks.btree_index_depends_on(index, field))
-                {
-                    let old_value = self
-                        .index_hooks
-                        .btree_index_value(index, &old_doc)
-                        .unwrap_or(Cow::Owned(FieldValue::Null));
-                    let new_value = self
-                        .index_hooks
-                        .btree_index_value(index, &doc)
-                        .unwrap_or(Cow::Owned(FieldValue::Null));
+            // update the indexes
+            let rt: Result<(), DBError> = (|| {
+                if touches_btree {
+                    for index in &self.btree_indexes {
+                        if fields_keys
+                            .iter()
+                            .any(|field| self.index_hooks.btree_index_depends_on(index, field))
+                        {
+                            let old_value = self
+                                .index_hooks
+                                .btree_index_value(index, old_doc)
+                                .unwrap_or(Cow::Owned(FieldValue::Null));
+                            let new_value = self
+                                .index_hooks
+                                .btree_index_value(index, &doc)
+                                .unwrap_or(Cow::Owned(FieldValue::Null));
 
-                    let result = index.update(id, &old_value, &new_value, now_ms);
-                    undo.push(IndexUndo::BTreeChanged(index, old_value, new_value));
-                    result?;
-                }
-            }
-
-            for index in &self.bm25_indexes {
-                let fields = index.virtual_field();
-                if fields_keys.iter().any(|v| fields.contains(v)) {
-                    let old = self.index_hooks.bm25_index_value(index, &old_doc);
-                    let new = self.index_hooks.bm25_index_value(index, &doc);
-                    if old == new {
-                        continue;
-                    }
-                    if let Some(text) = old {
-                        index.remove(id, &text, now_ms);
-                        undo.push(IndexUndo::BM25Removed(index, text));
-                    }
-
-                    if let Some(text) = new {
-                        index.insert(id, &text, now_ms)?;
-                        undo.push(IndexUndo::BM25Added(index, text));
+                            let result = index.update(id, &old_value, &new_value, now_ms);
+                            undo.push(IndexUndo::BTreeChanged(index, old_value, new_value));
+                            result?;
+                        }
                     }
                 }
-            }
 
-            for index in &self.hnsw_indexes {
-                let field_name = index.field_name();
-                if fields_keys.contains(field_name) {
-                    let old = self.index_hooks.hnsw_index_value(index, &old_doc);
-                    let new = self.index_hooks.hnsw_index_value(index, &doc);
-                    if old == new {
-                        continue;
-                    }
-                    if let Some(vector) = old {
-                        index.remove(id, now_ms);
-                        undo.push(IndexUndo::HnswRemoved(index, vector));
-                    }
+                if touches_bm25 {
+                    for index in &self.bm25_indexes {
+                        let fields = index.virtual_field();
+                        if fields_keys.iter().any(|v| fields.contains(v)) {
+                            let old = self.index_hooks.bm25_index_value(index, old_doc);
+                            let new = self.index_hooks.bm25_index_value(index, &doc);
+                            if old == new {
+                                continue;
+                            }
+                            if let Some(text) = old {
+                                index.remove(id, &text, now_ms);
+                                undo.push(IndexUndo::BM25Removed(index, text));
+                            }
 
-                    if let Some(vector) = new {
-                        undo.push(IndexUndo::HnswAdded(index));
-                        index.insert(id, vector.into_owned(), now_ms)?;
+                            if let Some(text) = new {
+                                index.insert(id, &text, now_ms)?;
+                                undo.push(IndexUndo::BM25Added(index, text));
+                            }
+                        }
                     }
                 }
-            }
 
-            Ok(())
-        })();
+                if touches_hnsw {
+                    for index in &self.hnsw_indexes {
+                        let field_name = index.field_name();
+                        if fields_keys.contains(field_name) {
+                            let old = self.index_hooks.hnsw_index_value(index, old_doc);
+                            let new = self.index_hooks.hnsw_index_value(index, &doc);
+                            if old == new {
+                                continue;
+                            }
+                            if let Some(vector) = old {
+                                index.remove(id, now_ms);
+                                undo.push(IndexUndo::HnswRemoved(index, vector));
+                            }
 
-        if let Err(err) = rt {
-            if !self.rollback_indexes(id, undo, now_ms) {
-                // Memory and storage are diverged in a way this handle no
-                // longer tracks; recover on reopen, exactly like the unknown
-                // storage outcome below. `remove_impl` poisons unconditionally
-                // on its equivalent path for the same reason.
-                self.poison("Collection::update");
+                            if let Some(vector) = new {
+                                undo.push(IndexUndo::HnswAdded(index));
+                                index.insert(id, vector.into_owned(), now_ms)?;
+                            }
+                        }
+                    }
+                }
+
+                Ok(())
+            })();
+
+            if let Err(err) = rt {
+                if !self.rollback_indexes(id, undo, now_ms) {
+                    self.poison("Collection::update");
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+            Some(keys)
+        } else {
+            None
+        };
 
         // persist the updated document with update version
         if let Err(err) = self

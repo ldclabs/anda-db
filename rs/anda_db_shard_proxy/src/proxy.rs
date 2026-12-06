@@ -269,10 +269,24 @@ fn add_forwarded_headers(
     }
 
     if let Some(ip) = client_ip {
-        let xff = match headers.get(X_FORWARDED_FOR).and_then(|v| v.to_str().ok()) {
-            Some(existing) => format!("{existing}, {ip}"),
-            None => ip.to_string(),
-        };
+        let mut xff = String::new();
+        for existing in headers
+            .get_all(X_FORWARDED_FOR)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if !xff.is_empty() {
+                xff.push_str(", ");
+            }
+            xff.push_str(existing);
+        }
+        if !xff.is_empty() {
+            xff.push_str(", ");
+        }
+        use std::fmt::Write as _;
+        let _ = write!(xff, "{ip}");
         if let Ok(value) = HeaderValue::from_str(&xff) {
             headers.insert(X_FORWARDED_FOR, value);
         }

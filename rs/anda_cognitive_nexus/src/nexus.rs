@@ -22,8 +22,10 @@ use anda_kip::{
     Command, CommandType, Executor, Json, KipError, Operation, Request, Response, SpaceSelector,
 };
 use async_trait::async_trait;
+use futures::StreamExt;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
 use crate::governance::approval::Approved;
 use crate::governance::rows::principal_class;
@@ -45,6 +47,24 @@ use crate::store::space::SpaceDraft;
 /// The default MemorySpace a request runs against when it names none.
 pub const DEFAULT_SPACE: &str = "kip:space:default";
 
+/// Shared guard over the global Nexus lock and one MemorySpace's lock.
+///
+/// Field declaration order guarantees the space lock drops before the global lock.
+pub(crate) struct SpaceReadGuard<'a> {
+    _space: OwnedRwLockReadGuard<()>,
+    _global: RwLockReadGuard<'a, ()>,
+}
+
+/// Shared global guard plus an exclusive lock over one MemorySpace.
+///
+/// Allows single-space KML transactions on disjoint spaces to execute
+/// concurrently while global operations (`flush`, governance, `DEFINE`, poison
+/// recovery) acquire `lock.write()` exclusively.
+pub(crate) struct SpaceWriteGuard<'a> {
+    _space: OwnedRwLockWriteGuard<()>,
+    _global: RwLockReadGuard<'a, ()>,
+}
+
 /// A KIP 2.0 Cognitive Nexus backed by Anda DB.
 #[derive(Clone)]
 pub struct CognitiveNexus {
@@ -53,6 +73,9 @@ pub struct CognitiveNexus {
     /// The Space a request runs against when its envelope names none.
     default_space: String,
     pub(crate) lock: Arc<RwLock<()>>,
+    /// Per-space read/write locks; always acquired *after* `lock.read()` and
+    /// *before* `approval_lock`.
+    space_locks: Arc<parking_lot::Mutex<FxHashMap<String, Arc<RwLock<()>>>>>,
     approval_lock: Arc<Mutex<()>>,
     pub(crate) resume_verifiers: Arc<crate::attention::resume::ResumeVerifiers>,
 }
@@ -66,15 +89,27 @@ impl std::fmt::Debug for CognitiveNexus {
 }
 
 impl CognitiveNexus {
-    /// Recover a prepared commit before a read can observe any after-images.
-    pub(crate) fn read_guard(
+    fn space_lock(&self, space: &str) -> Arc<RwLock<()>> {
+        let mut locks = self.space_locks.lock();
+        if let Some(lock) = locks.get(space) {
+            return Arc::clone(lock);
+        }
+        if locks.len() >= 256 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        let lock = Arc::new(RwLock::new(()));
+        locks.insert(space.to_string(), Arc::clone(&lock));
+        lock
+    }
+
+    fn healthy_global_read(
         &self,
-    ) -> impl Future<Output = Result<tokio::sync::RwLockReadGuard<'_, ()>, KipError>> + Send {
+    ) -> impl Future<Output = Result<RwLockReadGuard<'_, ()>, KipError>> + Send {
         Box::pin(async move {
             loop {
                 let guard = self.lock.read().await;
                 if !self.store.has_poisoned_handle()
-                    && self.store.commit_log().is_empty()
+                    && !self.store.has_pending_commit_recovery()
                     && !self.store.governance.control_recovery_needed()
                 {
                     return Ok(guard);
@@ -83,6 +118,40 @@ impl CognitiveNexus {
                 let _write = self.lock.write().await;
                 self.store.reopen_if_poisoned().await?;
             }
+        })
+    }
+
+    /// Recover a prepared commit before a read can observe any after-images,
+    /// then lock the target Space shared so disjoint spaces may write in parallel.
+    pub(crate) fn read_guard<'a>(
+        &'a self,
+        space: &str,
+    ) -> impl Future<Output = Result<SpaceReadGuard<'a>, KipError>> + Send {
+        let space_lock = self.space_lock(space);
+        Box::pin(async move {
+            let global = self.healthy_global_read().await?;
+            let space_guard = space_lock.read_owned().await;
+            Ok(SpaceReadGuard {
+                _space: space_guard,
+                _global: global,
+            })
+        })
+    }
+
+    /// Acquires shared global access and an exclusive lock over one Space for
+    /// single-space KML writes.
+    pub(crate) fn space_write_guard<'a>(
+        &'a self,
+        space: &str,
+    ) -> impl Future<Output = Result<SpaceWriteGuard<'a>, KipError>> + Send {
+        let space_lock = self.space_lock(space);
+        Box::pin(async move {
+            let global = self.healthy_global_read().await?;
+            let space_guard = space_lock.write_owned().await;
+            Ok(SpaceWriteGuard {
+                _space: space_guard,
+                _global: global,
+            })
         })
     }
     /// Opens a Nexus on an existing database.
@@ -136,12 +205,20 @@ impl CognitiveNexus {
                 })
                 .await?;
             store.adopt_unowned_spaces(SYSTEM_PRINCIPAL).await?;
-            for id in store.spaces().ids() {
-                let space: crate::store::rows::SpaceRow = store
-                    .spaces()
-                    .get_as(id)
-                    .await
-                    .map_err(crate::error::db_error)?;
+            let spaces_col = store.spaces();
+            let mut space_rows = futures::stream::iter(spaces_col.ids())
+                .map(|id| {
+                    let spaces_col = spaces_col.clone();
+                    async move {
+                        spaces_col
+                            .get_as::<crate::store::rows::SpaceRow>(id)
+                            .await
+                            .map_err(crate::error::db_error)
+                    }
+                })
+                .buffered(8);
+            while let Some(space) = space_rows.next().await {
+                let space = space?;
                 store.ensure_control_history(&space).await?;
             }
             store.governance.recover_control_delivery().await?;
@@ -149,6 +226,7 @@ impl CognitiveNexus {
                 store,
                 default_space: DEFAULT_SPACE.to_string(),
                 lock: Arc::new(RwLock::new(())),
+                space_locks: Arc::new(parking_lot::Mutex::new(FxHashMap::default())),
                 approval_lock: Arc::new(Mutex::new(())),
                 resume_verifiers: Arc::new(Default::default()),
             };
@@ -203,6 +281,7 @@ impl CognitiveNexus {
             store,
             default_space: DEFAULT_SPACE.to_string(),
             lock: Arc::new(RwLock::new(())),
+            space_locks: Arc::new(parking_lot::Mutex::new(FxHashMap::default())),
             approval_lock: Arc::new(Mutex::new(())),
             resume_verifiers: Arc::new(Default::default()),
         }
@@ -351,7 +430,7 @@ impl CognitiveNexus {
             // spelled the same way. Outside the write guard, because the load runs
             // its KML through the ordinary engine — which takes that guard itself.
             crate::migrate::load(self).await?;
-            self.store.schema_environment(space_id).await
+            Ok((*self.store.schema_environment(space_id).await?).clone())
         })
     }
 
@@ -372,7 +451,7 @@ impl CognitiveNexus {
             crate::migrate::retain_legacy_package(&current.lock, &mut lock);
             lock.retain_space_local(&current.lock);
             if current.lock == lock {
-                return Ok(current);
+                return Ok((*current).clone());
             }
             self.store.activate_schema(space_id, lock).await
         })
@@ -580,7 +659,7 @@ impl Session {
     ) -> impl Future<Output = Result<Vec<crate::governance::rows::GovernanceAuditRow>, KipError>> + Send
     {
         Box::pin(async move {
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space_id).await?;
             let authority = self.authority(space_id, &self.auth).await?;
             authority
                 .authorize(
@@ -610,7 +689,7 @@ impl Session {
         at: &str,
     ) -> impl Future<Output = Result<EffectiveAuthority, KipError>> + Send {
         Box::pin(async move {
-            let _guard = self.nexus.read_guard().await?;
+            let _guard = self.nexus.read_guard(space_id).await?;
             let now = self.authority(space_id, &self.auth).await?;
             now.authorize(
                 Permission::ReadGovernanceHistory,
@@ -1457,10 +1536,18 @@ impl Session {
         statement: &anda_kip::KmlStatement,
     ) -> impl Future<Output = Response> + Send {
         Box::pin(async move {
-            let _guard = self.nexus.lock.write().await;
-            if let Err(err) = self.nexus.store.reopen_if_poisoned().await {
-                return Response::from(err);
-            }
+            let (global_write, space_write) = if statement.is_standalone_define() {
+                let guard = self.nexus.lock.write().await;
+                if let Err(err) = self.nexus.store.reopen_if_poisoned().await {
+                    return Response::from(err);
+                }
+                (Some(guard), None)
+            } else {
+                match self.nexus.space_write_guard(call.space).await {
+                    Ok(guard) => (None, Some(guard)),
+                    Err(err) => return Response::from(err),
+                }
+            };
             let authority = match self.authority(call.space, call.auth).await {
                 Ok(authority) => authority,
                 Err(err) => return Response::from(err),
@@ -1475,6 +1562,7 @@ impl Session {
                 return Response::from(err);
             }
             let base = base_authorizations(&authority, call.auth, permissions);
+            let approval_guard = self.approval_guard(&base).await;
             let decisions = match self.gate(&authority, call.auth, base).await {
                 Ok(decisions) => decisions,
                 Err(err) => return Response::from(err),
@@ -1502,8 +1590,15 @@ impl Session {
             } else {
                 self.settle(response, decisions).await
             };
+            drop(approval_guard);
             if self.nexus.store.has_poisoned_handle() {
-                let _ = self.nexus.store.reopen().await;
+                drop(space_write);
+                if global_write.is_some() {
+                    let _ = self.nexus.store.reopen_if_poisoned().await;
+                } else {
+                    let _exclusive = self.nexus.lock.write().await;
+                    let _ = self.nexus.store.reopen_if_poisoned().await;
+                }
             }
             response
         })
@@ -1530,7 +1625,7 @@ impl Session {
                 None
             };
             let _read_guard = if _write_guard.is_none() {
-                match self.nexus.read_guard().await {
+                match self.nexus.read_guard(call.space).await {
                     Ok(guard) => Some(guard),
                     Err(error) => return Response::from(error),
                 }

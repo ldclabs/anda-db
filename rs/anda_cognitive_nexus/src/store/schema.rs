@@ -219,17 +219,14 @@ impl Store {
     }
 
     /// A resolved environment this Nexus has already built, if it has.
-    fn cached_environment(&self, space_id: &str, version: u64) -> Option<SchemaEnvironment> {
-        self.environments
-            .read()
-            .get(&(space_id.to_string(), version))
-            .cloned()
+    fn cached_environment(&self, space_id: &str, version: u64) -> Option<Arc<SchemaEnvironment>> {
+        self.environments.lock().get(space_id, version)
     }
 
-    fn remember_environment(&self, space_id: &str, version: u64, env: &SchemaEnvironment) {
+    fn remember_environment(&self, space_id: &str, version: u64, env: &Arc<SchemaEnvironment>) {
         self.environments
-            .write()
-            .insert((space_id.to_string(), version), env.clone());
+            .lock()
+            .insert(space_id, version, Arc::clone(env));
     }
 
     /// Every installed artifact, keyed by canonical reference.
@@ -680,7 +677,7 @@ impl Store {
     pub fn schema_environment(
         &self,
         space_id: &str,
-    ) -> impl Future<Output = Result<SchemaEnvironment, KipError>> + Send {
+    ) -> impl Future<Output = Result<Arc<SchemaEnvironment>, KipError>> + Send {
         Box::pin(async move {
             let space = self.get_space(space_id).await?;
             self.schema_environment_at(space_id, space.schema_environment_version)
@@ -697,11 +694,13 @@ impl Store {
         &self,
         space_id: &str,
         version: u64,
-    ) -> Result<SchemaEnvironment, KipError> {
+    ) -> Result<Arc<SchemaEnvironment>, KipError> {
+        static CORE_ONLY_ENV: std::sync::LazyLock<Arc<SchemaEnvironment>> =
+            std::sync::LazyLock::new(|| Arc::new(SchemaEnvironment::core_only()));
         // Version 0 is the environment a Space has before anything is
         // activated: Core, and nothing else.
         if version == 0 {
-            return Ok(SchemaEnvironment::core_only());
+            return Ok(Arc::clone(&CORE_ONLY_ENV));
         }
         if let Some(cached) = self.cached_environment(space_id, version) {
             return Ok(cached);
@@ -728,7 +727,7 @@ impl Store {
             KipError::internal_error(format!("a stored Schema Lock is unreadable: {err}"))
         })?;
         let available = self.installed_packages().await?;
-        let environment = SchemaEnvironment::resolve(row.version, lock, &available)?;
+        let environment = Arc::new(SchemaEnvironment::resolve(row.version, lock, &available)?);
         self.remember_environment(space_id, version, &environment);
         Ok(environment)
     }

@@ -106,6 +106,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.4",
  "regex",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -130,8 +131,10 @@ dependencies = [
  "log",
  "mimalloc",
  "object_store",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
+ "sha3",
  "structured-logger",
  "tempfile",
  "tokio",
@@ -212,7 +215,6 @@ dependencies = [
  "log",
  "object_store",
  "ordered-float",
- "papaya",
  "parking_lot 0.13.0",
  "rand 0.10.4",
  "rustc-hash",
@@ -284,6 +286,7 @@ dependencies = [
  "moka",
  "serde",
  "serde_json",
+ "sha3",
  "sqlx",
  "structured-logger",
  "tokio",
@@ -2753,17 +2756,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "papaya"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da2442474a9404698c42509b8967f437249dbc7b50493e83020333d3943ec0ae"
-dependencies = [
- "equivalent",
- "seize",
- "serde",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3488,12 +3480,6 @@ dependencies = [
  "core-foundation-sys",
  "libc",
 ]
-
-[[package]]
-name = "seize"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 
 [[package]]
 name = "semver"

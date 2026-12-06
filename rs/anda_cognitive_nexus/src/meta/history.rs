@@ -223,10 +223,11 @@ pub async fn changes(cx: &mut Context<'_>, command: &ChangesCommand) -> Result<A
     let consumed = rows.last().map(|row| row.seq);
     visible_changes(cx, &mut rows).await?;
 
+    let policy = cx.ensure_policy().await?.clone();
     let coverage = serde_json::json!({
         "through_seq": if complete {cx.pinned_seq} else {consumed.unwrap_or(after)},
         "complete": complete,
-        "authorization_view": cx.projection_basis(&cx.policy,&cx.at,None).authorization_view,
+        "authorization_view": cx.projection_basis(&policy,&cx.at,None).authorization_view,
     });
     let page: Vec<Json> = rows
         .iter()
@@ -469,10 +470,11 @@ pub(crate) async fn change_page_through(
         rows.last().map_or(after, |r| r.seq)
     };
     visible_changes(cx, &mut rows).await?;
+    let policy = cx.ensure_policy().await?.clone();
     let coverage = serde_json::json!({
         "through_seq": through,
         "complete": complete,
-        "authorization_view": cx.projection_basis(&cx.policy,&cx.at,None).authorization_view,
+        "authorization_view": cx.projection_basis(&policy,&cx.at,None).authorization_view,
     });
     let changes: Vec<_> = rows
         .iter()

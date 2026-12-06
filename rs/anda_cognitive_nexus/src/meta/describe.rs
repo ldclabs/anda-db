@@ -78,7 +78,7 @@ pub fn run(
             DescribeTarget::EpistemicPolicy { value } => {
                 let name = match value {
                     Some(scalar) => scalar_str(cx, scalar, "DESCRIBE EPISTEMIC POLICY")?,
-                    None => cx.policy.id.clone(),
+                    None => cx.ensure_policy().await?.id.clone(),
                 };
                 Answer::whole(policy(cx, &name).await?)
             }
@@ -408,8 +408,10 @@ fn dependents(
                     // An Activity the caller may not read is not a route: naming it
                     // in `via` would disclose it, and walking through it would
                     // disclose that it exists (§30.4).
-                    let Some(crate::store::Element::Activity(row)) = cx.load(activity).await?
-                    else {
+                    let Some(loaded) = cx.load(activity).await? else {
+                        continue;
+                    };
+                    let crate::store::Element::Activity(row) = loaded.as_ref() else {
                         truncated |= cx.store.contains(activity).await;
                         continue;
                     };
@@ -502,8 +504,10 @@ async fn activities_consuming(
         let mut pins: std::collections::BTreeMap<String, Vec<crate::id::ElementId>> =
             Default::default();
         for candidate in candidates {
-            let Some(crate::store::Element::Activity(row)) = cx.load_unattached(candidate).await?
-            else {
+            let Some(loaded) = cx.load_unattached(candidate).await? else {
+                continue;
+            };
+            let crate::store::Element::Activity(row) = loaded.as_ref() else {
                 continue;
             };
             for (_, basis) in row
@@ -584,7 +588,10 @@ async fn execution_context(cx: &mut Context<'_>) -> Result<Json, KipError> {
                 }),
                 None => Json::Null,
             },
-            "epistemic": {"id": cx.policy.id, "version": cx.policy.version},
+            "epistemic": {
+                "id": cx.ensure_policy().await?.id.clone(),
+                "version": cx.ensure_policy().await?.version,
+            },
         },
         // §67.2: an Agent planning its own work needs to know when what it
         // holds runs out, not only that it holds it.

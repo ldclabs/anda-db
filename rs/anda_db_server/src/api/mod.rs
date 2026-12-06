@@ -417,18 +417,18 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-/// Constant-time byte comparison to avoid a timing side channel on the API
-/// key. Callers compare fixed-length hashes (see [`crate::auth::ApiKeyHash`]),
-/// so not even the key length leaks.
+/// Constant-time comparison over fixed-length SHA3-256 digests so neither key
+/// contents nor key length leak through branch timing.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    use sha3::{Digest, Sha3_256};
+
+    let da = Sha3_256::digest(a);
+    let db = Sha3_256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (&x, &y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 /// Root-scope dispatch. Reached only by [`Principal::Admin`], so every method

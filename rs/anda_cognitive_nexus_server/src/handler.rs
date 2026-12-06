@@ -527,17 +527,18 @@ fn authorize_api_key(expected: Option<&str>, header: &header::HeaderMap) -> bool
         .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
 }
 
-/// Constant-time byte comparison to avoid a timing side channel on the API
-/// key. Only the length may leak, which is not considered secret.
+/// Constant-time comparison over fixed-length SHA3-256 digests so neither key
+/// contents nor key length leak through branch timing.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    use sha3::{Digest, Sha3_256};
+
+    let da = Sha3_256::digest(a);
+    let db = Sha3_256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    for (&x, &y) in da.iter().zip(db.iter()) {
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0 && a.len() == b.len()
 }
 
 #[cfg(test)]

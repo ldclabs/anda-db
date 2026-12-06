@@ -910,14 +910,15 @@ where
         let (metadata, ver) = storage.fetch_internal_bytes(&path).await?;
         let bucket_storage = storage.clone();
         let bucket_name = name.clone();
-        let index = BTreeIndex::<DocumentId, FV>::load_all(&metadata[..], async move |object| {
-            // Hold owned copies across the await: a future that borrows the
-            // closure's captures trips the "Send is not general enough"
-            // limitation for async closures.
-            let path = BTree::bucket_path(&bucket_name, object);
-            let storage = bucket_storage.clone();
-            super::persistence::load_object(&storage, &path).await
-        })
+        let index = BTreeIndex::<DocumentId, FV>::load_all_concurrent(
+            &metadata[..],
+            BTreeIndex::<DocumentId, FV>::DEFAULT_BUCKET_CONCURRENCY,
+            move |object| {
+                let path = BTree::bucket_path(&bucket_name, object);
+                let storage = bucket_storage.clone();
+                async move { super::persistence::load_object(&storage, &path).await }
+            },
+        )
         .await?;
 
         Ok(Self {
@@ -949,8 +950,10 @@ where
         let bucket_name = self.name.clone();
         let outcome = self
             .index
-            .flush_owned_with(
+            .flush_concurrent_with(
                 now_ms,
+                BTreeIndex::<DocumentId, FV>::DEFAULT_BUCKET_CONCURRENCY,
+                BTreeIndex::<DocumentId, FV>::DEFAULT_MAX_IN_FLIGHT_BYTES,
                 move |data: Vec<u8>| async move {
                     // The manifest commit. A single conditional PUT is the
                     // remaining second-writer defense; a `Precondition`

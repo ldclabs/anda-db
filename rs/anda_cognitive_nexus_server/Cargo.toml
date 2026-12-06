@@ -22,8 +22,10 @@ anda_object_store = { version = "0.14", path = "../anda_object_store" }
 axum = { workspace = true }
 clap = { workspace = true }
 dotenv = { workspace = true }
+parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha3 = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 structured-logger = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
