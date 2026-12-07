@@ -75,6 +75,112 @@ fn direct_reads_preserve_the_cbor_field_type() {
 }
 
 #[test]
+fn direct_reads_match_cbor_bytes_and_str_visitor_methods() {
+    use serde::de;
+
+    // Mirrors `ic_principal::Principal` and `candid` types that reserve
+    // `visit_byte_buf` for Candid-tagged payloads (leading `0x02`) and call
+    // `deserialize_bytes` expecting `visit_bytes` in non-human-readable formats.
+    #[derive(Debug, PartialEq, Eq)]
+    struct CandidLikeBytes(Vec<u8>);
+    impl<'de> de::Deserialize<'de> for CandidLikeBytes {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl de::Visitor<'_> for V {
+                type Value = CandidLikeBytes;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("raw bytes via visit_bytes")
+                }
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(CandidLikeBytes(v.to_vec()))
+                }
+                fn visit_byte_buf<E: de::Error>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+                    Err(E::custom("Not called by Candid"))
+                }
+            }
+            deserializer.deserialize_bytes(V)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct AnyBytes(Vec<u8>);
+    impl<'de> de::Deserialize<'de> for AnyBytes {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl de::Visitor<'_> for V {
+                type Value = AnyBytes;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("raw bytes via visit_bytes in deserialize_any")
+                }
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(AnyBytes(v.to_vec()))
+                }
+                fn visit_byte_buf<E: de::Error>(self, _: Vec<u8>) -> Result<Self::Value, E> {
+                    Err(E::custom("unexpected visit_byte_buf"))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OwnedBuf(Vec<u8>);
+    impl<'de> de::Deserialize<'de> for OwnedBuf {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl de::Visitor<'_> for V {
+                type Value = OwnedBuf;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("owned bytes via visit_byte_buf")
+                }
+                fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                    Ok(OwnedBuf(v))
+                }
+            }
+            deserializer.deserialize_byte_buf(V)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct BorrowedStr(String);
+    impl<'de> de::Deserialize<'de> for BorrowedStr {
+        fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl de::Visitor<'_> for V {
+                type Value = BorrowedStr;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("str via visit_str")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(BorrowedStr(v.to_owned()))
+                }
+                fn visit_string<E: de::Error>(self, _: String) -> Result<Self::Value, E> {
+                    Err(E::custom("unexpected visit_string"))
+                }
+            }
+            deserializer.deserialize_str(V)
+        }
+    }
+
+    for raw in [vec![0x04], vec![0x02, 0xaa, 0xbb]] {
+        let field = FieldValue::Bytes(raw.clone());
+        assert_eq!(field.deserialized::<CandidLikeBytes>().unwrap().0, raw);
+        assert_eq!(field.deserialized::<AnyBytes>().unwrap().0, raw);
+        assert_eq!(field.deserialized::<OwnedBuf>().unwrap().0, raw);
+    }
+
+    for field in [
+        FieldValue::Text("hello".into()),
+        FieldValue::Json(json!("hello")),
+    ] {
+        assert_eq!(field.deserialized::<BorrowedStr>().unwrap().0, "hello");
+    }
+    let nested_str: BTreeMap<String, BorrowedStr> =
+        FieldValue::Json(json!({"k": "v"})).deserialized().unwrap();
+    assert_eq!(nested_str["k"].0, "v");
+}
+
+#[test]
 fn test_field_key() {
     let val = FieldValue::Map(BTreeMap::from([(
         FieldKey::Text("*".into()),

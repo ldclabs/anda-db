@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_schema"
-version = "0.14.1"
+version = "0.14.2"
 dependencies = [
  "anda_db_derive",
  "base64 0.23.1",

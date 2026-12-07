@@ -2901,7 +2901,10 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
                 }
                 visitor.visit_f64(f64::from(v))
             }
-            FieldValue::Bytes(v) => visitor.visit_byte_buf(v),
+            // Prefer `visit_bytes` over `visit_byte_buf` on untyped reads so
+            // visitors like `candid::IDLValue` / `ic_principal::Principal` that
+            // reserve `visit_byte_buf` for Candid's tagged wire framing stay valid.
+            FieldValue::Bytes(v) => visitor.visit_bytes(&v),
             FieldValue::Text(v) => visitor.visit_string(v),
             FieldValue::Json(v) => JsonDeserializer(v).deserialize_any(visitor),
             FieldValue::Vector(v) => visit_sequence(visitor, VectorSeqAccess(v.into_iter())),
@@ -3016,10 +3019,15 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
         }
     }
 
+    fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            FieldValue::Text(v) | FieldValue::Json(Json::String(v)) => visitor.visit_str(&v),
+            _ => Err(de::Error::custom("expected text")),
+        }
+    }
     read_typed!(
         "text",
         |v: &FieldValue| matches!(v, FieldValue::Text(_) | FieldValue::Json(Json::String(_))),
-        deserialize_str,
         deserialize_string
     );
     read_typed!(
@@ -3029,18 +3037,30 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
         deserialize_f32,
         deserialize_f64
     );
-    read_typed!(
-        "bytes or array",
-        |v: &FieldValue| matches!(
-            v,
-            FieldValue::Bytes(_)
-                | FieldValue::Array(_)
-                | FieldValue::Vector(_)
-                | FieldValue::Json(Json::Array(_))
-        ),
-        deserialize_bytes,
-        deserialize_byte_buf
-    );
+    fn deserialize_bytes<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            // Mirror `cbor2::de::Deserializer::deserialize_bytes`: `ic_principal::Principal`
+            // and `candid` numeric/reference types reserve `visit_byte_buf` strictly for
+            // Candid's tagged framing and expect `visit_bytes` from CBOR.
+            FieldValue::Bytes(v) => visitor.visit_bytes(&v),
+            FieldValue::Array(_) | FieldValue::Vector(_) | FieldValue::Json(Json::Array(_)) => {
+                self.deserialize_any(visitor)
+            }
+            _ => Err(de::Error::custom("expected bytes or array")),
+        }
+    }
+    fn deserialize_byte_buf<V: de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            FieldValue::Bytes(v) => visitor.visit_byte_buf(v),
+            FieldValue::Array(_) | FieldValue::Vector(_) | FieldValue::Json(Json::Array(_)) => {
+                self.deserialize_any(visitor)
+            }
+            _ => Err(de::Error::custom("expected bytes or array")),
+        }
+    }
     read_typed!(
         "map",
         |v: &FieldValue| matches!(v, FieldValue::Map(_) | FieldValue::Json(Json::Object(_))),
@@ -3295,7 +3315,13 @@ impl<'de> de::Deserializer<'de> for JsonDeserializer {
             other => JsonDeserializer(other).deserialize_any(visitor),
         }
     }
-    read_typed!("text", Json::is_string, deserialize_str, deserialize_string);
+    fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Json::String(s) => visitor.visit_str(&s),
+            _ => Err(de::Error::custom("expected text")),
+        }
+    }
+    read_typed!("text", Json::is_string, deserialize_string);
     read_typed!("float", Json::is_f64, deserialize_f32, deserialize_f64);
     read_typed!(
         "array",

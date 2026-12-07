@@ -2,6 +2,24 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_db_schema 0.14.2] — 2026-12-07
+
+Patch release fixing CBOR visitor dispatch in the direct `Document` /
+`FieldValue` deserializer introduced in `anda_db_schema` 0.14.1.
+
+- `anda_db_schema` (0.14.2): dispatched `FieldValue::Bytes` via
+  `visitor.visit_bytes(&v)` in `FieldValueDeserializer::deserialize_any` and
+  `deserialize_bytes` while keeping zero-copy `visitor.visit_byte_buf(v)` for
+  `deserialize_byte_buf`, matching `cbor2::de::Deserializer`. This fixes
+  `Failed to deserialize: Not called by Candid` failures (and prevents silently
+  stripping a leading `0x02` byte) for types such as `ic_principal::Principal`
+  and `candid` numeric/reference/IDL values that reserve `visit_byte_buf` for
+  Candid's tagged wire framing.
+- `anda_db_schema` (0.14.2): dispatched `deserialize_str` via
+  `visitor.visit_str(&v)` on both `FieldValueDeserializer` and
+  `JsonDeserializer` while preserving `visitor.visit_string(v)` for
+  `deserialize_string`, with regression tests in `field::tests`.
+
 ## [anda_kip 0.16.1 / anda_cognitive_nexus 0.16.1 / @ldclabs/kip-do 0.15.1 / anda_db 0.14.4] — 2026-12-06
 
 Format-compatible hardening, throughput, and memory-reduction release across
