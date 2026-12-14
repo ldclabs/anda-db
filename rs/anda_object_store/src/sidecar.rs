@@ -171,10 +171,13 @@ fn object_meta<M: SidecarMeta>(location: &Path, meta: &M) -> ObjectMeta {
 
 /// Answers a HEAD request from the commit point alone. A logical object
 /// exists iff its commit point does, which is also what listings report.
+///
+/// The body is empty, so `range` must be too: `GetResult::bytes` (object_store
+/// 0.14.3+) rejects a stream shorter than `range`. The size is in `meta`.
 pub(crate) fn head_result(meta: ObjectMeta) -> GetResult {
     GetResult {
         payload: GetResultPayload::Stream(futures::stream::empty().boxed()),
-        range: 0..meta.size,
+        range: 0..0,
         meta,
         attributes: Attributes::default(),
         extensions: Extensions::default(),

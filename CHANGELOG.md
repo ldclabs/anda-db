@@ -2,6 +2,27 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_kip 0.16.2 / anda_cognitive_nexus 0.16.2 / anda_db 0.14.5 / anda_db_schema 0.14.3 / anda_object_store 0.14.3] — 2026-12-14
+
+Dependency upgrade release; no storage-format changes
+(`anda_cognitive_nexus_server` 0.14.3, `anda_db_server` 0.14.3).
+
+- `anda_object_store` (0.14.3): HEAD results answered from the commit point
+  now carry an empty `range` (`0..0`) to match their empty body; the object
+  size stays in `meta.size`. `object_store` 0.14.3 made `GetResult::bytes`
+  reject a body shorter than `range`, so calling `bytes()` on a HEAD result
+  from `MetaStore` or `EncryptedStore` 0.14.2 failed with
+  `expected N bytes, got 0`.
+
+- `anda_kip` (0.16.2), `anda_cognitive_nexus` (0.16.2): upgraded `jsonschema`
+  0.64 → 0.66. `anda_kip::schema_validator` returns `jsonschema::Validator`,
+  so Nexus now requires `anda_kip` 0.16.2; publish `anda_kip` first.
+- `anda_db_schema` (0.14.3), `anda_db` (0.14.5): upgraded `ic_auth_types`
+  0.10 → 0.11. `anda_db_schema` re-exports `ByteArrayB64` / `ByteBufB64`, so
+  callers that name these types through their own `ic_auth_types` dependency
+  must move to 0.11 as well. `anda_db` and Nexus now require `anda_db_schema`
+  0.14.3.
+
 ## [anda_db_schema 0.14.2] — 2026-12-07
 
 Patch release fixing CBOR visitor dispatch in the direct `Document` /
