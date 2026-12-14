@@ -73,7 +73,7 @@ impl Collection {
         metadata: &CollectionMetadata,
     ) -> Result<(), DBError> {
         let mut payload = Vec::new();
-        cbor2::to_writer(metadata, &mut payload).map_err(|source| DBError::Serialization {
+        cbor2::to_vec_into(metadata, &mut payload).map_err(|source| DBError::Serialization {
             name: self.name.clone(),
             source: source.into(),
         })?;
@@ -114,7 +114,7 @@ impl Collection {
         };
         // Preserve the historical CBOR Vec<u8> representation of ids.cbor.
         let mut payload = Vec::new();
-        cbor2::to_writer(&data, &mut payload).map_err(|source| DBError::Serialization {
+        cbor2::to_vec_into(&data, &mut payload).map_err(|source| DBError::Serialization {
             name: self.name.clone(),
             source: source.into(),
         })?;

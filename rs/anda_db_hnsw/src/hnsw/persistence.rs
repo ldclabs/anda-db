@@ -121,11 +121,9 @@ impl HnswIndex {
                     return Ok::<_, HnswError>((id, None));
                 };
                 let saved: PersistedNode =
-                    cbor2::from_reader(data.as_slice()).map_err(|source| {
-                        HnswError::Serialization {
-                            name: name.clone(),
-                            source: source.into(),
-                        }
+                    cbor2::from_slice(&data).map_err(|source| HnswError::Serialization {
+                        name: name.clone(),
+                        source: source.into(),
                     })?;
                 Self::validate_loaded_node(name, config, id, &saved)?;
                 Ok((id, Some(saved)))
@@ -490,7 +488,7 @@ impl HnswIndex {
         removed_nodes: Vec<u64>,
     ) -> Result<Vec<u8>, HnswError> {
         let mut bytes = Vec::new();
-        cbor2::to_writer(
+        cbor2::to_vec_into(
             &HnswIndexRef {
                 metadata,
                 entry_point,
@@ -505,7 +503,7 @@ impl HnswIndex {
     fn encode_ids(&self, mut ids: Treemap) -> Result<Vec<u8>, HnswError> {
         ids.run_optimize();
         let mut bytes = Vec::new();
-        cbor2::to_writer(
+        cbor2::to_vec_into(
             &cbor2::Value::Bytes(ids.serialize::<Portable>()),
             &mut bytes,
         )

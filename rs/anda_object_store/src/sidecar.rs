@@ -37,7 +37,6 @@ use crate::{
     generation::{generation_timestamp_ms, unix_ms},
     limits::{GarbageCollectionOptions, MetadataLimits, limit_error},
 };
-use cbor2::{from_reader, to_writer};
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use jiff::{SignedDuration, Timestamp};
 use moka::{future::Cache, ops::compute::Op};
@@ -476,7 +475,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
     /// Deserializes a metadata document fetched by
     /// [`SidecarStore::fetch_meta_bytes`].
     fn decode_meta(&self, location: &Path, data: &[u8]) -> Result<M> {
-        from_reader(data).map_err(|err| Error::Generic {
+        cbor2::from_slice(data).map_err(|err| Error::Generic {
             store: M::STORE_NAME,
             source: format!("Failed to deserialize Metadata for path {location}: {err:?}").into(),
         })
@@ -724,7 +723,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                     return Err(limit_error(M::STORE_NAME, "metadata byte limit exceeded"));
                 }
                 let mut data = Vec::with_capacity(size as usize);
-                to_writer(&val, &mut data).map_err(|err| Error::Generic {
+                cbor2::to_vec_into(&val, &mut data).map_err(|err| Error::Generic {
                     store: M::STORE_NAME,
                     source: format!("Failed to serialize Metadata for path {location}: {err:?}")
                         .into(),

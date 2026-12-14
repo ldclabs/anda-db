@@ -1,5 +1,5 @@
 use anda_db_schema::{Document, Fv, Json, Vector, bf16};
-use cbor2::to_canonical_writer;
+use cbor2::to_canonical_vec_into;
 use std::borrow::Cow;
 
 mod bm25;
@@ -111,7 +111,7 @@ pub fn virtual_field_value(vals: &[Option<&Fv>]) -> Option<Fv> {
     }
     let mut data = Vec::new();
     for val in vals {
-        to_canonical_writer(val, &mut data).ok()?;
+        to_canonical_vec_into(val, &mut data).ok()?;
     }
     Some(Fv::Bytes(data))
 }

@@ -2,6 +2,31 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_db 0.14.6 / anda_db_schema 0.14.4 / anda_object_store 0.14.4 / anda_db_btree 0.14.4 / anda_db_tfs 0.14.4 / anda_db_hnsw 0.14.3] — 2026-12-14
+
+Serialization performance release on `cbor2` 1.3; no storage-format or API
+changes (`anda_cognitive_nexus_server` 0.14.4, `anda_db_server` 0.14.4).
+The workspace now requires `cbor2` 1.3, and `anda_db` requires the new
+`anda_db_schema`, `anda_db_btree`, `anda_db_tfs` and `anda_db_hnsw` patches.
+
+- All crates: encoded into an existing `Vec<u8>` with `cbor2::to_vec_into`
+  instead of `to_writer`, writing directly into the buffer and honoring its
+  capacity hints rather than going through the `std::io::Write` adapter
+  (B-Tree/BM25/HNSW buckets, nodes and metadata, collection metadata and IDs,
+  sidecar metadata, schema CBOR fallbacks and server responses). Encoding a
+  ~480 KB bucket measured about 1.9x faster.
+- `anda_db` (0.14.6): composite B-Tree keys append each field with
+  `cbor2::to_canonical_vec_into`, removing the per-field temporary buffer and
+  copy of `to_canonical_writer` (about 1.7x faster for a three-field key).
+- `anda_db`, `anda_db_btree`, `anda_db_tfs`, `anda_db_hnsw`,
+  `anda_object_store`, `anda_db_server`: decoded in-memory payloads with
+  `cbor2::from_slice` instead of `from_reader(&bytes[..])`, borrowing field
+  names and using the slice fast paths. Trailing-byte handling is unchanged.
+  Untagged byte strings now reach `Deserialize::deserialize_any` visitors
+  through `visit_borrowed_bytes` (default: `visit_bytes`) rather than
+  `visit_byte_buf`, matching the `anda_db_schema` 0.14.2 dispatch for Candid
+  types such as `Nat`, `Int` and `Principal`.
+
 ## [anda_kip 0.16.2 / anda_cognitive_nexus 0.16.2 / anda_db 0.14.5 / anda_db_schema 0.14.3 / anda_object_store 0.14.3] — 2026-12-14
 
 Dependency upgrade release; no storage-format changes

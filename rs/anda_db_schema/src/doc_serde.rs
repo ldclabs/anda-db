@@ -2837,13 +2837,13 @@ fn encode_entries_cbor(entries: &[(&str, FieldValue)]) -> Result<Vec<u8>, DeErro
         }
     }
     let mut buf = Vec::with_capacity(128);
-    cbor2::to_writer(&NamedEntries(entries), &mut buf).map_err(de::Error::custom)?;
+    cbor2::to_vec_into(&NamedEntries(entries), &mut buf).map_err(de::Error::custom)?;
     Ok(buf)
 }
 
 fn encode_value_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, DeError> {
     let mut buf = Vec::with_capacity(128);
-    cbor2::to_writer(value, &mut buf).map_err(de::Error::custom)?;
+    cbor2::to_vec_into(value, &mut buf).map_err(de::Error::custom)?;
     Ok(buf)
 }
 

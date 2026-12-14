@@ -644,7 +644,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
 
         let dirty_version = bucket.dirty_version;
         let mut data = Vec::with_capacity(bucket.size.clamp(256, 1024 * 1024));
-        cbor2::to_writer(
+        cbor2::to_vec_into(
             &BucketView {
                 index: self,
                 id: bucket_id,

@@ -101,7 +101,7 @@ impl Encoding {
         match self {
             Encoding::Cbor => {
                 let mut buf = Vec::new();
-                cbor2::ser::to_writer(value, &mut buf)
+                cbor2::to_vec_into(value, &mut buf)
                     .map_err(|e| ApiError::internal(format!("failed to encode CBOR: {e}")))?;
                 Ok(buf)
             }
@@ -186,7 +186,7 @@ impl RpcRequest {
                     params: Option<Cbor>,
                 }
 
-                let req: Req = cbor2::de::from_reader(body).map_err(|e| {
+                let req: Req = cbor2::from_slice(body).map_err(|e| {
                     ApiError::bad_request(format!("failed to parse CBOR request: {e}"))
                 })?;
                 Ok(Self {

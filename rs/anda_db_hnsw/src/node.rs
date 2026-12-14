@@ -48,7 +48,7 @@ pub struct HnswNode {
 /// for backward compatibility.
 pub fn serialize_node(node: &HnswNode) -> Vec<u8> {
     let mut buf = Vec::new();
-    cbor2::to_writer(node, &mut buf).expect("Failed to serialize node");
+    cbor2::to_vec_into(node, &mut buf).expect("Failed to serialize node");
     buf
 }
 
@@ -162,12 +162,12 @@ impl GraphNode {
         size: usize,
     ) -> Result<Vec<u8>, crate::HnswError> {
         let mut bytes = Vec::with_capacity(size);
-        cbor2::to_writer(&self.wire(wire_neighbors, generation), &mut bytes).map_err(|source| {
-            crate::HnswError::Serialization {
+        cbor2::to_vec_into(&self.wire(wire_neighbors, generation), &mut bytes).map_err(
+            |source| crate::HnswError::Serialization {
                 name: "node".into(),
                 source: source.into(),
-            }
-        })?;
+            },
+        )?;
         Ok(bytes)
     }
 }

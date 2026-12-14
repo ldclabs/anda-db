@@ -1,6 +1,6 @@
 use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
 use bytes::Bytes;
-use cbor2::{from_reader, to_writer};
+use cbor2::{from_slice, to_writer};
 use futures::{
     StreamExt, TryStreamExt,
     future::{BoxFuture, FutureExt},
@@ -643,7 +643,7 @@ impl Storage {
         let path = self.full_path(doc_path);
         // Try to get the document
         let (bytes, version) = self.inner_fetch(&path).await?;
-        let doc: T = from_reader(&bytes[..]).map_err(|err| DBError::Serialization {
+        let doc: T = from_slice(&bytes).map_err(|err| DBError::Serialization {
             name: self.inner.base_path.to_string(),
             source: err.into(),
         })?;
@@ -689,7 +689,7 @@ impl Storage {
         doc_path: &str,
     ) -> Result<(T, ObjectVersion), DBError> {
         let (bytes, version) = self.fetch_internal_bytes(doc_path).await?;
-        let value = from_reader(&bytes[..]).map_err(|source| DBError::Serialization {
+        let value = from_slice(&bytes).map_err(|source| DBError::Serialization {
             name: self.full_path(doc_path).to_string(),
             source: source.into(),
         })?;
@@ -801,7 +801,7 @@ impl Storage {
             && std::ptr::eq(arc.owner.as_ptr(), Arc::as_ptr(&self.inner))
             && arc.write_seq == self.inner.cache_write_seq(path)
         {
-            let doc: T = from_reader(&arc.bytes[..]).map_err(|err| DBError::Serialization {
+            let doc: T = from_slice(&arc.bytes).map_err(|err| DBError::Serialization {
                 name: self.inner.base_path.to_string(),
                 source: err.into(),
             })?;
@@ -814,7 +814,7 @@ impl Storage {
 
         let cache_write_seq = self.inner.cache_write_seq(path);
         let (bytes, version) = self.inner_fetch(path).await?;
-        let doc: T = from_reader(&bytes[..]).map_err(|err| DBError::Serialization {
+        let doc: T = from_slice(&bytes).map_err(|err| DBError::Serialization {
             name: self.inner.base_path.to_string(),
             source: err.into(),
         })?;
@@ -1255,7 +1255,7 @@ impl Storage {
                 async move {
                     let meta = meta.map_err(DBError::from)?;
                     let (bytes, version) = this.inner_fetch(&meta.location).await?;
-                    let doc: T = from_reader(&bytes[..]).map_err(|err| DBError::Serialization {
+                    let doc: T = from_slice(&bytes).map_err(|err| DBError::Serialization {
                         name: this.inner.base_path.to_string(),
                         source: err.into(),
                     })?;
@@ -2308,7 +2308,7 @@ mod tests {
         };
         let mut buf = Vec::new();
         to_writer(&old, &mut buf).unwrap();
-        let decoded: StorageConfig = from_reader(&buf[..]).unwrap();
+        let decoded: StorageConfig = from_slice(&buf).unwrap();
         assert_eq!(decoded.cache_max_capacity, 10000);
         assert_eq!(decoded.cache_max_bytes, None);
         // The decoded legacy config equals the current default, so

@@ -1,6 +1,6 @@
 use anda_db_btree::{BTreeIndex, BucketObject};
 use bytes::Bytes;
-use cbor2::{from_reader, to_canonical_vec};
+use cbor2::to_canonical_vec;
 use ic_auth_types::ByteBufB64;
 use parking_lot::RwLock;
 use serde::{Serialize, de::DeserializeOwned};
@@ -204,7 +204,7 @@ impl BTree {
                 name: "from_cursor".to_string(),
                 source: err.into(),
             })?
-            .map(|v| from_reader(&v[..]))
+            .map(|v| cbor2::from_slice(&v))
             .transpose()
             .map_err(|err| DBError::Serialization {
                 name: "from_cursor".to_string(),

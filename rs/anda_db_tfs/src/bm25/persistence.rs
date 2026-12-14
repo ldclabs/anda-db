@@ -258,7 +258,7 @@ impl<T: Tokenizer> BM25Index<T> {
         if let Some(data) = data {
             loaded_bucket_ids.push(i);
             let bucket: BucketOwned =
-                cbor2::from_reader(&data[..]).map_err(|err| BM25Error::Serialization {
+                cbor2::from_slice(&data).map_err(|err| BM25Error::Serialization {
                     name: self.name.clone(),
                     source: err.into(),
                 })?;
@@ -543,7 +543,7 @@ impl<T: Tokenizer> BM25Index<T> {
         meta.buckets = manifest.clone();
 
         let mut meta_buf = Vec::with_capacity(256);
-        cbor2::to_writer(&BM25IndexRef { metadata: &meta }, &mut meta_buf).map_err(|err| {
+        cbor2::to_vec_into(&BM25IndexRef { metadata: &meta }, &mut meta_buf).map_err(|err| {
             BM25Error::Serialization {
                 name: self.name.clone(),
                 source: err.into(),
@@ -732,7 +732,7 @@ impl<T: Tokenizer> BM25Index<T> {
             .collect();
 
         let mut buf = Vec::with_capacity(4096);
-        cbor2::to_writer(
+        cbor2::to_vec_into(
             &BucketRef {
                 postings: &postings,
                 doc_tokens: &doc_tokens,

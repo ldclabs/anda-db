@@ -244,7 +244,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
 
         loaded_bucket_ids.push(i);
         let bucket: BucketOwned<PK, FV> =
-            cbor2::from_reader(&data[..]).map_err(|err| self.serialization_error(err))?;
+            cbor2::from_slice(&data).map_err(|err| self.serialization_error(err))?;
         let mut bks =
             FxHashSet::with_capacity_and_hasher(bucket.postings.len(), Default::default());
         let mut needs_repair = false;
@@ -539,7 +539,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         }
 
         let mut meta_buf = Vec::with_capacity(256);
-        cbor2::to_writer(&BTreeIndexRef { metadata: &meta }, &mut meta_buf)
+        cbor2::to_vec_into(&BTreeIndexRef { metadata: &meta }, &mut meta_buf)
             .map_err(|err| self.serialization_error(err))?;
 
         let obsolete: Vec<BucketObject> = committed
