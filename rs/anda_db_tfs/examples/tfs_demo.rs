@@ -1,6 +1,6 @@
 use anda_db_tfs::{BM25Index, jieba_tokenizer};
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::Path};
+use std::path::Path;
 
 #[path = "support/atomic_file.rs"]
 mod atomic_file;
@@ -55,17 +55,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     index.remove(docs[2].id, &docs[2].text, 0);
     println!("Total documents after removal: {}", index.len());
 
-    // 保存和加载。桶对象以 (bucket_id, generation) 寻址；generation 0 是
-    // 旧格式（无后缀）对象，仅用于读取兼容。
+    // 保存和加载。桶对象以 (bucket_id, generation) 寻址。
     fn bucket_file(object: anda_db_tfs::BucketObject) -> String {
-        if object.generation == 0 {
-            format!("debug/tfs_demo/b_{}.cbor", object.bucket_id)
-        } else {
-            format!(
-                "debug/tfs_demo/b_{}_{}.cbor",
-                object.bucket_id, object.generation
-            )
-        }
+        format!(
+            "debug/tfs_demo/b_{}_{}.bin",
+            object.bucket_id, object.generation
+        )
     }
 
     std::fs::create_dir_all("debug/tfs_demo")?;
@@ -73,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         index
             .flush_with(
                 0,
+                4,
                 |data| {
                     std::future::ready(
                         atomic_file::write_atomic(Path::new("debug/tfs_demo/metadata.cbor"), &data)
@@ -95,11 +91,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let metadata = std::fs::File::open("debug/tfs_demo/metadata.cbor")?;
-    let loaded_index = BM25Index::load_all_strict(jieba_tokenizer(), metadata, async |object| {
-        let mut node = std::fs::File::open(bucket_file(object))?;
-        let mut buf = Vec::new();
-        node.read_to_end(&mut buf)?;
-        Ok(Some(buf))
+    let loaded_index = BM25Index::load_all(jieba_tokenizer(), metadata, 4, |object| {
+        std::future::ready(
+            std::fs::read(bucket_file(object))
+                .map(Some)
+                .map_err(Into::into),
+        )
     })
     .await?;
     println!("Loaded index with {} documents", loaded_index.len());

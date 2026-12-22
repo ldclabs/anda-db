@@ -2,6 +2,12 @@
 
 [中文版](anda_db_tfs_review.zh.md)
 
+> **Superseded by a redesign (2026-12-22):** the index is now split into buckets
+> by document instead of by token, the bucket format is no longer CBOR, NOT
+> complements have no size limit, partial loading and the generic Jieba filter
+> are gone, and the crate no longer depends on `tantivy`. This page is kept as a
+> record of the earlier design. See [anda_db_tfs.md](anda_db_tfs.md).
+
 > **Superseded in part (2026-09-24):** NOT complements are now limited only
 > when they span the whole index; candidate-relative complements are no longer
 > guarded, `NOT NOT x` is planned as `x`, and scoring takes DF from the posting

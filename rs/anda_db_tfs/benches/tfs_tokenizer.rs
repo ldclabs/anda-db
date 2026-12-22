@@ -1,18 +1,6 @@
-use anda_db_tfs::{
-    JiebaMergeFilter, TokenizerChain, collect_tokens, default_tokenizer, jieba_tokenizer,
-};
+use anda_db_tfs::{collect_tokens, default_tokenizer, jieba_tokenizer};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use std::{hint::black_box, time::Duration};
-use tantivy::tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer};
-
-fn generic_jieba() -> TokenizerChain {
-    TokenizerChain::builder(SimpleTokenizer::default())
-        .filter(JiebaMergeFilter::new())
-        .filter(RemoveLongFilter::limit(32))
-        .filter(LowerCaser)
-        .filter(Stemmer::default())
-        .build()
-}
 
 fn benchmark(c: &mut Criterion) {
     // Fixed English, Chinese and mixed corpora: benchmark input must not
@@ -27,18 +15,10 @@ fn benchmark(c: &mut Criterion) {
         ("mixed", format!("{english}{chinese}").repeat(128)),
     ] {
         group.throughput(Throughput::Bytes(text.len() as u64));
-        let variants = if name == "english" {
-            vec![
-                ("default", default_tokenizer()),
-                ("generic_jieba", generic_jieba()),
-                ("streaming_jieba", jieba_tokenizer()),
-            ]
-        } else {
-            vec![
-                ("generic_jieba", generic_jieba()),
-                ("streaming_jieba", jieba_tokenizer()),
-            ]
-        };
+        let variants = [
+            ("default", default_tokenizer()),
+            ("jieba", jieba_tokenizer()),
+        ];
         // Initialize Jieba's dictionary outside the measurement.
         for (variant, mut tokenizer) in variants {
             assert!(!collect_tokens(&mut tokenizer, &text, None).is_empty());

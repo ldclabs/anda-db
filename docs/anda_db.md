@@ -375,10 +375,10 @@ The storage layer distinguishes between:
 
 Internal index buckets/manifests, HNSW objects and the collection ID bitmap use
 an independent `max(256 MiB, max_small_object_size)` encoded/plaintext budget,
-shared by their read and write paths. A common term or repeated B-Tree key can
-therefore grow beyond one document's admission limit. This keeps the existing
-CBOR and conditional-write protocols; postings are still stored whole, so their
-rewrite cost grows with the corpus and the internal budget remains finite.
+shared by their read and write paths. A repeated B-Tree key can therefore grow
+beyond one document's admission limit. Its posting is still stored whole, so its
+rewrite cost grows with the corpus and the internal budget remains finite. BM25
+buckets do not grow that way: they hold a bounded number of documents.
 
 ### Compression
 

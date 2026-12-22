@@ -1,12 +1,14 @@
 //! Allocation budgets run in their own test binary so other index tests cannot
 //! contaminate the allocator counters. These are broad budgets, not exact layouts.
-use anda_db_tfs::BM25Index;
+use anda_db_tfs::{BM25Index, default_tokenizer};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeSet,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
-use tantivy::tokenizer::{RawTokenizer, SimpleTokenizer};
+use support::RawTokenizer;
+
+mod support;
 
 struct MeteredAllocator;
 static METERING: AtomicBool = AtomicBool::new(false);
@@ -56,7 +58,7 @@ fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
 #[test]
 fn search_allocations_and_maintenance_reclamation() {
     for count in [1000, 20_000] {
-        let index = BM25Index::new("allocations".into(), SimpleTokenizer::default(), None);
+        let index = BM25Index::new("allocations".into(), default_tokenizer(), None);
         for id in 0..count {
             index.insert(id, &format!("common term{id:06}"), 0).unwrap();
         }
@@ -64,7 +66,17 @@ fn search_allocations_and_maintenance_reclamation() {
             let (hits, allocated, _) = measure(|| index.search(query, 10, None));
             assert_eq!(hits.len(), usize::from(query != "missing"));
             eprintln!("TFS_ALLOC docs={count} query={query} allocated={allocated}");
-            assert!(allocated < 8192, "small query allocated {allocated} bytes");
+            // A match needs one score per document of its bucket, whose size is
+            // bounded; a miss needs nothing.
+            let scores = if hits.is_empty() {
+                0
+            } else {
+                count as usize * 4
+            };
+            assert!(
+                allocated < 8192 + scores,
+                "small query allocated {allocated} bytes"
+            );
         }
         for logical in [false, true] {
             let (hits, allocated, _) = measure(|| {
@@ -78,30 +90,38 @@ fn search_allocations_and_maintenance_reclamation() {
         }
     }
 
-    // One bucket also needs memory maintenance even when no repacking is needed.
-    let index = BM25Index::new("reclamation".into(), RawTokenizer::default(), None);
-    for id in 0..20_000 {
-        index.insert(id, "common", 0).unwrap();
+    // The slots of removed documents are reclaimed by compaction, and by a
+    // flush for the buckets it writes.
+    for flush in [false, true] {
+        let index = BM25Index::new("reclamation".into(), RawTokenizer, None);
+        for id in 0..20_000 {
+            index.insert(id, "common", 0).unwrap();
+        }
+        index.purge_ids(&(1000..20_000).collect::<BTreeSet<_>>(), 1);
+        let before = index.search("common", 10, None);
+        let version = index.stats().version;
+        let (_, allocated, freed) = measure(|| {
+            if flush {
+                futures::executor::block_on(index.flush_with(
+                    1,
+                    1,
+                    |_| std::future::ready(Ok(())),
+                    |_, _| std::future::ready(Ok(())),
+                ))
+                .unwrap();
+            } else {
+                index.compact_buckets();
+            }
+        });
+        eprintln!("TFS_RECLAIM flush={flush} allocated={allocated} freed={freed}");
+        assert!(
+            freed > allocated + 200_000,
+            "maintenance did not release the space of removed documents"
+        );
+        assert_eq!(index.search("common", 10, None), before);
+        assert_eq!(index.stats().version, version);
+        assert_eq!(index.has_pending_flush(), !flush);
+        index.insert(20_000, "common", 2).unwrap();
+        assert_eq!(index.len(), 1001);
     }
-    index.purge_ids(&(1000..20_000).collect::<BTreeSet<_>>(), 1);
-    futures::executor::block_on(index.flush_with(
-        1,
-        |_| std::future::ready(Ok(())),
-        |_, _| std::future::ready(Ok(())),
-    ))
-    .unwrap();
-    let version = index.stats().version;
-    let before = index.search("common", 10, None);
-    let (_, allocated, freed) = measure(|| index.compact_buckets());
-    eprintln!("TFS_RECLAIM allocated={allocated} freed={freed}");
-    assert!(
-        freed > allocated + 200_000,
-        "maintenance did not release excess posting capacity"
-    );
-    assert_eq!(index.search("common", 10, None), before);
-    assert!(!index.has_dirty_buckets());
-    assert_eq!(index.stats().version, version);
-    // Space is still reusable after maintenance.
-    index.insert(20_000, "common", 2).unwrap();
-    assert_eq!(index.len(), 1001);
 }

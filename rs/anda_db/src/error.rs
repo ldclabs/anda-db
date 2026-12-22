@@ -366,12 +366,6 @@ impl From<BM25Error> for DBError {
                 name: name.clone(),
                 source: err.into(),
             },
-            BM25Error::NotFound { name, id, .. } => DBError::NotFound {
-                name: name.clone(),
-                path: "unknown".to_string(),
-                _id: *id,
-                source: err.into(),
-            },
             BM25Error::AlreadyExists { name, id, .. } => DBError::AlreadyExists {
                 name: name.clone(),
                 path: "unknown".to_string(),
@@ -684,14 +678,6 @@ mod tests {
                 text: "".into(),
             }),
             "text",
-        );
-        assert_not_found(
-            DBError::from(BM25Error::NotFound {
-                name: "text".into(),
-                id: 9,
-            }),
-            "text",
-            9,
         );
         assert_already_exists(
             DBError::from(BM25Error::AlreadyExists {

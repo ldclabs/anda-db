@@ -4,176 +4,31 @@
 //! index that backs the crate. See the crate-level documentation for a
 //! high-level overview.
 
-use dashmap::DashMap;
-use parking_lot::{Mutex, RwLock};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Borrow,
     collections::{BTreeMap, BTreeSet},
-    future::Future,
-    io::{Read, Write},
-    ops::Deref,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
-
-/// Reference-counted token shared between `postings` and `Bucket::tokens` so
-/// each distinct vocabulary term is allocated once on the heap while borrowed
-/// `&str` lookups remain allocation-free.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct SharedToken(Arc<str>);
-
-impl SharedToken {
-    #[inline]
-    pub(super) fn new(token: impl Into<Arc<str>>) -> Self {
-        Self(token.into())
-    }
-}
-
-impl Deref for SharedToken {
-    type Target = str;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Borrow<str> for SharedToken {
-    #[inline]
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Serialize for SharedToken {
-    #[inline]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
 
 use crate::error::*;
 use crate::query::*;
 use crate::tokenizer::*;
+use bucket::Bucket;
 
-/// Reusable corpus membership and length statistics, as of the index
-/// version it was prepared at. The caller decides when a scope is stale:
-/// compare [`PreparedScope::version`] with the index's stats version, or key
-/// the scope by whatever guarantees its documents did not change.
-#[derive(Debug)]
-pub struct PreparedScope {
-    ids: FxHashMap<u64, f32>,
-    total_tokens: usize,
-    version: u64,
-}
-impl PreparedScope {
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-    /// The index stats version the lengths were read at.
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-    /// Conservative accounting weight for bounded caller caches.
-    pub fn cache_weight(&self) -> usize {
-        self.ids.capacity().saturating_mul(32)
-    }
-}
+pub use search::PreparedScope;
 
-const MAX_NOT_COMPLEMENT_DOCS: usize = 10_000;
-const DOC_LOCK_STRIPES: usize = 128;
-
-/// Largest `max_bucket_id` accepted from pre-manifest (legacy) metadata.
-///
-/// Legacy loading probes every bucket id in `0..=max_bucket_id`, and that
-/// watermark comes from untrusted storage.
-const MAX_LEGACY_BUCKET_ID: u32 = 1 << 20;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LoadState {
-    MetadataOnly,
-    Partial,
-    Complete,
-}
+mod bucket;
+mod legacy;
+mod mutation;
+mod persistence;
+mod search;
+#[cfg(test)]
+mod tests;
 
 /// Longest document prefix copied into [`BM25Error::TokenizeFailed`].
 const MAX_ERROR_TEXT_BYTES: usize = 256;
-
-/// Estimates the CBOR-serialized size of `value`.
-///
-/// The result only drives the bucket-packing heuristic
-/// ([`BM25Config::bucket_overload_size`]), never correctness, so failures —
-/// which cannot happen for the plain integer/string shapes this index
-/// serializes — degrade to `0` instead of panicking on the insert/remove
-/// hot path.
-fn cbor_serialized_size<T: ?Sized + Serialize>(value: &T) -> usize {
-    cbor2::serialized_size(value)
-        .ok()
-        .and_then(|size| usize::try_from(size).ok())
-        .unwrap_or(0)
-}
-
-/// Estimated serialized size of one `doc_tokens` entry of a bucket object.
-///
-/// A bucket object carries the token count of every document its postings
-/// reference (see [`BucketRef`]), so the entry is charged to a bucket the
-/// first time a document lands in it and refunded when the document leaves.
-fn doc_entry_size(doc_id: u64, token_count: usize) -> usize {
-    cbor_serialized_size(&(doc_id, token_count))
-}
-
-/// Posting entries dropped while posting guards are held, settled against the
-/// bucket map afterwards by `BM25Index::settle_removals`. Shared by text
-/// deletion, id sweeps and load-time stale-entry cleanup.
-#[derive(Default)]
-struct Removals {
-    bucket_size_decrease: FxHashMap<u32, usize>,
-    emptied_tokens: Vec<(u32, SharedToken)>,
-}
-
-impl Removals {
-    /// Drops the entries `keep` rejects, records the size estimate that
-    /// `insert` charged for them, and returns the sum of their frequencies.
-    /// `keep` should stay a plain predicate: side effects in it slow the scan
-    /// over long postings.
-    fn retain(
-        &mut self,
-        token: &SharedToken,
-        posting: &mut PostingValue,
-        mut keep: impl FnMut(&(u64, usize)) -> bool,
-    ) -> usize {
-        let mut removed = Vec::new();
-        posting.1.retain(|entry| {
-            keep(entry) || {
-                removed.push(*entry);
-                false
-            }
-        });
-        if removed.is_empty() {
-            return 0;
-        }
-        let size = if posting.1.is_empty() {
-            self.emptied_tokens.push((posting.0, token.clone()));
-            cbor_serialized_size(&(token, (posting.0, &removed))) + 2
-        } else {
-            removed
-                .iter()
-                .map(|entry| cbor_serialized_size(entry) + 2)
-                .fold(0usize, usize::saturating_add)
-        };
-        let entry = self.bucket_size_decrease.entry(posting.0).or_default();
-        *entry = entry.saturating_add(size);
-        removed
-            .iter()
-            .fold(0usize, |acc, (_, freq)| acc.saturating_add(*freq))
-    }
-}
 
 /// Copies at most [`MAX_ERROR_TEXT_BYTES`] of `text` into an error value,
 /// cutting at a char boundary and noting the original length.
@@ -213,123 +68,110 @@ pub struct FlushOutcome {
     pub obsolete: Vec<BucketObject>,
 }
 
-/// Concurrent, bucket-sharded full-text index using BM25 scoring.
+/// Concurrent full-text index using BM25 scoring.
 ///
-/// The index keeps its in-memory state in a handful of `DashMap`s so that
-/// inserts, deletes and searches can run concurrently from many threads.
-/// Persistence is split into two parts:
+/// Documents are partitioned into *buckets*. Each bucket is a self-contained
+/// inverted index over its documents and is stored as one object, so adding a
+/// document rewrites the newest bucket only, and removing one rewrites the
+/// bucket that holds it, whatever the size of the index. Persistence has two
+/// parts:
 ///
 /// * **Metadata** — name, configuration, statistics and the *bucket manifest*
 ///   mapping every live bucket id to the generation of its current durable
 ///   object. Committing the metadata is the single atomic point of a flush.
-/// * **Buckets** — the actual postings and per-document token counts. Each
-///   token is assigned to exactly one *bucket*, a self-contained CBOR blob
-///   with a soft placement target set by [`BM25Config::bucket_overload_size`].
-///   Only buckets whose `dirty_version` has advanced past their
-///   `saved_version` are re-written on [`flush`], which makes repeated flushes
-///   cheap even for large indices.
+/// * **Buckets** — the token counts and postings of the documents they hold.
+///   Only buckets modified since their last commit are written by [`flush`].
 ///
 /// # Concurrency contract
 ///
-/// Concurrent `insert`/`remove`/`search` calls are safe, and so is running
-/// [`compact_buckets`](Self::compact_buckets) alongside them: compaction
-/// rebuilds the bucket map non-atomically, so it holds an internal mutation
-/// gate exclusively while mutations hold it shared. Coordinating mutations
-/// against [`flush`]/[`flush_with`], and flushes against each other or against
-/// compaction, is the **caller's** responsibility (`anda_db`'s `Collection`
-/// holds an exclusive operation gate across every flush). Running a flush
-/// concurrently with mutations, or two flushes concurrently, is unsupported.
-/// A single writer per durable index is a deployment contract.
+/// Any method may be called from any thread: searches share the index, while
+/// `insert`, `remove`, [`purge_ids`] and [`compact_buckets`] take it
+/// exclusively for the short time they change it (text is tokenized before).
+/// Running a flush concurrently with one of those, or two flushes at once, is
+/// the **caller's** responsibility to prevent (`anda_db`'s `Collection` holds
+/// an exclusive operation gate across every flush). A single writer per
+/// durable index is a deployment contract.
 ///
 /// [`flush`]: Self::flush
-/// [`flush_with`]: Self::flush_with
+/// [`purge_ids`]: Self::purge_ids
+/// [`compact_buckets`]: Self::compact_buckets
 pub struct BM25Index<T: Tokenizer> {
-    /// Index name
     name: String,
-
-    /// Tokenizer used to process text
     tokenizer: T,
-
-    /// BM25 algorithm parameters
     config: BM25Config,
-
-    /// Maps document IDs to their token counts. Scoring looks up one length
-    /// per posting entry, so the map hashes the caller-assigned ids with
-    /// FxHash rather than SipHash.
-    doc_tokens: DashMap<u64, usize, FxBuildHasher>,
-
-    /// Buckets store information about where posting entries are stored and their current state
-    buckets: DashMap<u32, Bucket>,
-
-    /// Inverted index mapping tokens to (bucket id, Vec<(document_id, term_frequency)>)
-    postings: DashMap<SharedToken, PostingValue>,
-
-    /// Index metadata.
-    metadata: RwLock<BM25Metadata>,
-
-    /// Maximum bucket ID currently in use
-    max_bucket_id: AtomicU32,
-
-    /// Maximum document ID currently in use
-    max_document_id: AtomicU64,
-
-    /// Total number of tokens indexed. The average document length is derived
-    /// from it and `doc_tokens.len()` on demand (see
-    /// [`avg_doc_tokens`](BM25Index::avg_doc_tokens)); caching the quotient
-    /// only created a value that could disagree with its own inputs.
-    total_tokens: AtomicU64,
-
+    state: RwLock<State>,
     /// Number of search operations performed.
     search_count: AtomicU64,
-
-    /// Last saved version of the index
-    last_saved_version: AtomicU64,
-
-    /// Held *shared* by every synchronous mutation and *exclusively* by
-    /// [`BM25Index::compact_buckets`], which rebuilds the whole bucket map
-    /// non-atomically: a posting created after compaction snapshotted
-    /// `postings` would otherwise be re-binned into nothing and silently lost
-    /// on the next flush. Mutations still run concurrently with each other —
-    /// they only take the shared side — and this is the first lock a mutation
-    /// acquires, so it never nests inside a DashMap shard guard.
-    mutation_gate: RwLock<()>,
-    /// Lock order: mutation gate, document stripes in ascending order, maps.
-    /// A stripe spans membership publication, postings and bucket accounting.
-    doc_locks: [Mutex<()>; DOC_LOCK_STRIPES],
-    load_state: LoadState,
-    /// True when metadata omitted the `buckets` manifest field (pre-manifest format).
-    legacy_format: bool,
-    /// Manifest entries still on disk, also retained across incremental loads.
-    unloaded_buckets: BTreeSet<u32>,
 }
 
 #[derive(Default)]
-struct Bucket {
-    /// Version counter incremented on each modification
-    dirty_version: u64,
-    /// Version that was last successfully persisted
+struct State {
+    buckets: BTreeMap<u32, Bucket>,
+    /// Where each document is: bucket id and slot.
+    docs: FxHashMap<u64, (u32, u32)>,
+    /// Sum of the documents' token counts, which the average document length
+    /// is derived from.
+    total_tokens: u64,
+    /// Counters without a source of truth above; [`BM25Index::stats`] fills
+    /// in the others.
+    stats: BM25Stats,
+    /// Generation of every committed bucket object.
+    manifest: BTreeMap<u32, u64>,
+    /// `stats.version` of the committed metadata.
     saved_version: u64,
-    /// Estimated serialized size of the bucket object: postings plus the
-    /// per-document token counts it carries. Accumulated from estimates
-    /// between flushes; exact right after a flush or a reload.
-    size: usize,
-    /// Tokens whose posting this bucket owns and serializes.
-    tokens: FxHashSet<SharedToken>,
-    /// Documents whose token count the bucket's durable object may carry: a
-    /// superset hint used to mark the bucket dirty when one of them is
-    /// removed. Made exact by every flush.
-    doc_ids: FxHashSet<u64>,
+    /// Changes whenever a document leaves its slot; see [`PreparedScope`].
+    layout: u64,
 }
 
-impl Bucket {
-    #[inline]
-    fn is_dirty(&self) -> bool {
-        self.dirty_version > self.saved_version
+impl State {
+    /// Records the slots of the documents that `bucket_id` got from `start` on.
+    fn locate_from(&mut self, bucket_id: u32, start: usize) {
+        let ids = &self.buckets[&bucket_id].ids;
+        for (slot, id) in ids.iter().enumerate().skip(start) {
+            self.docs.insert(*id, (bucket_id, slot as u32));
+        }
     }
 
-    #[inline]
-    fn mark_dirty(&mut self) {
-        self.dirty_version += 1;
+    /// Reclaims the slots of removed documents and joins consecutive buckets
+    /// that fit into `limit` together. With `dirty_only`, clean buckets are
+    /// left alone, so a flush has nothing more to write because of it.
+    fn repack(&mut self, limit: usize, dirty_only: bool) {
+        let mut candidates = Vec::new();
+        for (id, bucket) in &mut self.buckets {
+            if bucket.is_dirty() {
+                bucket.size = bucket.encoded_size();
+            } else if dirty_only {
+                continue;
+            }
+            candidates.push(*id);
+        }
+        let mut target: Option<u32> = None;
+        for id in candidates {
+            let bucket = &self.buckets[&id];
+            let joined = target.filter(|target| self.buckets[target].size + bucket.size <= limit);
+            let has_gaps = bucket.live < bucket.ids.len();
+            if joined.is_none() && !has_gaps {
+                target = Some(id);
+                continue;
+            }
+            let Some(bucket) = self.buckets.remove(&id) else {
+                continue;
+            };
+            self.layout += 1;
+            if bucket.live == 0 {
+                continue;
+            }
+            let home_id = joined.unwrap_or(id);
+            let home = self.buckets.entry(home_id).or_default();
+            let start = home.ids.len();
+            home.absorb(bucket);
+            self.locate_from(home_id, start);
+            target = Some(home_id);
+        }
+    }
+
+    fn has_dirty_buckets(&self) -> bool {
+        self.buckets.values().any(Bucket::is_dirty)
     }
 }
 
@@ -406,46 +248,27 @@ impl BM25Params {
 }
 
 /// Top-level configuration of a [`BM25Index`].
-///
-/// * `bm25` — the scoring parameters, see [`BM25Params`].
-/// * `bucket_overload_size` — the soft upper bound, in bytes of the serialized
-///   CBOR payload, of a single bucket. When inserting a new token would push a
-///   bucket past this limit the token is routed to a fresh bucket instead.
-///   Smaller values produce more, smaller buckets (cheaper incremental flushes
-///   but more I/O per full reload); larger values do the opposite.
-///
-/// The limit is enforced only when a token is *placed*: a token stays in the
-/// bucket that first received it, and that bucket keeps growing by one
-/// posting entry for every later document containing the token. Very
-/// frequent terms therefore make their buckets grow with the corpus (a term
-/// present in every document costs about ten bytes per document), and each
-/// of those buckets is rewritten whole by every flush that touches it. With
-/// a tokenizer that keeps stop words this is the dominant flush cost on large
-/// corpora; stop-word filtering in the tokenizer chain is the effective
-/// remedy, and [`BM25Index::compact_buckets`] repacks whole tokens but never
-/// splits one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BM25Config {
     /// BM25 scoring parameters used for all query scoring.
     pub bm25: BM25Params,
-    /// Maximum size of a bucket before creating a new one
-    /// When a bucket's stored data exceeds this size,
-    /// a new bucket should be created for new data
+    /// Encoded size, in bytes, at which a bucket stops taking new documents.
+    ///
+    /// A flush rewrites whole buckets: smaller values make it cheaper after
+    /// few changes, at the price of more objects to read when loading.
     pub bucket_overload_size: usize,
 }
 
 impl BM25Config {
-    /// Minimum accepted `bucket_overload_size`.
-    ///
-    /// Smaller values (such as `0`) would spill nearly every new token into its
-    /// own bucket, so [`BM25Index::new`] and [`BM25Index::load_metadata`] clamp
-    /// smaller values up to this floor.
+    /// Minimum accepted `bucket_overload_size`; [`BM25Index::new`] and
+    /// [`BM25Index::load_all`] raise smaller values to it.
     pub const MIN_BUCKET_OVERLOAD_SIZE: usize = 64;
 
-    pub(super) fn clamp(&mut self) {
+    fn clamped(mut self) -> Self {
         self.bucket_overload_size = self
             .bucket_overload_size
             .max(Self::MIN_BUCKET_OVERLOAD_SIZE);
+        self
     }
 }
 
@@ -460,18 +283,6 @@ impl Default for BM25Config {
     }
 }
 
-/// Type alias for posting values: (bucket id, Vec<(document_id, token_frequency)>)
-/// - bucket_id: The bucket where this posting is stored
-/// - Vec<(document_id, token_frequency)>: List of documents and their term frequencies
-///
-/// The list is a plain `Vec` with one entry per indexed document, so its
-/// length is the term's document frequency. [`BM25Index::remove`] keeps it
-/// that way: when the supplied text does not account for all of a document's
-/// entries, it sweeps the rest by id, so a later re-insert of the id cannot
-/// leave a duplicate behind. Entries whose document is gone (possible only in
-/// data written by releases before this rule) are pruned on load.
-pub type PostingValue = (u32, Vec<(u64, usize)>);
-
 /// Index metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BM25Metadata {
@@ -485,12 +296,8 @@ pub struct BM25Metadata {
     pub stats: BM25Stats,
 
     /// Bucket manifest: `bucket_id -> generation` of the durable object that
-    /// currently holds the bucket's content (`0` = legacy un-suffixed object).
-    ///
-    /// The manifest is the loader's single source of truth: a token or
-    /// posting exists only in the bucket objects it references. Metadata
-    /// persisted before the manifest protocol deserializes with an empty map,
-    /// which selects the legacy bucket-id-scan load path.
+    /// currently holds the bucket's content. It is the loader's single source
+    /// of truth: a document exists only in the objects it references.
     #[serde(default)]
     pub buckets: BTreeMap<u32, u64>,
 }
@@ -510,7 +317,7 @@ pub struct BM25Stats {
     /// Updated version for the index. It will be incremented when the index is updated.
     pub version: u64,
 
-    /// Number of elements in the index.
+    /// Number of documents in the index.
     pub num_elements: u64,
 
     /// Number of search operations performed.
@@ -532,69 +339,27 @@ pub struct BM25Stats {
     pub avg_doc_tokens: f32,
 }
 
-// Preserve the distinction between an absent pre-manifest `buckets` field and a
-// present, empty manifest without changing the public `BM25Metadata` layout.
-#[derive(Deserialize)]
-struct BM25IndexForLoad {
-    metadata: BM25MetadataForLoad,
-}
-
-#[derive(Deserialize)]
-struct BM25MetadataForLoad {
-    name: String,
-    config: BM25Config,
-    stats: BM25Stats,
-    #[serde(default, deserialize_with = "manifest_for_load")]
-    buckets: Option<BTreeMap<u32, u64>>,
-}
-
-fn manifest_for_load<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<BTreeMap<u32, u64>>, D::Error> {
-    BTreeMap::deserialize(deserializer).map(Some)
-}
-
-#[derive(Serialize)]
-struct BM25IndexRef<'a> {
-    metadata: &'a BM25Metadata,
-}
-
-// Helper structure for serialization and deserialization of bucket
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BucketOwned {
-    #[serde(rename = "p")]
-    postings: FxHashMap<String, PostingValue>,
-
-    #[serde(rename = "d")]
-    doc_tokens: FxHashMap<u64, usize>,
-}
-
-// Reference structure for serializing bucket
-#[derive(Serialize)]
-struct BucketRef<'a> {
-    #[serde(rename = "p")]
-    postings:
-        &'a FxHashMap<&'a SharedToken, dashmap::mapref::one::Ref<'a, SharedToken, PostingValue>>,
-
-    #[serde(rename = "d")]
-    doc_tokens: &'a FxHashMap<u64, usize>,
-}
-
-mod compact;
-mod mutation;
-mod persistence;
-#[cfg(test)]
-mod regression_tests;
-mod search;
-#[cfg(test)]
-mod tests;
-
 impl<T: Tokenizer> BM25Index<T> {
-    /// Default bounded concurrency for concurrent bucket load/flush helpers.
+    /// Default number of buckets loaded or written at the same time.
     pub const DEFAULT_BUCKET_CONCURRENCY: usize = 8;
 
-    /// Default in-flight serialized payload budget for concurrent bucket flushes.
-    pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
+    /// Creates a new empty BM25 index with the given tokenizer and optional config.
+    pub fn new(name: String, tokenizer: T, config: Option<BM25Config>) -> Self {
+        let state = State {
+            stats: BM25Stats {
+                version: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Self {
+            name,
+            tokenizer,
+            config: config.unwrap_or_default().clamped(),
+            state: RwLock::new(state),
+            search_count: AtomicU64::new(0),
+        }
+    }
 
     /// Reinstalls the tokenizer used to build this index when opening it.
     /// Changing tokenization policy requires rebuilding existing postings.
@@ -602,58 +367,14 @@ impl<T: Tokenizer> BM25Index<T> {
         self.tokenizer = tokenizer;
     }
 
-    /// Creates a new empty BM25 index with the given tokenizer and optional config.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - Name of the index
-    /// * `tokenizer` - Tokenizer to use for processing text
-    /// * `config` - Optional BM25 configuration parameters
-    ///
-    /// # Returns
-    ///
-    /// * `BM25Index` - A new instance of the BM25 index
-    pub fn new(name: String, tokenizer: T, config: Option<BM25Config>) -> Self {
-        let mut config = config.unwrap_or_default();
-        config.clamp();
-        let stats = BM25Stats {
-            version: 1,
-            ..Default::default()
-        };
-        BM25Index {
-            name: name.clone(),
-            tokenizer,
-            config: config.clone(),
-            doc_tokens: DashMap::default(),
-            postings: DashMap::new(),
-            buckets: DashMap::from_iter([(0, Bucket::default())]),
-            metadata: RwLock::new(BM25Metadata {
-                name,
-                config,
-                stats,
-                buckets: BTreeMap::new(),
-            }),
-            max_bucket_id: AtomicU32::new(0),
-            max_document_id: AtomicU64::new(0),
-            total_tokens: AtomicU64::new(0),
-            search_count: AtomicU64::new(0),
-            last_saved_version: AtomicU64::new(0),
-            mutation_gate: RwLock::new(()),
-            doc_locks: std::array::from_fn(|_| Mutex::new(())),
-            load_state: LoadState::Complete,
-            legacy_format: false,
-            unloaded_buckets: BTreeSet::new(),
-        }
-    }
-
     /// Returns the number of documents in the index
     pub fn len(&self) -> usize {
-        self.doc_tokens.len()
+        self.state.read().docs.len()
     }
 
     /// Returns whether the index is empty
     pub fn is_empty(&self) -> bool {
-        self.doc_tokens.is_empty()
+        self.len() == 0
     }
 
     /// Returns the index name
@@ -661,93 +382,49 @@ impl<T: Tokenizer> BM25Index<T> {
         &self.name
     }
 
-    /// Returns metadata with live statistics, or the persisted statistics for
-    /// a metadata-only shell. `len()` always counts loaded documents.
+    /// Returns the metadata with current statistics and the manifest of the
+    /// last commit.
     pub fn metadata(&self) -> BM25Metadata {
-        let mut metadata = self.metadata.read().clone();
-        self.refresh_live_stats(&mut metadata.stats);
-        metadata
+        self.metadata_of(&self.state.read())
+    }
+
+    fn metadata_of(&self, state: &State) -> BM25Metadata {
+        BM25Metadata {
+            name: self.name.clone(),
+            config: self.config.clone(),
+            stats: self.stats_of(state),
+            buckets: state.manifest.clone(),
+        }
     }
 
     /// Gets current statistics about the index
-    ///
-    /// # Returns
-    ///
-    /// * `IndexStats` - Current statistics
     pub fn stats(&self) -> BM25Stats {
-        let mut stats = self.metadata.read().stats.clone();
-        self.refresh_live_stats(&mut stats);
-        stats
+        self.stats_of(&self.state.read())
     }
 
-    /// Overlays the live atomic counters onto a snapshot of the persisted
-    /// statistics so callers always observe up-to-date values.
-    fn refresh_live_stats(&self, stats: &mut BM25Stats) {
+    fn stats_of(&self, state: &State) -> BM25Stats {
+        let mut stats = state.stats.clone();
         stats.search_count = self.search_count.load(Ordering::Relaxed);
-        // A metadata-only shell intentionally has no live document tables, so
-        // preserve their persisted statistics while still exposing counters
-        // (such as search_count) that can change without loading buckets.
-        if self.load_state == LoadState::MetadataOnly {
-            return;
-        }
-        stats.num_elements = self.doc_tokens.len() as u64;
-        stats.max_bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
-        stats.max_document_id = self.max_document_id.load(Ordering::Relaxed);
-        stats.avg_doc_tokens = self.avg_doc_tokens();
-    }
-
-    /// Average number of tokens per document, derived on demand.
-    ///
-    /// Deriving instead of caching keeps the value consistent with its inputs
-    /// by construction: a cached copy has to be resynchronized on every
-    /// insert/remove and still disagrees with `total_tokens` in between (and
-    /// after a `load_metadata` that has no documents yet). The division is
-    /// performed once per query and once per `stats()` call, never per
-    /// document.
-    fn avg_doc_tokens(&self) -> f32 {
-        let doc_count = self.doc_tokens.len();
-        if doc_count == 0 {
-            return 0.0;
-        }
-        self.total_tokens.load(Ordering::Relaxed) as f32 / doc_count as f32
+        stats.num_elements = state.docs.len() as u64;
+        stats.max_bucket_id = state.buckets.last_key_value().map_or(0, |(id, _)| *id);
+        stats.avg_doc_tokens = match state.docs.len() {
+            0 => 0.0,
+            count => state.total_tokens as f32 / count as f32,
+        };
+        stats
     }
 
     /// Gets the number of tokens for a document by its ID
     pub fn get_doc_tokens(&self, id: u64) -> Option<usize> {
-        self.doc_tokens.get(&id).map(|v| *v)
+        let state = self.state.read();
+        let (bucket_id, slot) = state.docs.get(&id)?;
+        Some(state.buckets[bucket_id].lengths[*slot as usize] as usize)
     }
 
-    /// Whether all referenced buckets are loaded and mutations are allowed.
-    pub fn is_fully_loaded(&self) -> bool {
-        self.load_state == LoadState::Complete
-    }
-
-    fn require_loaded(&self) -> Result<(), BM25Error> {
-        if self.is_fully_loaded() {
-            Ok(())
-        } else {
-            Err(BM25Error::Generic {
-                name: self.name.clone(),
-                source: "index is not fully loaded; load all referenced buckets before writing"
-                    .into(),
-            })
+    fn error(&self, source: impl Into<BoxError>) -> BM25Error {
+        BM25Error::Generic {
+            name: self.name.clone(),
+            source: source.into(),
         }
-    }
-
-    fn doc_stripe(id: u64) -> usize {
-        id as usize % DOC_LOCK_STRIPES
-    }
-
-    /// Updates the index metadata
-    ///
-    /// # Arguments
-    ///
-    /// * `f` - Function that modifies the metadata
-    fn update_metadata<F>(&self, f: F)
-    where
-        F: FnOnce(&mut BM25Metadata),
-    {
-        let mut metadata = self.metadata.write();
-        f(&mut metadata);
     }
 }

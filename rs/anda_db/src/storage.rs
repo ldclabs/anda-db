@@ -39,7 +39,7 @@ const CACHE_WRITE_SEQ_STRIPES: usize = 4096;
 /// Call the `*_with_limit` variants to use a different explicit budget.
 pub const DEFAULT_STREAM_LIMIT: u64 = 256 * 1024 * 1024;
 
-/// Index buckets/manifests and the collection id bitmap grow with the corpus,
+/// B-Tree postings and the collection id bitmap grow with the corpus,
 /// independently of the admission limit for one document. Keep their encoded
 /// bytes and decoded reads under the same budget without changing the format.
 const INTERNAL_OBJECT_LIMIT: usize = 256 * 1024 * 1024;

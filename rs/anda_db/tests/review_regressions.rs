@@ -426,8 +426,10 @@ async fn regression_stream_writer_reader_rejects_compressible_roundtrip() {
     assert_eq!(output, vec![b'x'; 64 * 1024]);
 }
 
+/// Compaction changes the layout but no document, and must still be persisted
+/// by the call itself. Repeating it must write nothing.
 #[tokio::test]
-async fn regression_bm25_compaction_same_bucket_count_does_not_flush() {
+async fn regression_bm25_compaction_persists_its_layout() {
     use anda_db::index::{BM25, default_tokenizer};
     let storage = Storage::connect(
         "compact_review".into(),
@@ -443,22 +445,21 @@ async fn regression_bm25_compaction_same_bucket_count_does_not_flush() {
     let index = BM25::new(vec!["body".into()], default_tokenizer(), storage.clone(), 1)
         .await
         .unwrap();
-    for (id, text) in [
-        "aaaaaaaaaaaaaaaaaaaa",
-        "bbbbbbbbbbbbbbbbbbbb",
-        "cccccccccccccccccccc",
-        "dddddddddddddddddddd",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        index.insert(id as u64 + 1, text, 2).unwrap();
+    let text = |id: u64| char::from(b'a' + id as u8).to_string().repeat(20);
+    for id in 0..6 {
+        index.insert(id, &text(id), 2).unwrap();
     }
     index.flush(3).await.unwrap();
-    let before = index.metadata();
-    assert_eq!(before.buckets.len(), 4);
+    assert_eq!(index.metadata().buckets.len(), 3);
+    // One document less in the first two buckets, in separate flushes: neither
+    // flush may touch the other bucket, but together they fit into one.
+    for id in [0, 2] {
+        assert!(index.remove(id, &text(id), 4));
+        index.flush(5 + id).await.unwrap();
+    }
+    assert_eq!(index.metadata().buckets.len(), 3);
     index.compact_index().await.unwrap();
-    assert_eq!(index.metadata().buckets.len(), 4);
+    assert_eq!(index.metadata().buckets.len(), 2);
     assert!(
         !index.has_pending_flush(),
         "compaction must persist its changed layout"
@@ -470,6 +471,10 @@ async fn regression_bm25_compaction_same_bucket_count_does_not_flush() {
         durable.metadata().stats.version,
         index.metadata().stats.version
     );
+    for id in 0..6 {
+        let hits = durable.search(&text(id), 10, None);
+        assert_eq!(hits.len(), usize::from(id != 0 && id != 2));
+    }
     let stats = index.metadata();
     index.compact_index().await.unwrap();
     assert_eq!(stats.stats.version, index.metadata().stats.version);

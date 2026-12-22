@@ -168,7 +168,7 @@ async fn load_fixture(dir: &Path) -> Arc<InMemory> {
 }
 
 async fn verify_fixture(store: Arc<InMemory>, fixture: &str) {
-    let db = AndaDB::connect(store, db_config())
+    let db = AndaDB::connect(store.clone(), db_config())
         .await
         .unwrap_or_else(|err| panic!("{fixture}: database no longer opens: {err:?}"));
     assert!(
@@ -247,6 +247,50 @@ async fn verify_fixture(store: Arc<InMemory>, fixture: &str) {
         "{fixture}: database extension diverged"
     );
 
+    // Old data can be changed: this release rewrites what it touches, in its
+    // own formats, and reads the result back.
+    let added = FixtureDoc {
+        _id: 4,
+        name: "delta".to_string(),
+        body: "delta joins gamma".to_string(),
+        embedding: [0.0, 0.0, 0.0, 1.0].map(bf16::from_f32).to_vec(),
+        ..fixture_docs().remove(0)
+    };
+    collection.add_from(&added).await.expect("add failed");
+    collection.remove(2).await.expect("remove failed");
+    db.close().await.expect("close failed");
+
+    let db = AndaDB::connect(store, db_config())
+        .await
+        .unwrap_or_else(|err| panic!("{fixture}: upgraded database does not open: {err:?}"));
+    let collection = open_docs_collection(&db)
+        .await
+        .unwrap_or_else(|err| panic!("{fixture}: upgraded collection does not open: {err:?}"));
+    for (text, expected) in [
+        ("agents", vec![1]),
+        ("vectors", vec![]),
+        ("bm25", vec![3]),
+        ("delta", vec![4]),
+        ("gamma", vec![3, 4]),
+    ] {
+        let mut ids = collection
+            .search_ids(Query {
+                search: Some(Search {
+                    text: Some(text.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("bm25 query failed");
+        ids.sort_unstable();
+        assert_eq!(
+            ids, expected,
+            "{fixture}: {text} diverged after the upgrade"
+        );
+    }
+    let got: FixtureDoc = collection.get_as(4).await.expect("added doc unreadable");
+    assert_eq!(got, added, "{fixture}: added doc diverged");
     db.close().await.expect("close failed");
 }
 

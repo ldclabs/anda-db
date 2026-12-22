@@ -48,7 +48,7 @@ serde_json = { workspace = true }
 
 [features]
 default = []
-# Tantivy + Jieba tokenization is NOT optional here: `index::bm25` re-exports
+# Jieba tokenization is NOT optional here: `index::bm25` re-exports
 # `default_tokenizer`/`jieba_tokenizer` unconditionally and `Collection` calls
 # `default_tokenizer()` on every open, so `anda_db_tfs` is depended on with its
 # `full` feature above. `full` therefore only adds the local-filesystem

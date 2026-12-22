@@ -11,27 +11,26 @@ inverted index built for the long-term textual memory of AI agents.
 
 - `BM25Index` with Okapi BM25 ranking and configurable `k1` / `b`
   (`BM25Params`), set per index (`BM25Config`) or per query.
-- Composable tokenization through `TokenizerChain`: `default_tokenizer()`
-  for Latin, Cyrillic and Arabic text, `jieba_tokenizer()` for Chinese, or
-  any Tantivy tokenizer with filters.
+- Tokenization with English stemming (`default_tokenizer()`), with Jieba
+  segmentation of Chinese, Japanese and Korean (`jieba_tokenizer()`), or with
+  any other `tantivy-tokenizer-api` tokenizer (`TokenizerChain`).
 - A boolean query language — `AND`, `OR`, `NOT` and parentheses — through
   `search_advanced` / `try_search_advanced`.
 - Scoped search for a pre-filtered id set (`search_scoped`, and
   `prepare_scope` + `search_prepared_by` to reuse one scope across queries).
 - Concurrent inserts, removes and searches from multiple threads.
-- Incremental persistence: postings are sharded into buckets with a soft
-  CBOR size target, `flush` / `flush_with` rewrite only dirty buckets, and
-  `compact_buckets` repacks a fragmented index (best-fit decreasing).
-- Strict loading (`load_all_strict`, `load_buckets_strict`) that refuses a
-  missing bucket instead of serving an incomplete index.
+- Incremental persistence: documents are partitioned into buckets of bounded
+  size, and `flush` / `flush_with` write only the buckets that changed.
+  `compact_buckets` joins sparse ones after many removals.
+- Strict loading: `load_all` refuses a missing or damaged bucket instead of
+  serving an incomplete index.
 
 ## Feature flags
 
-| Feature             | Default | Effect                                                   |
-| ------------------- | ------- | -------------------------------------------------------- |
-| `tantivy`           | yes     | Tantivy tokenizers and `default_tokenizer()`             |
-| `tantivy-jieba`     | no      | `jieba_tokenizer()` for Chinese segmentation             |
-| `full`              | no      | Both of the above                                        |
+| Feature | Default | Effect                                            |
+| ------- | ------- | ------------------------------------------------- |
+| `jieba` | no      | `jieba_tokenizer()`, with its embedded dictionary |
+| `full`  | no      | Same as `jieba`                                   |
 
 `anda_db` always depends on this crate with `full`.
 
@@ -64,9 +63,7 @@ assert_eq!(hits.len(), 2);
 ```
 
 `search_advanced` swallows query errors as an empty result; use
-`try_search_advanced` to tell an invalid query from no matches. A `NOT` that
-needs the complement of the whole index is refused on indexes above 10,000
-documents; inside an `AND` with a positive operand it has no such limit.
+`try_search_advanced` to tell a query that exceeds the limits from no matches.
 
 Persisting and reloading an index, with bucket objects written to files, is
 shown end to end in the demo:
@@ -90,13 +87,11 @@ cargo bench -p anda_db_tfs --features full --bench tfs_tokenizer
 ```
 
 The tests include a property-based model check and allocation checks.
-Measurements and the review checklist are in
-[docs/anda_db_tfs_review.md](../../docs/anda_db_tfs_review.md).
 
 ## Technical reference
 
-- [docs/anda_db_tfs.md](../../docs/anda_db_tfs.md): BM25, the tokenizer
-  pipeline, bucket sharding and persistence layout
+- [docs/anda_db_tfs.md](../../docs/anda_db_tfs.md): BM25, buckets, the storage
+  format, the query language and the tokenizers
 - [docs/anda_db.md](../../docs/anda_db.md): hybrid search in collections
 
 ## Related crates

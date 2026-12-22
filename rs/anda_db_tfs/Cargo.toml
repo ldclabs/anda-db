@@ -12,12 +12,11 @@ license.workspace = true
 
 [dependencies]
 cbor2 = { workspace = true }
-dashmap = { workspace = true, features = ["serde"] }
+frostem = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 serde = { workspace = true }
+jieba-rs = { workspace = true, optional = true }
 tantivy-tokenizer-api = { workspace = true }
-tantivy = { workspace = true, optional = true, features = ["stemmer"] }
-tantivy-jieba = { workspace = true, optional = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
@@ -25,17 +24,15 @@ rustc-hash = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
 structured-logger = { workspace = true }
-tantivy = { workspace = true, features = ["stemmer"] }
-tantivy-jieba = { workspace = true }
 criterion = { workspace = true }
 futures = { workspace = true, features = ["executor"] }
 proptest = { workspace = true }
 
 [features]
-default = ["tantivy"]
-full = ["tantivy", "tantivy-jieba"]
-tantivy = ["dep:tantivy"]
-tantivy-jieba = ["dep:tantivy-jieba", "dep:tantivy"]
+default = []
+full = ["jieba"]
+# `jieba_tokenizer()`, with its embedded dictionary.
+jieba = ["dep:jieba-rs"]
 
 [[example]]
 name = "tfs_demo"

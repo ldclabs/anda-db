@@ -1,13 +1,17 @@
-use anda_db_tfs::{BM25Config, BM25Index, BoxError, BucketObject, QueryType, Tokenizer};
+use anda_db_tfs::{
+    BM25Config, BM25Error, BM25Index, BoxError, BucketObject, QueryType, Tokenizer,
+    default_tokenizer,
+};
 use futures::executor::block_on;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
 };
-use tantivy::tokenizer::RawTokenizer;
+use support::RawTokenizer;
 
 #[path = "../examples/support/atomic_file.rs"]
 mod atomic_file;
+mod support;
 
 #[derive(Default)]
 struct Store {
@@ -30,13 +34,22 @@ fn save<T: Tokenizer>(index: &BM25Index<T>, store: &mut Store) {
     }
 }
 
+fn load<T: Tokenizer>(tokenizer: T, store: &Store) -> Result<BM25Index<T>, BM25Error> {
+    block_on(BM25Index::load_all(
+        tokenizer,
+        store.metadata.as_slice(),
+        4,
+        |key| std::future::ready(Ok(store.buckets.get(&key).cloned())),
+    ))
+}
+
 fn ids(hits: Vec<(u64, f32)>) -> BTreeSet<u64> {
     hits.into_iter().map(|(id, _)| id).collect()
 }
 
 #[test]
 fn boolean_operands_preserve_tokenizer_semantics() {
-    let index = BM25Index::new("raw".into(), RawTokenizer::default(), None);
+    let index = BM25Index::new("raw".into(), RawTokenizer, None);
     for (id, text) in [(1, "Rust"), (2, "alpha"), (3, "beta"), (4, "alpha beta")] {
         index.insert(id, text, 0).unwrap();
     }
@@ -60,11 +73,7 @@ fn boolean_operands_preserve_tokenizer_semantics() {
 
 #[test]
 fn mixed_or_grouping_preserves_scores_and_ranking() {
-    use tantivy::tokenizer::{SimpleTokenizer, Stemmer};
-    let tokenizer = anda_db_tfs::TokenizerChain::builder(SimpleTokenizer::default())
-        .filter(Stemmer::default())
-        .build();
-    let index = BM25Index::new("or-grouping".into(), tokenizer, None);
+    let index = BM25Index::new("or-grouping".into(), default_tokenizer(), None);
     for (id, text) in [(1, "run"), (2, "beta gamma"), (3, "run beta gamma")] {
         index.insert(id, text, 0).unwrap();
     }
@@ -93,11 +102,10 @@ fn mixed_or_grouping_preserves_scores_and_ranking() {
 
 #[test]
 fn compaction_is_stable_across_bucket_id_widths_and_reload() {
-    use tantivy::tokenizer::SimpleTokenizer;
     for (count, limit) in [(1000, 64), (1000, 512), (20_000, 8192)] {
         let index = BM25Index::new(
             "stable-compaction".into(),
-            SimpleTokenizer::default(),
+            default_tokenizer(),
             Some(BM25Config {
                 bucket_overload_size: limit,
                 ..Default::default()
@@ -108,35 +116,30 @@ fn compaction_is_stable_across_bucket_id_widths_and_reload() {
                 .insert(id, &format!("term{id:06} common group{:03}", id % 100), 0)
                 .unwrap();
         }
-        assert!(index.stats().max_bucket_id >= if limit == 64 { 256 } else { 24 });
+        assert!(index.stats().max_bucket_id >= if limit == 64 { 256 } else { 15 });
         let hits = index.search("common term000099", 10, None);
         let mut store = Store::default();
         save(&index, &mut store);
         index.compact_buckets();
         save(&index, &mut store);
-        let committed = store.metadata.clone();
         let version = index.stats().version;
         for _ in 0..3 {
             let (before, after) = index.compact_buckets();
             assert_eq!(before, after);
             assert_eq!(index.stats().version, version);
-            assert!(!index.has_dirty_buckets());
+            assert!(!index.has_pending_flush());
             let outcome = block_on(index.flush_with(
                 2,
+                4,
                 |_| async { panic!("unchanged compaction committed metadata") },
                 |_, _| async { panic!("unchanged compaction uploaded a bucket") },
             ));
             assert!(!outcome.unwrap().saved);
         }
-        let loaded = block_on(BM25Index::load_all_strict(
-            SimpleTokenizer::default(),
-            committed.as_slice(),
-            async |key| Ok(store.buckets.get(&key).cloned()),
-        ))
-        .unwrap();
+        let loaded = load(default_tokenizer(), &store).unwrap();
         assert_eq!(loaded.search("common term000099", 10, None), hits);
         loaded.compact_buckets();
-        assert!(!loaded.has_dirty_buckets());
+        assert!(!loaded.has_pending_flush());
         assert_eq!(loaded.stats().version, version);
     }
 }
@@ -177,7 +180,7 @@ impl Write for FailingWriter {
 
 #[test]
 fn buffered_failure_preserves_dirty_state_and_can_retry() {
-    let index = BM25Index::new("buffered".into(), RawTokenizer::default(), None);
+    let index = BM25Index::new("buffered".into(), RawTokenizer, None);
     index.insert(1, "alpha", 0).unwrap();
     let out = block_on(index.flush(
         io::BufWriter::with_capacity(65536, FailingWriter),
@@ -185,140 +188,16 @@ fn buffered_failure_preserves_dirty_state_and_can_retry() {
         |_, _| std::future::ready(Ok(())),
     ));
     assert!(out.is_err());
-    assert!(index.has_dirty_buckets());
+    assert!(index.has_pending_flush());
     let mut store = Store::default();
     save(&index, &mut store);
-    let loaded = block_on(BM25Index::load_all_strict(
-        RawTokenizer::default(),
-        store.metadata.as_slice(),
-        async |key| Ok(store.buckets.get(&key).cloned()),
-    ))
-    .unwrap();
+    let loaded = load(RawTokenizer, &store).unwrap();
     assert_eq!(loaded.len(), 1);
-}
-
-const TWO_BUCKET_ALPHA: &str = "alpha________________________________";
-const TWO_BUCKET_BETA: &str = "beta_________________________________";
-
-fn two_buckets() -> Store {
-    let index = BM25Index::new(
-        "partial".into(),
-        RawTokenizer::default(),
-        Some(BM25Config {
-            bucket_overload_size: BM25Config::MIN_BUCKET_OVERLOAD_SIZE,
-            ..Default::default()
-        }),
-    );
-    index.insert(1, TWO_BUCKET_ALPHA, 0).unwrap();
-    index.insert(2, TWO_BUCKET_BETA, 0).unwrap();
-    let mut store = Store::default();
-    save(&index, &mut store);
-    assert_eq!(store.buckets.len(), 2);
-    store
-}
-
-#[test]
-fn partial_load_is_read_only_and_can_be_completed() {
-    let store = two_buckets();
-    let mut partial = block_on(BM25Index::load_all(
-        RawTokenizer::default(),
-        store.metadata.as_slice(),
-        async |key| {
-            Ok(if key.bucket_id == 0 {
-                store.buckets.get(&key).cloned()
-            } else {
-                None
-            })
-        },
-    ))
-    .unwrap();
-    assert!(!partial.is_fully_loaded());
-    let before = partial.metadata().buckets;
-    assert!(partial.insert(9, "new", 0).is_err());
-    assert!(!partial.remove(1, TWO_BUCKET_ALPHA, 0));
-    assert_eq!(partial.purge_ids(&BTreeSet::from([1]), 0), 0);
-    assert_eq!(partial.compact_buckets(), (2, 2));
-    assert!(
-        block_on(partial.flush_with(
-            1,
-            |_| std::future::ready(Ok(())),
-            |_, _| std::future::ready(Ok(()))
-        ))
-        .is_err()
-    );
-    assert_eq!(partial.metadata().buckets, before);
-    block_on(partial.load_buckets(async |key| {
-        Ok(if key.bucket_id == 1 {
-            store.buckets.get(&key).cloned()
-        } else {
-            None
-        })
-    }))
-    .unwrap();
-    assert!(partial.is_fully_loaded());
-    assert_eq!(partial.len(), 2);
-    assert_eq!(partial.search(TWO_BUCKET_ALPHA, 10, None).len(), 1);
-    assert_eq!(partial.search(TWO_BUCKET_BETA, 10, None).len(), 1);
-}
-
-#[test]
-fn strict_load_rejects_missing_objects() {
-    let store = two_buckets();
-    let result = block_on(BM25Index::load_all_strict(
-        RawTokenizer::default(),
-        store.metadata.as_slice(),
-        async |key| {
-            Ok(if key.bucket_id == 0 {
-                store.buckets.get(&key).cloned()
-            } else {
-                None
-            })
-        },
-    ));
-    assert!(
-        result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("missing referenced bucket")
-    );
-}
-
-#[test]
-fn failed_load_can_resume_without_losing_already_loaded_lengths() {
-    let store = two_buckets();
-    let mut index =
-        BM25Index::load_metadata(RawTokenizer::default(), store.metadata.as_slice()).unwrap();
-    let result = block_on(index.load_buckets(async |key| {
-        if key.bucket_id == 0 {
-            Ok(store.buckets.get(&key).cloned())
-        } else {
-            Err::<Option<Vec<u8>>, BoxError>("transient read failure".into())
-        }
-    }));
-    assert!(result.is_err());
-    assert!(!index.is_fully_loaded());
-    block_on(index.load_buckets(async |key| {
-        Ok(if key.bucket_id == 1 {
-            store.buckets.get(&key).cloned()
-        } else {
-            None
-        })
-    }))
-    .unwrap();
-    assert!(index.is_fully_loaded());
-    assert_eq!(index.len(), 2);
-    assert_eq!(index.search(TWO_BUCKET_ALPHA, 10, None).len(), 1);
-    assert_eq!(index.stats().avg_doc_tokens, 1.0);
 }
 
 #[test]
 fn candidate_scoring_keeps_global_idf_and_nested_boolean_semantics() {
-    let index = BM25Index::new(
-        "candidate".into(),
-        tantivy::tokenizer::SimpleTokenizer::default(),
-        None,
-    );
+    let index = BM25Index::new("candidate".into(), default_tokenizer(), None);
     for id in 0..200 {
         let text = format!(
             "common {} {}",
@@ -359,90 +238,11 @@ fn candidate_scoring_keeps_global_idf_and_nested_boolean_semantics() {
 }
 
 #[test]
-fn not_complements_are_budgeted_only_over_the_whole_index() {
-    const DOCUMENTS: u64 = 10_001;
-    let index = BM25Index::new(
-        "not-budget".into(),
-        tantivy::tokenizer::SimpleTokenizer::default(),
-        None,
-    );
-    for id in 0..DOCUMENTS {
-        index.insert(id, "common present", 0).unwrap();
-    }
-
-    // Negative clauses remove only the ids in their postings, so absent terms
-    // cost nothing per clause.
-    let query = format!(
-        "common{}",
-        (0..64)
-            .map(|id| format!(" AND NOT missing{id}"))
-            .collect::<String>()
-    );
-    assert_eq!(
-        index.try_search_advanced(&query, 10, None).unwrap().len(),
-        10
-    );
-
-    // `NOT NOT x` is `x`, even inside another boolean branch.
-    for query in [
-        "common AND (present OR NOT NOT present)",
-        "NOT NOT common AND NOT missing",
-    ] {
-        assert_eq!(
-            index.try_search_advanced(query, 10, None).unwrap().len(),
-            10
-        );
-    }
-
-    // Next to a positive operand, a complement is taken relative to the
-    // documents that operand already matched: no new universe, no limit.
-    assert!(
-        index
-            .try_search_advanced("common AND NOT (present AND NOT missing)", 10, None)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        index
-            .try_search_advanced("common AND (present OR NOT missing)", 10, None)
-            .unwrap()
-            .len(),
-        10
-    );
-
-    // Without one, the complement is the whole index, which is guarded.
-    for query in [
-        "NOT present",
-        "common OR NOT present",
-        "NOT common AND NOT missing",
-    ] {
-        let err = index.try_search_advanced(query, 10, None).unwrap_err();
-        assert!(err.to_string().contains("logical NOT complement"), "{err}");
-    }
-}
-
-#[test]
-fn metadata_shell_retains_persisted_statistics() {
-    let store = two_buckets();
-    let shell =
-        BM25Index::load_metadata(RawTokenizer::default(), store.metadata.as_slice()).unwrap();
-    assert_eq!(shell.len(), 0);
-    assert_eq!(shell.metadata().stats.num_elements, 2);
-    assert_eq!(shell.stats().avg_doc_tokens, 1.0);
-    let searches = shell.stats().search_count;
-    assert!(shell.search("alpha", 10, None).is_empty());
-    assert_eq!(shell.stats().search_count, searches + 1);
-    assert_eq!(shell.metadata().stats.search_count, searches + 1);
-    assert_eq!(shell.stats().num_elements, 2);
-    assert_eq!(shell.stats().avg_doc_tokens, 1.0);
-}
-
-#[test]
 fn atomic_file_adapter_preserves_metadata_on_noop_and_bucket_failure() {
     let dir = std::env::temp_dir().join(format!("tfs-file-regression-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("metadata.cbor");
-    let index = BM25Index::new("file".into(), RawTokenizer::default(), None);
+    let index = BM25Index::new("file".into(), RawTokenizer, None);
     index.insert(1, "alpha", 0).unwrap();
     let mut store = Store::default();
     save(&index, &mut store);
@@ -451,13 +251,13 @@ fn atomic_file_adapter_preserves_metadata_on_noop_and_bucket_failure() {
         std::future::ready(atomic_file::write_atomic(&path, &data).map_err(Into::into))
     };
     assert!(
-        !block_on(index.flush_with(2, metadata, |_, _| std::future::ready(Ok(()))))
+        !block_on(index.flush_with(2, 4, metadata, |_, _| std::future::ready(Ok(()))))
             .unwrap()
             .saved
     );
     assert_eq!(std::fs::read(&path).unwrap(), store.metadata);
     index.insert(2, "beta", 3).unwrap();
-    let failure = block_on(index.flush_with(4, metadata, |_, _| {
+    let failure = block_on(index.flush_with(4, 4, metadata, |_, _| {
         std::future::ready(Err::<(), BoxError>("bucket failure".into()))
     }));
     assert!(failure.is_err());

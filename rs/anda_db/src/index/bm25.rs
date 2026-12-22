@@ -112,9 +112,8 @@ impl BM25 {
         format!("bm25_indexes/{name}/meta.cbor")
     }
 
-    /// Object path for a bucket generation. Generation `0` is the legacy
-    /// (pre-manifest) un-suffixed object and is only ever read, never
-    /// written; the manifest protocol writes generation-suffixed objects.
+    /// Object path of a bucket generation. Generation `0` is the legacy
+    /// (pre-manifest) un-suffixed object and is only ever read.
     fn bucket_path(name: &str, object: BucketObject) -> String {
         super::persistence::bucket_path(&BM25::dir_path(name), object.bucket_id, object.generation)
     }
@@ -186,7 +185,7 @@ impl BM25 {
             .await?;
         let bucket_storage = storage.clone();
         let bucket_name = name.clone();
-        let index = BM25Index::load_all_strict_concurrent(
+        let index = BM25Index::load_all(
             tokenizer,
             &metadata[..],
             BM25Index::<TokenizerChain>::DEFAULT_BUCKET_CONCURRENCY,
@@ -228,10 +227,9 @@ impl BM25 {
         let metadata_path = BM25::metadata_path(&self.name);
         let outcome = self
             .index
-            .flush_concurrent_with(
+            .flush_with(
                 now_ms,
                 BM25Index::<TokenizerChain>::DEFAULT_BUCKET_CONCURRENCY,
-                BM25Index::<TokenizerChain>::DEFAULT_MAX_IN_FLIGHT_BYTES,
                 move |data: Vec<u8>| {
                     // The manifest commit. A single conditional PUT is the
                     // remaining second-writer defense: a `Precondition`
@@ -308,11 +306,7 @@ impl BM25 {
 
     /// Returns whether metadata or buckets have in-memory changes to flush.
     pub fn has_pending_flush(&self) -> bool {
-        if self.index.has_dirty_buckets() {
-            return true;
-        }
-
-        self.index.has_pending_metadata_flush()
+        self.index.has_pending_flush()
     }
 
     /// Returns the stable index name.
@@ -354,9 +348,8 @@ impl BM25 {
     /// Erases `ids` from the index without needing their indexed text.
     ///
     /// Used by the dead-id repair path, where the document bodies are gone and
-    /// [`remove`](Self::remove) therefore has no text to re-tokenize. Sweeps
-    /// every posting list once for the whole set; see
-    /// [`BM25Index::purge_ids`] for the cost and consistency guarantees.
+    /// [`remove`](Self::remove) therefore has no text to re-tokenize; see
+    /// [`BM25Index::purge_ids`].
     ///
     /// Returns the number of ids that were actually present in the index.
     pub fn purge_ids(&self, ids: &BTreeSet<DocumentId>, now_ms: u64) -> usize {

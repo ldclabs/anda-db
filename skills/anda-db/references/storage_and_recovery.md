@@ -88,9 +88,10 @@ compression for a newly configured namespace.
 `max_small_object_size` is the pre-compression document/public buffered-write
 limit. Internal index objects and the collection ID bitmap use a separate
 `max(256 MiB, max_small_object_size)` budget for both writing and reading,
-because high-frequency postings grow with the corpus. This does not split
-postings or make their incremental rewrites constant-cost. CBOR formats and
-conditional writes are unchanged; this budget is not a persisted config field.
+because the posting of a frequent B-Tree key grows with the corpus. This does
+not split postings or make their incremental rewrites constant-cost. BM25
+buckets are bounded: each holds the index of a limited number of documents. This
+budget is not a persisted config field.
 An oversized document update is rejected before its intent or indexes change,
 and the collection remains usable.
 

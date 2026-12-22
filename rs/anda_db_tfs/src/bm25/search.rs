@@ -1,8 +1,151 @@
 use super::*;
+use parking_lot::Mutex;
+use std::{cmp::Ordering as Order, sync::Arc};
+
+/// Documents to search as a corpus of their own, with their statistics as of
+/// the index version they were read at. The caller decides when a scope is
+/// stale: compare [`PreparedScope::version`] with the index's stats version,
+/// or key the scope by whatever guarantees its documents did not change.
+#[derive(Debug)]
+pub struct PreparedScope {
+    ids: Vec<u64>,
+    len: usize,
+    total_tokens: u64,
+    version: u64,
+    /// The slots of `ids`, and the index layout they are valid for. Changes
+    /// outside the scope can move its documents, so they are looked up again
+    /// when the layout is another one.
+    slots: Mutex<(u64, Arc<Slots>)>,
+}
+
+impl PreparedScope {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The index stats version the lengths were read at.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    /// Approximate memory use in bytes, for bounded caller caches.
+    pub fn cache_weight(&self) -> usize {
+        self.ids.capacity() * 16
+    }
+
+    fn slots(&self, state: &State) -> Arc<Slots> {
+        let mut slots = self.slots.lock();
+        if slots.0 != state.layout {
+            *slots = (state.layout, Arc::new(state.slots_of(&self.ids)));
+        }
+        slots.1.clone()
+    }
+}
+
+/// A set of documents: one bit per slot, for the buckets that have any.
+type Slots = FxHashMap<u32, Vec<u64>>;
+
+impl State {
+    fn slots_of(&self, ids: &[u64]) -> Slots {
+        let mut slots = Slots::default();
+        for (bucket_id, slot) in ids.iter().filter_map(|id| self.docs.get(id)) {
+            let words = self.buckets[bucket_id].ids.len().div_ceil(64);
+            let bits = slots.entry(*bucket_id).or_insert_with(|| vec![0; words]);
+            bits[*slot as usize / 64] |= 1 << (slot % 64);
+        }
+        slots
+    }
+}
+
+/// Which documents a search may return, and the corpus it scores against.
+struct Scope {
+    slots: Arc<Slots>,
+    /// Document count and token count of the scope if it is the corpus;
+    /// `None` to use the statistics of the whole index.
+    corpus: Option<(usize, u64)>,
+}
 
 impl<T: Tokenizer> BM25Index<T> {
-    /// Scores only the supplied document ids, retaining global document
-    /// frequencies and average length. Useful for selective external filters.
+    /// Searches the index and returns the highest-scoring documents.
+    ///
+    /// The query is tokenized with the index's tokenizer. Multiple tokens are
+    /// treated as a disjunction (OR). Use
+    /// [`try_search_advanced`](Self::try_search_advanced) for boolean
+    /// expressions with `AND` / `OR` / `NOT` and parentheses.
+    ///
+    /// # Arguments
+    ///
+    /// * `query` — raw query text.
+    /// * `top_k` — maximum number of results to return; `0` yields an empty vector.
+    /// * `params` — override the default [`BM25Params`] for this call only.
+    ///
+    /// # Returns
+    ///
+    /// A vector of `(document_id, score)` pairs sorted by descending score.
+    pub fn search(&self, query: &str, top_k: usize, params: Option<BM25Params>) -> Vec<(u64, f32)> {
+        self.search_by(query, top_k, params, compare_scored_docs)
+    }
+
+    /// Like [`search`](Self::search), with a caller-defined order of results.
+    /// `compare` must rank higher scores first; it may customize ties.
+    pub fn search_by<F>(
+        &self,
+        query: &str,
+        top_k: usize,
+        params: Option<BM25Params>,
+        compare: F,
+    ) -> Vec<(u64, f32)>
+    where
+        F: Fn(&(u64, f32), &(u64, f32)) -> Order,
+    {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let plan = self.plan_words(query);
+        self.run(&self.state.read(), plan, params, None, top_k, compare)
+    }
+
+    /// Like [`try_search_advanced`](Self::try_search_advanced), but a rejected
+    /// query yields an empty result.
+    pub fn search_advanced(
+        &self,
+        query: &str,
+        top_k: usize,
+        params: Option<BM25Params>,
+    ) -> Vec<(u64, f32)> {
+        self.try_search_advanced(query, top_k, params)
+            .unwrap_or_default()
+    }
+
+    /// Searches the index with a boolean query, e.g.
+    /// `"(hello AND world) OR (rust AND NOT java)"`. See [`QueryType`] for the
+    /// syntax.
+    ///
+    /// A document scores the sum over the operands it matched. `NOT` adds
+    /// nothing, so documents that only match by a `NOT` score `0`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the query is too long or too complex, see
+    /// [`QueryType::try_parse`].
+    pub fn try_search_advanced(
+        &self,
+        query: &str,
+        top_k: usize,
+        params: Option<BM25Params>,
+    ) -> Result<Vec<(u64, f32)>, BM25Error> {
+        if top_k == 0 {
+            return Ok(Vec::new());
+        }
+        let plan = self.plan_expression(query)?;
+        let state = self.state.read();
+        Ok(self.run(&state, plan, params, None, top_k, compare_scored_docs))
+    }
+
+    /// Searches only `ids`, with the statistics and therefore the scores of
+    /// the whole index. Useful for selective external filters. With `logical`,
+    /// `query` is a boolean expression.
     pub fn try_search_in_ids(
         &self,
         query: &str,
@@ -14,30 +157,27 @@ impl<T: Tokenizer> BM25Index<T> {
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        let scope: Scores = ids
-            .iter()
-            .copied()
-            .filter(|id| self.doc_tokens.contains_key(id))
-            .map(|id| (id, 0.0))
-            .collect();
-        let params = params.as_ref().unwrap_or(&self.config.bm25);
-        let mut context = QueryContext::new(self, params);
-        let scores = if logical {
-            let expr = QueryType::try_parse(query).map_err(|source| BM25Error::Generic {
-                name: self.name.clone(),
-                source: source.into(),
-            })?;
-            let plan = QueryPlan::prepare(&expr, &mut self.tokenizer.clone());
-            self.execute_query(&plan, &mut context, Some(&scope))?
+        let plan = if logical {
+            self.plan_expression(query)?
         } else {
-            let tokens = query_tokens(&mut self.tokenizer.clone(), query.trim());
-            self.score_tokens(&tokens, &mut context, Some(&scope))
+            self.plan_words(query)
         };
-        self.search_count.fetch_add(1, Ordering::Relaxed);
-        Ok(Self::top_k_results(scores, top_k))
+        let state = self.state.read();
+        let scope = Scope {
+            slots: Arc::new(state.slots_of(ids)),
+            corpus: None,
+        };
+        Ok(self.run(
+            &state,
+            plan,
+            params,
+            Some(scope),
+            top_k,
+            compare_scored_docs,
+        ))
     }
 
-    /// Scores the supplied document ids as if they were the whole corpus.
+    /// Searches the supplied document ids as if they were the whole corpus.
     ///
     /// Unlike [`Self::try_search_in_ids`], the document count, the average
     /// document length and every document frequency are computed over `ids`
@@ -52,52 +192,37 @@ impl<T: Tokenizer> BM25Index<T> {
         params: Option<BM25Params>,
         ids: &[u64],
     ) -> Vec<(u64, f32)> {
-        self.search_scoped_by(query, top_k, params, ids, Self::compare_scored_docs)
-    }
-
-    /// Scoped scoring with an explicit total order, including boundary ties.
-    /// The comparator must rank higher scores first; it may customize ties.
-    pub fn search_scoped_by<F>(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-        ids: &[u64],
-        compare: F,
-    ) -> Vec<(u64, f32)>
-    where
-        F: Fn(&(u64, f32), &(u64, f32)) -> std::cmp::Ordering,
-    {
-        if top_k == 0 {
-            return Vec::new();
-        }
         let scope = self.prepare_scope(ids);
-        self.search_prepared_by(query, top_k, params, &scope, compare)
+        self.search_prepared_by(query, top_k, params, &scope, compare_scored_docs)
     }
 
-    /// Builds reusable membership and average-length statistics for a corpus.
+    /// Looks up `ids` once for several [`Self::search_prepared_by`] calls.
     pub fn prepare_scope(&self, ids: &[u64]) -> PreparedScope {
-        // Read the version before the lengths: a mutation that races the
-        // scan then leaves the scope looking stale, never current.
-        let version = self.stats().version;
-        let mut scope = Scores::default();
-        let mut total_tokens = 0usize;
-        for id in ids {
-            if let Some(length) = self.doc_tokens.get(id)
-                && scope.insert(*id, 0.0).is_none()
-            {
-                total_tokens += *length;
+        let state = self.state.read();
+        let mut held: Vec<u64> = ids.to_vec();
+        held.sort_unstable();
+        held.dedup();
+        let mut total_tokens = 0;
+        held.retain(|id| match state.docs.get(id) {
+            Some((bucket_id, slot)) => {
+                total_tokens += state.buckets[bucket_id].lengths[*slot as usize] as u64;
+                true
             }
-        }
+            None => false,
+        });
         PreparedScope {
-            ids: scope,
+            len: held.len(),
             total_tokens,
-            version,
+            version: state.stats.version,
+            slots: Mutex::new((state.layout, Arc::new(state.slots_of(&held)))),
+            ids: held,
         }
     }
 
-    /// Scores a prepared corpus. The scope's membership and lengths are used
-    /// as prepared; a caller that mutated scoped documents prepares anew.
+    /// Searches a prepared corpus like [`Self::search_scoped`]. The scope's
+    /// membership and statistics are used as prepared; a caller that changed
+    /// scoped documents prepares anew. `compare` must rank higher scores
+    /// first; it may customize ties.
     pub fn search_prepared_by<F>(
         &self,
         query: &str,
@@ -107,516 +232,375 @@ impl<T: Tokenizer> BM25Index<T> {
         compare: F,
     ) -> Vec<(u64, f32)>
     where
-        F: Fn(&(u64, f32), &(u64, f32)) -> std::cmp::Ordering,
+        F: Fn(&(u64, f32), &(u64, f32)) -> Order,
     {
         if top_k == 0 || scope.is_empty() {
             return Vec::new();
         }
-        let params = params.as_ref().unwrap_or(&self.config.bm25);
-        let mut context = QueryContext::new(self, params);
-        context.doc_count = scope.len();
-        context.avg_length = (scope.total_tokens as f32 / scope.len() as f32).max(1.0);
-        context.scoped = true;
-        let tokens = query_tokens(&mut self.tokenizer.clone(), query.trim());
-        let scores = self.score_tokens(&tokens, &mut context, Some(&scope.ids));
-        self.search_count.fetch_add(1, Ordering::Relaxed);
-        Self::top_k_results_by(scores, top_k, compare)
+        let plan = self.plan_words(query);
+        let state = self.state.read();
+        let scope = Scope {
+            slots: scope.slots(&state),
+            corpus: Some((scope.len, scope.total_tokens)),
+        };
+        self.run(&state, plan, params, Some(scope), top_k, compare)
     }
 
-    /// Searches the index and returns the highest-scoring documents.
-    ///
-    /// The query is tokenized with the index's tokenizer. Multiple tokens are
-    /// treated as a disjunction (OR). Use [`search_advanced`](Self::search_advanced)
-    /// for boolean expressions with `AND` / `OR` / `NOT` and parentheses.
-    ///
-    /// # Arguments
-    ///
-    /// * `query` — raw query text.
-    /// * `top_k` — maximum number of results to return; `0` yields an empty vector.
-    /// * `params` — override the default [`BM25Params`] for this call only.
-    ///
-    /// # Returns
-    ///
-    /// A vector of `(document_id, score)` pairs sorted by descending score.
-    pub fn search(&self, query: &str, top_k: usize, params: Option<BM25Params>) -> Vec<(u64, f32)> {
-        self.search_by(query, top_k, params, Self::compare_scored_docs)
+    fn plan_words(&self, query: &str) -> Plan {
+        Plan::Terms(query_tokens(&mut self.tokenizer.clone(), query.trim()))
     }
 
-    /// Full-corpus scoring with a caller-defined score/tie order.
-    pub fn search_by<F>(
+    fn plan_expression(&self, query: &str) -> Result<Plan, BM25Error> {
+        let query = QueryType::try_parse(query).map_err(|err| self.error(err))?;
+        Ok(Plan::new(&query, &mut self.tokenizer.clone()))
+    }
+
+    fn run<F>(
         &self,
-        query: &str,
-        top_k: usize,
+        state: &State,
+        mut plan: Plan,
         params: Option<BM25Params>,
+        scope: Option<Scope>,
+        top_k: usize,
         compare: F,
     ) -> Vec<(u64, f32)>
     where
-        F: Fn(&(u64, f32), &(u64, f32)) -> std::cmp::Ordering,
+        F: Fn(&(u64, f32), &(u64, f32)) -> Order,
     {
-        if top_k == 0 {
-            return Vec::new();
-        }
-        let params = params.as_ref().unwrap_or(&self.config.bm25);
-        let mut context = QueryContext::new(self, params);
-        let tokens = query_tokens(&mut self.tokenizer.clone(), query.trim());
-        let scored_docs = self.score_tokens(&tokens, &mut context, None);
-        // Count only queries that actually reached scoring (`top_k == 0`
-        // short-circuits above), matching the HNSW index's semantics.
         self.search_count.fetch_add(1, Ordering::Relaxed);
-
-        Self::top_k_results_by(scored_docs, top_k, compare)
-    }
-
-    /// Searches the index with a boolean query expression.
-    ///
-    /// Unlike [`search`](Self::search), the query string is first parsed by
-    /// [`QueryType::parse`] and may contain `AND`, `OR`, `NOT` operators and
-    /// parentheses. Operator precedence is `OR < AND < NOT`; multiple bare
-    /// terms default to `OR`.
-    ///
-    /// Any error of [`try_search_advanced`](Self::try_search_advanced) — the
-    /// parser's size budget or the `NOT` complement guard — yields an empty
-    /// result here; use `try_search_advanced` to observe it.
-    ///
-    /// # Arguments
-    ///
-    /// * `query` — e.g. `"(hello AND world) OR (rust AND NOT java)"`.
-    /// * `top_k` — maximum number of results to return.
-    /// * `params` — optional BM25 parameters override.
-    ///
-    /// # Returns
-    ///
-    /// A vector of `(document_id, score)` pairs sorted by descending score.
-    pub fn search_advanced(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-    ) -> Vec<(u64, f32)> {
-        self.try_search_advanced(query, top_k, params)
-            .unwrap_or_default()
-    }
-
-    /// Searches the index with a boolean query expression and resource guards.
-    ///
-    /// # Errors
-    ///
-    /// * the query exceeds the parser's size or complexity budget (see
-    ///   [`QueryType::try_parse`]);
-    /// * a `NOT` needs the complement of the whole index (`NOT a`,
-    ///   `a OR NOT b`, `NOT a AND NOT b`) and the index holds more than
-    ///   10 000 documents. Inside an `AND` with a positive operand
-    ///   (`a AND NOT b`, `a AND (b OR NOT c)`) the complement is taken
-    ///   relative to the documents already matched and has no such limit.
-    ///   `NOT NOT x` is evaluated as `x`.
-    pub fn try_search_advanced(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-    ) -> Result<Vec<(u64, f32)>, BM25Error> {
-        if top_k == 0 {
-            return Ok(Vec::new());
-        }
-
-        let query_expr = QueryType::try_parse(query).map_err(|source| BM25Error::Generic {
-            name: self.name.clone(),
-            source: source.into(),
-        })?;
-
-        let params = params.as_ref().unwrap_or(&self.config.bm25);
-        // The complement guard lives where the whole index is materialized
-        // (`universe`); candidate-scoped complements need no full-index scan.
-        let mut context = QueryContext::new(self, params);
-        let plan = QueryPlan::prepare(&query_expr, &mut self.tokenizer.clone());
-        let scored_docs = self.execute_query(&plan, &mut context, None)?;
-        // Count only queries that actually reached scoring: `top_k == 0`,
-        // parse failures and rejected NOT complements all return above,
-        // matching the HNSW index's search_count semantics.
-        self.search_count.fetch_add(1, Ordering::Relaxed);
-
-        Ok(Self::top_k_results(scored_docs, top_k))
-    }
-
-    /// Extracts the top-k results from scored documents using partial sorting.
-    /// Uses `select_nth_unstable_by` for O(n + k·log(k)) instead of O(n·log(n)).
-    fn top_k_results(scored_docs: FxHashMap<u64, f32>, top_k: usize) -> Vec<(u64, f32)> {
-        Self::top_k_results_by(scored_docs, top_k, Self::compare_scored_docs)
-    }
-
-    fn top_k_results_by<F>(scored_docs: Scores, top_k: usize, compare: F) -> Vec<(u64, f32)>
-    where
-        F: Fn(&(u64, f32), &(u64, f32)) -> std::cmp::Ordering,
-    {
-        if top_k == 0 || scored_docs.is_empty() {
-            return Vec::new();
-        }
-
-        let mut results: Vec<(u64, f32)> = scored_docs.into_iter().collect();
-        if results.len() > top_k {
-            results.select_nth_unstable_by(top_k - 1, &compare);
-            results.truncate(top_k);
-        }
-        results.sort_unstable_by(&compare);
-        results
-    }
-
-    /// Total order over scored documents: descending score, `NaN` last, ties
-    /// broken by ascending document id.
-    ///
-    /// `partial_cmp(..).unwrap_or(Equal)` is **not** a total order once a
-    /// single `NaN` is present (it degrades to id-order against the `NaN` while
-    /// the other pairs stay score-ordered, which produces comparison cycles and
-    /// can make `sort_unstable_by` / `select_nth_unstable_by` panic). Scoring
-    /// sanitizes its parameters so a `NaN` should be impossible, but the sort
-    /// must not depend on that: `total_cmp` orders every `f32` bit pattern, and
-    /// the explicit `NaN` bucket keeps unscorable documents at the end.
-    pub(super) fn compare_scored_docs(a: &(u64, f32), b: &(u64, f32)) -> std::cmp::Ordering {
-        match (a.1.is_nan(), b.1.is_nan()) {
-            (true, true) => a.0.cmp(&b.0),
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
-        }
-    }
-
-    fn execute_query(
-        &self,
-        query: &QueryPlan,
-        context: &mut QueryContext,
-        candidates: Option<&Scores>,
-    ) -> Result<Scores, BM25Error> {
-        // Parsing already succeeded; even selectivity estimates would take
-        // unnecessary posting locks when the external filter matched nothing.
-        if candidates.is_some_and(Scores::is_empty) {
-            return Ok(Scores::default());
-        }
-        match query {
-            QueryPlan::Terms(tokens) => Ok(self.score_tokens(tokens, context, candidates)),
-            QueryPlan::Or(queries) => {
-                let mut result = Scores::default();
-                for query in queries {
-                    for (id, score) in self.execute_query(query, context, candidates)? {
-                        *result.entry(id).or_default() += score;
-                    }
-                }
-                Ok(result)
-            }
-            QueryPlan::And(queries) => self.score_and(queries, context, candidates),
-            QueryPlan::Not(inner) => {
-                let mut result = self.universe(candidates)?;
-                for id in self.match_ids(inner, &result) {
-                    result.remove(&id);
-                }
-                Ok(result)
-            }
-        }
-    }
-
-    /// Scores each posting entry in one pass. DF is the posting length, so it
-    /// stays global when the scoring work is restricted to candidates.
-    fn score_tokens(
-        &self,
-        tokens: &[String],
-        context: &mut QueryContext,
-        candidates: Option<&Scores>,
-    ) -> Scores {
-        if context.doc_count == 0 || tokens.is_empty() || candidates.is_some_and(Scores::is_empty) {
-            return Scores::default();
-        }
-        let mut scores = Scores::default();
-        // Factor the document-length normalization once. In particular, do
-        // not divide every matching document's length by the same average.
-        let norm_base = context.k1 * (1.0 - context.b);
-        let norm_length = context.k1 * context.b / context.avg_length;
-        let tf_gain = context.k1 + 1.0;
-        let mut scoped_matches: Vec<(u64, usize)> = Vec::new();
-        for token in tokens {
-            let Some(posting) = self.postings.get(token.as_str()) else {
-                continue;
-            };
-            // A scoped search counts a term's documents inside the scope only;
-            // collect matching `(id, tf)` pairs in one pass to avoid scanning
-            // the full global posting list twice.
-            if let Some(candidates) = candidates
-                && context.scoped
-            {
-                scoped_matches.clear();
-                for &(id, tf) in &posting.1 {
-                    if candidates.contains_key(&id) {
-                        scoped_matches.push((id, tf));
-                    }
-                }
-                let df = scoped_matches.len();
-                if df == 0 {
-                    continue;
-                }
-                let weight = context.idf(token, df) * tf_gain;
-                if scores.is_empty() {
-                    scores.reserve(df);
-                }
-                for &(id, tf) in &scoped_matches {
-                    if let Some(length) = self.doc_tokens.get(&id) {
-                        let tf = tf as f32;
-                        *scores.entry(id).or_default() +=
-                            tf * weight / (tf + norm_base + norm_length * *length as f32);
-                    }
-                }
-                continue;
-            }
-            let df = posting.1.len();
-            if df == 0 {
-                continue;
-            }
-            let weight = context.idf(token, df) * tf_gain;
-            // Allocate from actual matches, not a fixed minimum: missing and
-            // rare terms should not reserve room for a thousand documents.
-            if scores.is_empty() {
-                scores
-                    .reserve(candidates.map_or(posting.1.len(), |c| c.len().min(posting.1.len())));
-            }
-            for &(id, tf) in &posting.1 {
-                if candidates.is_some_and(|candidates| !candidates.contains_key(&id)) {
-                    continue;
-                }
-                if let Some(length) = self.doc_tokens.get(&id) {
-                    let tf = tf as f32;
-                    *scores.entry(id).or_default() +=
-                        tf * weight / (tf + norm_base + norm_length * *length as f32);
-                }
-            }
-        }
-        scores
-    }
-
-    /// Intersects the positive operands, cheapest first, then drops the
-    /// matches of each NOT operand from the intersection.
-    fn score_and(
-        &self,
-        queries: &[QueryPlan],
-        context: &mut QueryContext,
-        candidates: Option<&Scores>,
-    ) -> Result<Scores, BM25Error> {
-        if queries.is_empty() {
-            return Ok(Scores::default());
-        }
-        let (negatives, mut positives): (Vec<_>, Vec<_>) = queries
-            .iter()
-            .partition(|query| matches!(query, QueryPlan::Not(_)));
-        positives.sort_by_cached_key(|query| self.estimate_matches(query, context.doc_count));
-        let mut result = match positives.first() {
-            Some(first) => self.execute_query(first, context, candidates)?,
-            None => self.universe(candidates)?,
+        let (documents, total_tokens) = scope
+            .as_ref()
+            .and_then(|scope| scope.corpus)
+            .unwrap_or((state.docs.len(), state.total_tokens));
+        let mut top = TopK {
+            hits: Vec::new(),
+            limit: top_k,
+            floor: f32::NEG_INFINITY,
+            compare,
         };
-        for query in positives.into_iter().skip(1) {
-            if result.is_empty() {
-                return Ok(result);
-            }
-            let matched = self.execute_query(query, context, Some(&result))?;
-            result.retain(|id, score| {
-                if let Some(other) = matched.get(id) {
-                    *score += other;
-                    true
-                } else {
-                    false
-                }
-            });
+        if documents == 0 {
+            return top.hits;
         }
-        for query in negatives {
-            if result.is_empty() {
-                break;
+
+        let (k1, b) = params.as_ref().unwrap_or(&self.config.bm25).sanitized();
+        let average = (total_tokens as f32 / documents as f32).max(1.0);
+        let mut evaluator = Evaluator {
+            terms: FxHashMap::default(),
+            // Factored so that the average divides only once.
+            norm_base: k1 * (1.0 - b),
+            norm_length: k1 * b / average,
+            idle: Vec::new(),
+        };
+        let mut tokens = Vec::new();
+        plan.collect_tokens(&mut tokens);
+        for token in tokens {
+            if evaluator.terms.contains_key(&token) {
+                continue;
             }
-            if let QueryPlan::Not(inner) = query {
-                for id in self.match_ids(inner, &result) {
-                    result.remove(&id);
+            let postings: Vec<Option<&[(u32, u32)]>> = state
+                .buckets
+                .values()
+                .map(|bucket| bucket.terms.get(token.as_str()).map(Vec::as_slice))
+                .collect();
+            let frequency = match &scope {
+                Some(Scope {
+                    slots,
+                    corpus: Some(_),
+                }) => state
+                    .buckets
+                    .keys()
+                    .zip(&postings)
+                    .filter_map(|(id, postings)| Some((slots.get(id)?, (*postings)?)))
+                    .map(|(allowed, postings)| {
+                        let inside = postings.iter().filter(|(slot, _)| has(allowed, *slot));
+                        inside.count()
+                    })
+                    .sum(),
+                _ => postings
+                    .iter()
+                    .flatten()
+                    .map(|postings| postings.len())
+                    .sum(),
+            };
+            // ln_1p preserves the tiny IDF of common terms in large corpora.
+            let n = documents.max(frequency) as f64;
+            let df = frequency as f64;
+            let idf = ((n - df + 0.5) / (df + 0.5)).ln_1p() as f32;
+            evaluator.terms.insert(
+                token,
+                Term {
+                    postings,
+                    frequency,
+                    weight: idf * (k1 + 1.0),
+                },
+            );
+        }
+        plan.sort_operands(&evaluator.terms);
+
+        for (index, (bucket_id, bucket)) in state.buckets.iter().enumerate() {
+            let allowed = match &scope {
+                Some(scope) => match scope.slots.get(bucket_id) {
+                    Some(allowed) => Some(allowed.as_slice()),
+                    None => continue,
+                },
+                None => None,
+            };
+            if let Some(hits) = evaluator.evaluate(&plan, index, bucket, allowed) {
+                for (word, bits) in hits.matched.iter().enumerate() {
+                    for_each_bit(word, *bits, |slot| {
+                        top.push(bucket.ids[slot], hits.scores[slot]);
+                    });
                 }
+                evaluator.release(hits);
             }
         }
-        Ok(result)
+        top.finish()
+    }
+}
+
+/// Total order over scored documents: descending score, `NaN` last, ties
+/// broken by ascending document id.
+///
+/// `partial_cmp(..).unwrap_or(Equal)` is **not** a total order once a
+/// single `NaN` is present (it degrades to id-order against the `NaN` while
+/// the other pairs stay score-ordered, which produces comparison cycles and
+/// can make `sort_unstable_by` / `select_nth_unstable_by` panic). Scoring
+/// sanitizes its parameters so a `NaN` should be impossible, but the sort
+/// must not depend on that: `total_cmp` orders every `f32` bit pattern, and
+/// the explicit `NaN` bucket keeps unscorable documents at the end.
+pub(super) fn compare_scored_docs(a: &(u64, f32), b: &(u64, f32)) -> Order {
+    match (a.1.is_nan(), b.1.is_nan()) {
+        (true, true) => a.0.cmp(&b.0),
+        (true, false) => Order::Greater,
+        (false, true) => Order::Less,
+        (false, false) => b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+    }
+}
+
+/// Keeps the best `limit` hits, pruning once a multiple of that accumulated.
+struct TopK<F> {
+    hits: Vec<(u64, f32)>,
+    limit: usize,
+    /// Score of the worst hit that survived the last pruning.
+    floor: f32,
+    compare: F,
+}
+
+impl<F: Fn(&(u64, f32), &(u64, f32)) -> Order> TopK<F> {
+    fn push(&mut self, id: u64, score: f32) {
+        if score < self.floor {
+            return;
+        }
+        self.hits.push((id, score));
+        if self.hits.len() >= self.limit.saturating_mul(2).max(1024) {
+            self.prune();
+        }
     }
 
-    /// Ids matching `query` inside `scope`, without TF, IDF or scores. A NOT
-    /// takes its complement relative to `scope`, which is already in memory,
-    /// so only [`Self::universe`] needs a budget.
-    fn match_ids<C: CandidateLookup>(&self, query: &QueryPlan, scope: &C) -> FxHashSet<u64> {
-        match query {
-            QueryPlan::Terms(tokens) => {
-                let mut result = FxHashSet::default();
-                for token in tokens {
-                    if let Some(posting) = self.postings.get(token.as_str()) {
-                        for (id, _) in &posting.1 {
-                            if scope.contains_doc(id) && self.doc_tokens.contains_key(id) {
-                                result.insert(*id);
-                            }
+    fn prune(&mut self) {
+        if self.hits.len() > self.limit {
+            self.hits
+                .select_nth_unstable_by(self.limit - 1, &self.compare);
+            self.hits.truncate(self.limit);
+            self.floor = self.hits[self.limit - 1].1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<(u64, f32)> {
+        self.prune();
+        self.hits.sort_unstable_by(&self.compare);
+        self.hits
+    }
+}
+
+struct Term<'a> {
+    /// The postings in every bucket, by its position in the bucket map.
+    postings: Vec<Option<&'a [(u32, u32)]>>,
+    /// Number of documents with the token in the corpus.
+    frequency: usize,
+    weight: f32,
+}
+
+/// The matches within one bucket. Slots that did not match score zero.
+#[derive(Default)]
+struct Hits {
+    matched: Vec<u64>,
+    scores: Vec<f32>,
+}
+
+impl Hits {
+    fn add(&mut self, other: &Hits) {
+        for (word, bits) in other.matched.iter().enumerate() {
+            for_each_bit(word, *bits, |slot| self.scores[slot] += other.scores[slot]);
+            self.matched[word] |= bits;
+        }
+    }
+
+    /// Keeps only the matches that `keep` holds.
+    fn restrict(&mut self, keep: impl Fn(usize) -> u64) {
+        for (word, bits) in self.matched.iter_mut().enumerate() {
+            let dropped = *bits & !keep(word);
+            for_each_bit(word, dropped, |slot| self.scores[slot] = 0.0);
+            *bits &= !dropped;
+        }
+    }
+}
+
+/// Evaluates a query bucket by bucket. `None` stands for no match.
+struct Evaluator<'a> {
+    terms: FxHashMap<String, Term<'a>>,
+    norm_base: f32,
+    norm_length: f32,
+    /// Released [`Hits`], all zeros, to be used again.
+    idle: Vec<Hits>,
+}
+
+impl Evaluator<'_> {
+    fn evaluate(
+        &mut self,
+        plan: &Plan,
+        index: usize,
+        bucket: &Bucket,
+        allowed: Option<&[u64]>,
+    ) -> Option<Hits> {
+        match plan {
+            Plan::Terms(tokens) => self.score(tokens, index, bucket, allowed),
+            Plan::Or(operands) => {
+                let mut result: Option<Hits> = None;
+                for operand in operands {
+                    let Some(hits) = self.evaluate(operand, index, bucket, allowed) else {
+                        continue;
+                    };
+                    match &mut result {
+                        Some(result) => {
+                            result.add(&hits);
+                            self.release(hits);
+                        }
+                        None => result = Some(hits),
+                    }
+                }
+                result
+            }
+            Plan::And(operands) => {
+                let mut result: Option<Hits> = None;
+                for operand in operands {
+                    let Some(mut matched) = result else {
+                        result = Some(self.evaluate(operand, index, bucket, allowed)?);
+                        continue;
+                    };
+                    // Each operand only looks at what the others left.
+                    if let Plan::Not(inner) = operand {
+                        self.exclude(&mut matched, inner, index, bucket);
+                    } else {
+                        let hits = self.evaluate(operand, index, bucket, Some(&matched.matched));
+                        matched.restrict(|word| hits.as_ref().map_or(0, |hits| hits.matched[word]));
+                        if let Some(hits) = hits {
+                            matched.add(&hits);
+                            self.release(hits);
                         }
                     }
+                    result = Some(matched);
                 }
                 result
             }
-            QueryPlan::Or(queries) => {
-                let mut result = FxHashSet::default();
-                for query in queries {
-                    result.extend(self.match_ids(query, scope));
-                }
-                result
+            Plan::Not(inner) => {
+                let mut matched = self.everything(bucket, allowed);
+                self.exclude(&mut matched, inner, index, bucket);
+                Some(matched)
             }
-            QueryPlan::And(queries) => {
-                let mut ordered: Vec<_> = queries.iter().collect();
-                ordered.sort_by_cached_key(|query| {
-                    self.estimate_matches(query, scope.candidate_len())
-                });
-                let Some((first, rest)) = ordered.split_first() else {
-                    return FxHashSet::default();
-                };
-                let mut result = self.match_ids(first, scope);
-                for query in rest {
-                    if result.is_empty() {
-                        break;
+        }
+    }
+
+    fn score(
+        &mut self,
+        tokens: &[String],
+        index: usize,
+        bucket: &Bucket,
+        allowed: Option<&[u64]>,
+    ) -> Option<Hits> {
+        let mut result: Option<Hits> = None;
+        for token in tokens {
+            let term = &self.terms[token];
+            let Some(postings) = term.postings[index] else {
+                continue;
+            };
+            let hits = result.get_or_insert_with(|| blank(&mut self.idle, bucket));
+            for &(slot, freq) in postings {
+                if allowed.is_some_and(|allowed| !has(allowed, slot)) {
+                    continue;
+                }
+                let slot = slot as usize;
+                let freq = freq as f32;
+                let length = bucket.lengths[slot] as f32;
+                hits.matched[slot / 64] |= 1 << (slot % 64);
+                hits.scores[slot] +=
+                    freq * term.weight / (freq + self.norm_base + self.norm_length * length);
+            }
+        }
+        result
+    }
+
+    /// Every document that may be returned, with a score of zero.
+    fn everything(&mut self, bucket: &Bucket, allowed: Option<&[u64]>) -> Hits {
+        let mut hits = blank(&mut self.idle, bucket);
+        match allowed {
+            Some(allowed) => hits.matched[..allowed.len()].copy_from_slice(allowed),
+            None => {
+                for (word, lengths) in hits.matched.iter_mut().zip(bucket.lengths.chunks(64)) {
+                    for (bit, length) in lengths.iter().enumerate() {
+                        *word |= ((*length != 0) as u64) << bit;
                     }
-                    result = self.match_ids(query, &result);
                 }
-                result
-            }
-            QueryPlan::Not(inner) => {
-                let mut result = scope.ids();
-                for id in self.match_ids(inner, &result) {
-                    result.remove(&id);
-                }
-                result
             }
         }
+        hits
     }
 
-    /// The zero-scored documents a complement starts from: the candidates,
-    /// or every document when there are none. Only the latter materializes
-    /// something new, so only it is subject to the complement budget.
-    fn universe(&self, candidates: Option<&Scores>) -> Result<Scores, BM25Error> {
-        if let Some(candidates) = candidates {
-            return Ok(candidates.keys().map(|id| (*id, 0.0)).collect());
-        }
-        let count = self.doc_tokens.len();
-        if count > MAX_NOT_COMPLEMENT_DOCS {
-            return Err(BM25Error::Generic {
-                name: self.name.clone(),
-                source: format!("logical NOT complement over {count} documents exceeds maximum {MAX_NOT_COMPLEMENT_DOCS}").into(),
-            });
-        }
-        Ok(self
-            .doc_tokens
-            .iter()
-            .map(|entry| (*entry.key(), 0.0))
-            .collect())
-    }
-
-    fn estimate_matches(&self, query: &QueryPlan, ceiling: usize) -> usize {
-        match query {
-            QueryPlan::Terms(tokens) => tokens.iter().fold(0usize, |n, token| {
-                n.saturating_add(
-                    self.postings
-                        .get(token.as_str())
-                        .map_or(0, |posting| posting.1.len()),
-                )
-                .min(ceiling)
-            }),
-            QueryPlan::And(queries) => queries
-                .iter()
-                .map(|query| self.estimate_matches(query, ceiling))
-                .min()
-                .unwrap_or(0),
-            QueryPlan::Or(queries) => queries.iter().fold(0usize, |n, query| {
-                n.saturating_add(self.estimate_matches(query, ceiling))
-                    .min(ceiling)
-            }),
-            QueryPlan::Not(_) => ceiling,
-        }
-    }
-}
-
-type Scores = FxHashMap<u64, f32>;
-
-trait CandidateLookup {
-    fn contains_doc(&self, id: &u64) -> bool;
-    fn candidate_len(&self) -> usize;
-    fn ids(&self) -> FxHashSet<u64>;
-}
-
-impl CandidateLookup for Scores {
-    fn contains_doc(&self, id: &u64) -> bool {
-        self.contains_key(id)
-    }
-
-    fn candidate_len(&self) -> usize {
-        self.len()
-    }
-
-    fn ids(&self) -> FxHashSet<u64> {
-        self.keys().copied().collect()
-    }
-}
-
-impl CandidateLookup for FxHashSet<u64> {
-    fn contains_doc(&self, id: &u64) -> bool {
-        self.contains(id)
-    }
-
-    fn candidate_len(&self) -> usize {
-        self.len()
-    }
-
-    fn ids(&self) -> FxHashSet<u64> {
-        self.clone()
-    }
-}
-
-struct QueryContext {
-    doc_count: usize,
-    avg_length: f32,
-    k1: f32,
-    b: f32,
-    idfs: FxHashMap<String, f32>,
-    /// Whether document frequencies are counted inside the candidate scope.
-    scoped: bool,
-}
-
-impl QueryContext {
-    fn new<T: Tokenizer>(index: &BM25Index<T>, params: &BM25Params) -> Self {
-        let doc_count = index.doc_tokens.len();
-        let avg_length = if doc_count == 0 {
-            1.0
-        } else {
-            (index.total_tokens.load(Ordering::Relaxed) as f32 / doc_count as f32).max(1.0)
-        };
-        let (k1, b) = params.sanitized();
-        Self {
-            doc_count,
-            avg_length,
-            k1,
-            b,
-            idfs: FxHashMap::default(),
-            scoped: false,
+    fn exclude(&mut self, matched: &mut Hits, plan: &Plan, index: usize, bucket: &Bucket) {
+        if let Some(hits) = self.evaluate(plan, index, bucket, Some(&matched.matched)) {
+            matched.restrict(|word| !hits.matched[word]);
+            self.release(hits);
         }
     }
 
-    /// The first DF seen for a token fixes its IDF for the whole query, so
-    /// every branch of one boolean query scores the token alike.
-    fn idf(&mut self, token: &str, df: usize) -> f32 {
-        if let Some(idf) = self.idfs.get(token) {
-            return *idf;
-        }
-        // ln_1p preserves tiny IDFs for common terms in large corpora.
-        // Concurrent inserts may increase DF beyond the query's count snapshot.
-        let n = self.doc_count.max(df) as f64;
-        let idf = ((n - df as f64 + 0.5) / (df as f64 + 0.5)).ln_1p() as f32;
-        self.idfs.insert(token.to_string(), idf);
-        idf
+    fn release(&mut self, mut hits: Hits) {
+        hits.restrict(|_| 0);
+        self.idle.push(hits);
     }
 }
 
-enum QueryPlan {
+/// Empty hits with room for every slot of `bucket`.
+fn blank(idle: &mut Vec<Hits>, bucket: &Bucket) -> Hits {
+    let mut hits = idle.pop().unwrap_or_default();
+    let slots = bucket.ids.len();
+    hits.matched.resize(slots.div_ceil(64), 0);
+    if hits.scores.len() < slots {
+        hits.scores.resize(slots, 0.0);
+    }
+    hits
+}
+
+fn has(slots: &[u64], slot: u32) -> bool {
+    // Documents added after the set was made are not in it.
+    slots
+        .get(slot as usize / 64)
+        .is_some_and(|word| word >> (slot % 64) & 1 == 1)
+}
+
+fn for_each_bit(word: usize, mut bits: u64, mut f: impl FnMut(usize)) {
+    while bits != 0 {
+        f(word * 64 + bits.trailing_zeros() as usize);
+        bits &= bits - 1;
+    }
+}
+
+/// A query with its words tokenized.
+enum Plan {
+    /// Sorted, unique tokens; a document matches with any of them.
     Terms(Vec<String>),
-    Or(Vec<QueryPlan>),
-    And(Vec<QueryPlan>),
-    Not(Box<QueryPlan>),
+    Or(Vec<Plan>),
+    And(Vec<Plan>),
+    Not(Box<Plan>),
 }
 
 fn query_tokens<T: Tokenizer>(tokenizer: &mut T, text: &str) -> Vec<String> {
@@ -625,26 +609,23 @@ fn query_tokens<T: Tokenizer>(tokenizer: &mut T, text: &str) -> Vec<String> {
     tokens
 }
 
-impl QueryPlan {
-    fn prepare<T: Tokenizer>(query: &QueryType, tokenizer: &mut T) -> Self {
+impl Plan {
+    fn new<T: Tokenizer>(query: &QueryType, tokenizer: &mut T) -> Self {
         match query {
             QueryType::Term(text) => Self::Terms(query_tokens(tokenizer, text)),
-            // `NOT NOT x` is `x`: a plan's NOT always needs a complement.
-            QueryType::Not(query) => match Self::prepare(query, tokenizer) {
+            // `NOT NOT x` is `x`, including its scores.
+            QueryType::Not(query) => match Self::new(query, tokenizer) {
                 Self::Not(inner) => *inner,
                 inner => Self::Not(Box::new(inner)),
             },
-            QueryType::And(queries) => Self::And(
-                queries
-                    .iter()
-                    .map(|q| Self::prepare(q, tokenizer))
-                    .collect(),
-            ),
+            QueryType::And(queries) => {
+                Self::And(queries.iter().map(|q| Self::new(q, tokenizer)).collect())
+            }
             QueryType::Or(queries) => {
                 let mut tokens = Vec::new();
                 let mut branches = Vec::new();
                 for query in queries {
-                    Self::prepare(query, tokenizer).collect_or(&mut tokens, &mut branches);
+                    Self::new(query, tokenizer).collect_or(&mut tokens, &mut branches);
                 }
                 // Normalize the entire associative OR, including when it has
                 // AND/NOT branches. Parentheses must not change term weights.
@@ -671,6 +652,45 @@ impl QueryPlan {
                 }
             }
             query => branches.push(query),
+        }
+    }
+
+    fn collect_tokens(&self, tokens: &mut Vec<String>) {
+        match self {
+            Self::Terms(terms) => tokens.extend_from_slice(terms),
+            Self::Or(plans) | Self::And(plans) => {
+                for plan in plans {
+                    plan.collect_tokens(tokens);
+                }
+            }
+            Self::Not(plan) => plan.collect_tokens(tokens),
+        }
+    }
+
+    /// Puts the rarest operand of every AND first and its NOTs last, so a
+    /// bucket without a match is given up early and a NOT only looks at what
+    /// the others matched. Returns the number of documents this can match.
+    fn sort_operands(&mut self, terms: &FxHashMap<String, Term<'_>>) -> usize {
+        match self {
+            Self::Terms(tokens) => tokens.iter().map(|token| terms[token].frequency).sum(),
+            Self::Or(plans) => plans
+                .iter_mut()
+                .map(|plan| plan.sort_operands(terms))
+                .fold(0, usize::saturating_add),
+            Self::And(plans) => {
+                let mut keyed: Vec<(usize, Plan)> = plans
+                    .drain(..)
+                    .map(|mut plan| (plan.sort_operands(terms), plan))
+                    .collect();
+                keyed.sort_by_key(|(matches, _)| *matches);
+                let fewest = keyed.first().map_or(0, |(matches, _)| *matches);
+                plans.extend(keyed.into_iter().map(|(_, plan)| plan));
+                fewest
+            }
+            Self::Not(plan) => {
+                plan.sort_operands(terms);
+                usize::MAX
+            }
         }
     }
 }

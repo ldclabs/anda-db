@@ -21,7 +21,6 @@ jobs:
           make test-all
       - name: Test full-text feature combinations
         run: |
-          cargo test -p anda_db_tfs --no-default-features
           cargo test -p anda_db_tfs
           cargo test -p anda_db_tfs --features full --example tfs_demo
   typescript:

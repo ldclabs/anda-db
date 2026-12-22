@@ -25,18 +25,6 @@ pub enum BM25Error {
         source: BoxError,
     },
 
-    /// Error when a document is not found.
-    ///
-    /// Never raised by this crate; reserved for callers that layer
-    /// idempotent lookups on top of the index.
-    #[error("BM25 index {name:?}, document {id} not found")]
-    NotFound {
-        /// Name of the BM25 index that was searched.
-        name: String,
-        /// Document id that was not present in the index.
-        id: u64,
-    },
-
     /// Error when trying to add a document with an ID that already exists
     #[error("BM25 index {name:?}, document {id} already exists")]
     AlreadyExists {

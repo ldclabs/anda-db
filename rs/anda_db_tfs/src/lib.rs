@@ -8,23 +8,19 @@
 //! ## Features
 //!
 //! - **BM25 ranking** with configurable `k1` and `b` parameters.
-//! - **Composable tokenization**: plug any [`Tokenizer`] — including chains of
-//!   filters — into the same index. Built-in helpers cover Latin/Cyrillic/Arabic
-//!   text and Chinese via [jieba](https://github.com/messense/tantivy-jieba).
+//! - **Tokenization** for text with spaces between words
+//!   ([`default_tokenizer`]) and for Chinese, Japanese and Korean (the
+//!   `jieba` feature), or any other `tantivy-tokenizer-api` [`Tokenizer`].
 //! - **Boolean query language** with `AND`, `OR`, `NOT`, and parentheses,
-//!   exposed through [`BM25Index::search_advanced`].
-//! - **Concurrent reads and writes** powered by [`dashmap`] + atomic counters,
-//!   so inserts, removes, and searches can run from multiple threads.
-//! - **Incremental persistence**: the inverted index is sharded into *buckets*
-//!   with a soft CBOR size target; only dirty buckets are re-written on
-//!   [`BM25Index::flush`].
-//! - **Bucket compaction** via [`BM25Index::compact_buckets`] to repack a
-//!   fragmented index using best-fit-decreasing packing.
+//!   exposed through [`BM25Index::try_search_advanced`].
+//! - **Concurrent use** from any number of threads.
+//! - **Incremental persistence**: documents are partitioned into *buckets* of
+//!   bounded size, and [`BM25Index::flush_with`] writes only the buckets whose
+//!   documents changed.
 //!
 //! ## Quick start
 //!
 //! ```no_run
-//! # #[cfg(feature = "tantivy")] {
 //! use anda_db_tfs::{BM25Index, default_tokenizer};
 //!
 //! let index = BM25Index::new("notes".to_string(), default_tokenizer(), None);
@@ -35,7 +31,6 @@
 //! for (doc_id, score) in hits {
 //!     println!("doc {doc_id}: {score}");
 //! }
-//! # }
 //! ```
 //!
 //! See the [README](https://github.com/ldclabs/anda-db/tree/main/rs/anda_db_tfs)
@@ -50,9 +45,3 @@ pub use bm25::*;
 pub use error::*;
 pub use query::*;
 pub use tokenizer::*;
-
-#[cfg(any(test, feature = "tantivy-jieba"))]
-mod jieba_tokenizer;
-
-#[cfg(any(test, feature = "tantivy-jieba"))]
-pub use jieba_tokenizer::*;

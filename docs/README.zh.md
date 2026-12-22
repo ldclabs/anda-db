@@ -60,7 +60,7 @@
 | [anda_db_schema.zh.md](./anda_db_schema.zh.md) | 类型系统 | 字段类型、字段值、Schema、文档、资源模型、序列化 | 设计 Schema、校验文档结构或检查磁盘类型规则 |
 | [anda_db_derive.zh.md](./anda_db_derive.zh.md) | 代码生成 | `AndaDBSchema`、`FieldTyped`、属性宏、类型推断、`field_type` DSL | 通过 Rust struct 生成 Schema 并理解宏展开机制 |
 | [anda_db_btree.zh.md](./anda_db_btree.zh.md) | 精确/范围检索 | 倒排 B-Tree 设计、范围查询、分桶持久化、正确性说明 | 优化过滤、精确查找、唯一约束或分桶整理 (compaction) |
-| [anda_db_tfs.zh.md](./anda_db_tfs.zh.md) | 全文检索 | BM25 算法、分词管道、分桶分片、持久化布局 | 优化词法搜索、文本重排或分词行为 |
+| [anda_db_tfs.zh.md](./anda_db_tfs.zh.md) | 全文检索 | BM25 算法、分词器、按文档分桶、持久化布局 | 优化词法搜索、文本重排或分词行为 |
 | [anda_db_hnsw.zh.md](./anda_db_hnsw.zh.md) | 向量检索 | HNSW 近似最近邻索引、bf16 向量、写入管道、持久化产物 | 调整向量检索与索引超参数 |
 | [anda_object_store.zh.md](./anda_object_store.zh.md) | 存储底座 | `MetaStore`、`EncryptedStore`、可移植条件写入、AES-256-GCM 分块加密 | 构建可移植或落盘加密的对象存储持久化方案 |
 | [anda_kip.zh.md](./anda_kip.zh.md) | 协议层 | KIP 解析器、AST、请求/响应模型、Executor 接口、错误码 | 集成面向大模型的协议处理或实现自定义后端 |

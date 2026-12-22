@@ -4,14 +4,59 @@ All notable changes to this workspace are documented in this file.
 
 ## [Unreleased]
 
-**Storage-format change** for documents with a `Vector` field and for HNSW index
-nodes: this release reads everything older releases wrote, but older releases
-cannot read vectors written by this one. They fail to open a collection with
-such an HNSW index; without one, `get` fails and `search` skips the documents.
+**Storage-format change** for BM25 indexes, for documents with a `Vector` field
+and for HNSW index nodes: this release reads everything older releases wrote,
+but older releases cannot read what this one writes. They fail to open a
+collection with a BM25 index, or with an HNSW index over such vectors; without
+one, `get` fails and `search` skips the documents. There is no way back after
+the first flush.
 Release it as a new minor version with its own format fixture. `anda_db` calls
-`DocumentOwned::from_stored`, so it must require the `anda_db_schema` release
-that adds it.
+`DocumentOwned::from_stored` and the new `BM25Index::load_all`, so it must
+require the `anda_db_schema` and `anda_db_tfs` releases that add them.
 
+- `anda_db_tfs`: a bucket now holds the complete index of *some documents*
+  instead of the complete postings of some tokens. Adding, updating or removing
+  a document rewrites one or two buckets of bounded size; it used to rewrite
+  nearly the whole index, and frequent words made a bucket grow without limit.
+  Existing indexes are converted when they are opened, and replaced by the
+  first flush. Scores are unchanged. Measured at `opt-level = 3` with a 1 MiB
+  bucket limit, first for 98,000 English and then for 50,000 Chinese
+  paragraphs:
+  - flush after adding one document: 115 to 5 ms, 165 to 5 ms
+  - written by it, compressed: 7.2 to 0.56 MB, 9.7 to 0.59 MB
+  - load: 85 to 21 ms, 119 to 33 ms; the one-time conversion takes 0.11 and 0.17 s
+  - whole index, compressed: 7.2 to 3.7 MB, 9.7 to 6.0 MB
+  - memory: 62 to 40 MB, 98 to 64 MB
+  - search for several common words: 2.3 to 0.37 ms, 0.87 to 0.22 ms
+  - search for one rare word: 1.4 to 5 µs, 2.6 to 3.8 µs, because every
+    bucket is looked at
+  - remove by text: 107 to 16 µs, 290 to 45 µs
+- `anda_db_tfs`: `NOT` operands work on an index of any size. A complement of
+  the whole index used to fail above 10,000 documents.
+- `anda_db_tfs`: fixed boolean queries whose operators touch a parenthesis:
+  `alpha AND NOT(beta)` returned the documents *with* `beta`, because the
+  operators were only recognized between two spaces. `AND`, `OR` and `NOT` are
+  now whole words next to spaces or parentheses. Any number of surplus `)` is
+  ignored, and an operator without operands is an ordinary word.
+- `anda_db_tfs`: no longer depends on `tantivy`, which removes 56 crates from
+  the lock file. The built-in tokenizers produce the same tokens, offsets and positions
+  as before, compared over 48 MB of text including every Unicode character.
+  Tokenizers and filters of the `tantivy` crate still work with
+  `TokenizerChain`. The features `tantivy` and `tantivy-jieba` are gone;
+  `default_tokenizer` is always available, and `jieba` or `full` enable
+  `jieba_tokenizer`.
+- `anda_db_tfs`: a smaller API.
+  - `BM25Index::load_all(tokenizer, metadata, concurrency, f)` is the only way
+    to load and is strict. `load_all_strict`, `load_all_strict_concurrent`,
+    `load_metadata`, `load_buckets`, `load_buckets_strict`, `is_fully_loaded`
+    and partially loaded indexes are gone.
+  - `flush_with` takes the number of concurrent writes and replaces
+    `flush_concurrent_with`; there is no separate limit on bytes in flight.
+  - `has_pending_flush` replaces `has_dirty_buckets` and
+    `has_pending_metadata_flush`.
+  - Removed: `search_scoped_by` (use `prepare_scope` and
+    `search_prepared_by`), `flat_full_text_search`, `detect_script`, `Script`,
+    `JiebaMergeFilter` and `BM25Error::NotFound`, which was never returned.
 - `anda_db_schema`: a `Vector` field of a `Document` is stored as a byte string
   of little-endian bf16 values instead of an array of integers. Existing
   documents need no migration and change form when they are next written. JSON

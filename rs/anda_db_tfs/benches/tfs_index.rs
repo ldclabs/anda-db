@@ -231,7 +231,8 @@ fn benchmark(c: &mut Criterion) {
                 block_on(BM25Index::load_all(
                     default_tokenizer(),
                     store.metadata.as_slice(),
-                    async |object| Ok(store.buckets.get(&object).cloned()),
+                    8,
+                    |object| std::future::ready(Ok(store.buckets.get(&object).cloned())),
                 ))
                 .unwrap(),
             )
@@ -296,6 +297,7 @@ fn main() {
         let (mut objects, mut bytes, mut largest) = (0, 0, 0);
         block_on(index.flush_with(
             1,
+            8,
             |_| std::future::ready(Ok(())),
             |_, payload| {
                 objects += 1;

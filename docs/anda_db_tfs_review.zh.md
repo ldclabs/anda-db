@@ -2,6 +2,8 @@
 
 [English](anda_db_tfs_review.md)
 
+> **已被重新设计取代（2026-12-22）：** 索引改为按文档而不是按词分桶，分桶格式不再是 CBOR，NOT 补集没有大小上限，部分加载与通用 Jieba 过滤器已移除，crate 也不再依赖 `tantivy`。本页仅作为早期设计的记录保留，现行设计见 [anda_db_tfs.zh.md](anda_db_tfs.zh.md)。
+
 > **部分内容已被取代（2026-09-24）：** NOT 补集现在只在覆盖整个索引时受上限约束；相对候选集的补集不再受限，`NOT NOT x` 在规划阶段按 `x` 处理，评分的 DF 取倒排表长度。现行规则见 [anda_db_tfs.zh.md](anda_db_tfs.zh.md)。
 
 正确性清单 F01–F10 已全部实现。现有 CBOR 元数据与桶格式保持不变。基线源码为 `63973ca276465f7d480a7fc2176d609f22a96fa7`。

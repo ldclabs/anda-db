@@ -91,9 +91,13 @@ log = { version = "0.4", default-features = false, features = [
   "kv",
   "kv_serde",
 ] }
-tantivy = { version = "0.27", default-features = false }
 tantivy-tokenizer-api = { version = "0.7", default-features = false }
-tantivy-jieba = { version = "0.21", default-features = false }
+# A new minor version of frostem changes stems, and with them the tokens that
+# existing BM25 indexes hold. Take one only together with an index rebuild.
+frostem = { version = "~1.20260821", default-features = false, features = [
+  "english",
+] }
+jieba-rs = "0.11"
 structured-logger = { version = "1", default-features = false }
 smallvec = { version = "1.15", default-features = false }
 criterion = { version = "0.8", default-features = false }

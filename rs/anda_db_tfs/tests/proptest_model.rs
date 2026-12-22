@@ -8,8 +8,6 @@
 //! All checks are repeated after a flush/load round-trip with tiny buckets so
 //! bucket splitting is exercised.
 
-#![cfg(feature = "tantivy")]
-
 use anda_db_tfs::{
     BM25Config, BM25Error, BM25Index, BucketObject, TokenizerChain, default_tokenizer,
 };
@@ -32,6 +30,12 @@ enum Op {
     RemoveMissing(u64),
     /// Re-insert a live document id; must fail with `AlreadyExists`.
     ReinsertLive(usize),
+    /// Replace the text of a live document, keeping its id.
+    Update(usize, Vec<usize>),
+    /// Remove a live document with a text that is not its own.
+    RemoveWithWrongText(usize),
+    /// Persist, and continue with what a restart would load.
+    Reopen,
     Purge(Vec<usize>),
     Compact,
 }
@@ -44,6 +48,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => (0usize..64).prop_map(Op::ReinsertLive),
         1 => prop::collection::vec(0usize..64, 0..8).prop_map(Op::Purge),
         1 => Just(Op::Compact),
+        2 => ((0usize..64), prop::collection::vec(0usize..WORDS.len(), 1..8))
+            .prop_map(|(selector, words)| Op::Update(selector, words)),
+        1 => (0usize..64).prop_map(Op::RemoveWithWrongText),
+        2 => Just(Op::Reopen),
     ]
 }
 
@@ -136,25 +144,48 @@ fn assert_search_matches_model(index: &BM25Index<TokenizerChain>, model: &Model,
     }
 }
 
-fn flush_and_reload(index: &BM25Index<TokenizerChain>) -> BM25Index<TokenizerChain> {
-    let mut metadata = Vec::new();
-    let mut buckets: BTreeMap<BucketObject, Vec<u8>> = BTreeMap::new();
-    let outcome = futures::executor::block_on(index.flush(&mut metadata, 1_000, |object, data| {
-        buckets.insert(object, data);
-        std::future::ready(Ok(()))
-    }))
-    .expect("flush failed");
-    // Mirror the production adapter: retire objects the manifest replaced.
-    for object in &outcome.obsolete {
-        buckets.remove(object);
-    }
+fn live_id(model: &Model, selector: usize) -> Option<u64> {
+    let count = model.docs.len().max(1);
+    model.docs.keys().nth(selector % count).copied()
+}
 
-    futures::executor::block_on(BM25Index::load_all(
-        default_tokenizer(),
-        metadata.as_slice(),
-        async |object| Ok(buckets.get(&object).cloned()),
-    ))
-    .expect("load_all failed")
+/// The durable objects of one index, retired like the production adapter does.
+#[derive(Default)]
+struct Store {
+    metadata: Vec<u8>,
+    buckets: BTreeMap<BucketObject, Vec<u8>>,
+}
+
+impl Store {
+    fn reopen(&mut self, index: &BM25Index<TokenizerChain>) -> BM25Index<TokenizerChain> {
+        let mut metadata = Vec::new();
+        let outcome =
+            futures::executor::block_on(index.flush(&mut metadata, 1_000, |key, data| {
+                self.buckets.insert(key, data);
+                std::future::ready(Ok(()))
+            }))
+            .expect("flush failed");
+        if outcome.saved {
+            self.metadata = metadata;
+        }
+        for object in &outcome.obsolete {
+            assert!(self.buckets.remove(object).is_some());
+        }
+        assert_eq!(
+            index.metadata().buckets.len(),
+            self.buckets.len(),
+            "every stored object is referenced"
+        );
+        let loaded = futures::executor::block_on(BM25Index::load_all(
+            default_tokenizer(),
+            self.metadata.as_slice(),
+            4,
+            |object| std::future::ready(Ok(self.buckets.get(&object).cloned())),
+        ))
+        .expect("load_all failed");
+        assert!(!loaded.has_pending_flush());
+        loaded
+    }
 }
 
 proptest! {
@@ -162,7 +193,7 @@ proptest! {
 
     #[test]
     fn random_ops_match_reference_model(ops in prop::collection::vec(op_strategy(), 1..80)) {
-        let index = BM25Index::new(
+        let mut index = BM25Index::new(
             "prop".to_string(),
             default_tokenizer(),
             Some(BM25Config {
@@ -172,6 +203,7 @@ proptest! {
             }),
         );
         let mut model = Model::default();
+        let mut store = Store::default();
 
         for (step, op) in ops.iter().enumerate() {
             let now_ms = step as u64;
@@ -226,12 +258,25 @@ proptest! {
                     for id in ids { model.docs.remove(&id); }
                 }
                 Op::Compact => { index.compact_buckets(); }
+                Op::Update(selector, word_idxs) => {
+                    let Some(id) = live_id(&model, *selector) else { continue };
+                    let (words, text) = doc_text(word_idxs);
+                    let old = model.docs.insert(id, words).expect("doc is live");
+                    prop_assert!(index.remove(id, &old.join(" "), now_ms));
+                    index.insert(id, &text, now_ms).expect("insert failed");
+                }
+                Op::RemoveWithWrongText(selector) => {
+                    let Some(id) = live_id(&model, *selector) else { continue };
+                    model.docs.remove(&id);
+                    prop_assert!(index.remove(id, "red blue other", now_ms));
+                }
+                Op::Reopen => index = store.reopen(&index),
             }
         }
 
         assert_search_matches_model(&index, &model, "after ops");
 
-        let reloaded = flush_and_reload(&index);
+        let reloaded = store.reopen(&index);
         assert_search_matches_model(&reloaded, &model, "after flush/load round-trip");
     }
 }
