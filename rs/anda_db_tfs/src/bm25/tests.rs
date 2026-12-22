@@ -1195,6 +1195,32 @@ fn prepared_scope_reports_its_version_and_top_k_keeps_lexical_boundary_ties() {
     assert_eq!(again[0].0, 10);
 }
 
+#[tokio::test]
+async fn prepared_scope_follows_unchanged_documents_across_reopen() {
+    let index = create_test_index();
+    let scope = index.prepare_scope(&[2]);
+    let expected = index.search_scoped("dog", 10, None, &[2]);
+
+    // Only a document outside the scope changes. On disk, 3 takes 2's old slot.
+    assert!(index.remove(1, "The quick brown fox jumps over the lazy dog", 1));
+    let mut store = MemStore::default();
+    flush_to(&index, &mut store, 2).await;
+    let reopened = load_from(&store).await;
+    assert_eq!(
+        reopened.search_prepared_by("dog", 10, None, &scope, compare_scored_docs),
+        expected
+    );
+}
+
+#[test]
+fn sparse_scope_weight_includes_its_bitmap() {
+    let index = BM25Index::new("sparse".into(), default_tokenizer(), None);
+    for id in 0..1024 {
+        index.insert(id, "shared", 0).unwrap();
+    }
+    assert!(index.prepare_scope(&[1023]).cache_weight() >= 1024 / 8);
+}
+
 /// Writes `docs` the way releases before 0.15 did: every bucket holds the
 /// complete postings of some tokens.
 fn legacy_buckets(docs: &[(u64, &str)], tokens_per_bucket: usize) -> Vec<LegacyBucket> {
@@ -1329,7 +1355,8 @@ async fn legacy_leftovers_are_dropped() {
     buckets[0].postings.get_mut("alpha").unwrap().1.push((3, 1));
     buckets.push(LegacyBucket {
         postings: FxHashMap::from_iter([("alpha".to_string(), alpha)]),
-        doc_tokens: FxHashMap::from_iter([(1, 2), (2, 2)]),
+        // The copied length for 1 is stale. Its two surviving postings count.
+        doc_tokens: FxHashMap::from_iter([(1, 1), (2, 2)]),
     });
     // A posting of a removed document, and a count without postings.
     buckets[1].postings.get_mut("bravo").unwrap().1.push((4, 1));
@@ -1341,6 +1368,8 @@ async fn legacy_leftovers_are_dropped() {
     assert_eq!(found(&index, "alpha"), vec![1, 2]);
     assert_eq!(found(&index, "bravo"), vec![1]);
     assert_eq!(index.stats().avg_doc_tokens, 2.0);
+    assert!(index.remove(1, "alpha", 1));
+    assert!(found(&index, "bravo").is_empty());
 }
 
 #[tokio::test]
@@ -1368,6 +1397,29 @@ async fn metadata_without_a_manifest_differs_from_an_empty_manifest() {
     .unwrap();
     assert_eq!(probed.get(), 0);
     assert!(loaded.is_empty());
+
+    // Only an absent field denotes a legacy index. An explicit null is corrupt.
+    let mut root: BTreeMap<String, BTreeMap<String, cbor2::Value>> =
+        cbor2::from_slice(&store.metadata).unwrap();
+    root.get_mut("metadata")
+        .unwrap()
+        .insert("buckets".into(), cbor2::Value::Null);
+    store.metadata = cbor2::to_vec(&root).unwrap();
+    assert!(matches!(
+        try_load(&store).await,
+        Err(BM25Error::Serialization { .. })
+    ));
+}
+
+#[test]
+fn bucket_rejects_inconsistent_document_lengths() {
+    let mut bucket = Bucket::default();
+    bucket.insert(
+        1,
+        collect_tokens(&mut default_tokenizer(), "alpha bravo", None),
+    );
+    bucket.lengths[0] = 1;
+    assert!(Bucket::decode(&bucket.encode()).is_err());
 }
 
 #[tokio::test]
@@ -1652,7 +1704,7 @@ fn a_complement_of_the_whole_index_is_not_limited() {
 /// Tokenizing happens before the index is locked: it takes most of the time
 /// of a write, and searches should not wait for it.
 #[test]
-fn writes_tokenize_before_they_lock_the_index() {
+fn writes_and_scoped_searches_tokenize_before_locking_the_index() {
     #[derive(Clone)]
     struct Probe(TokenizerChain, Arc<RwLock<Option<Arc<BM25Index<Probe>>>>>);
     impl Tokenizer for Probe {
@@ -1660,6 +1712,9 @@ fn writes_tokenize_before_they_lock_the_index() {
         fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
             if let Some(index) = self.1.read().as_ref() {
                 assert!(index.state.try_write().is_some());
+                if text == "alpha beta" {
+                    assert_eq!(index.purge_ids(&BTreeSet::from([2]), 1), 1);
+                }
             }
             self.0.token_stream(text)
         }
@@ -1670,6 +1725,10 @@ fn writes_tokenize_before_they_lock_the_index() {
     *slot.write() = Some(index.clone());
     index.insert(1, "alpha", 0).unwrap();
     assert_eq!(index.search("alpha", 10, None).len(), 1);
+    // Removing 2 during tokenization must affect both hits and corpus statistics.
+    index.insert(2, "beta", 0).unwrap();
+    let hits = index.search_scoped("alpha beta", 10, None, &[1, 2]);
+    assert_eq!(hits, index.search("alpha", 10, None));
     assert!(index.remove(1, "alpha", 0));
     *slot.write() = None;
 }

@@ -1,6 +1,6 @@
 use super::*;
 use parking_lot::Mutex;
-use std::{cmp::Ordering as Order, sync::Arc};
+use std::cmp::Ordering as Order;
 
 /// Documents to search as a corpus of their own, with their statistics as of
 /// the index version they were read at. The caller decides when a scope is
@@ -15,7 +15,7 @@ pub struct PreparedScope {
     /// The slots of `ids`, and the index layout they are valid for. Changes
     /// outside the scope can move its documents, so they are looked up again
     /// when the layout is another one.
-    slots: Mutex<(u64, Arc<Slots>)>,
+    slots: Mutex<(Arc<()>, Arc<Slots>)>,
 }
 
 impl PreparedScope {
@@ -31,15 +31,22 @@ impl PreparedScope {
     }
     /// Approximate memory use in bytes, for bounded caller caches.
     pub fn cache_weight(&self) -> usize {
-        self.ids.capacity() * 16
+        let slots = self.slots.lock();
+        let bitmaps = &slots.1;
+        let words = bitmaps.values().map(Vec::capacity).sum::<usize>();
+        (self.ids.capacity() + words) * size_of::<u64>()
+            + bitmaps.capacity() * size_of::<(u32, Vec<u64>)>()
     }
 
-    fn slots(&self, state: &State) -> Arc<Slots> {
+    fn resolve(&self, state: &State) -> Scope {
         let mut slots = self.slots.lock();
-        if slots.0 != state.layout {
-            *slots = (state.layout, Arc::new(state.slots_of(&self.ids)));
+        if !Arc::ptr_eq(&slots.0, &state.layout) {
+            *slots = (state.layout.clone(), Arc::new(state.slots_of(&self.ids)));
         }
-        slots.1.clone()
+        Scope {
+            slots: slots.1.clone(),
+            corpus: Some((self.len, self.total_tokens)),
+        }
     }
 }
 
@@ -195,13 +202,30 @@ impl<T: Tokenizer> BM25Index<T> {
         if top_k == 0 || ids.is_empty() {
             return Vec::new();
         }
-        let scope = self.prepare_scope(ids);
-        self.search_prepared_by(query, top_k, params, &scope, compare_scored_docs)
+        // Tokenize first, then keep membership, lengths and postings under
+        // one read lock even if a writer ran during tokenization.
+        let plan = self.plan_words(query);
+        let state = self.state.read();
+        let scope = Self::prepare(&state, ids);
+        if scope.is_empty() {
+            return Vec::new();
+        }
+        self.run(
+            &state,
+            plan,
+            params,
+            Some(scope.resolve(&state)),
+            top_k,
+            compare_scored_docs,
+        )
     }
 
     /// Looks up `ids` once for several [`Self::search_prepared_by`] calls.
     pub fn prepare_scope(&self, ids: &[u64]) -> PreparedScope {
-        let state = self.state.read();
+        Self::prepare(&self.state.read(), ids)
+    }
+
+    fn prepare(state: &State, ids: &[u64]) -> PreparedScope {
         let mut held: Vec<u64> = ids.to_vec();
         held.sort_unstable();
         held.dedup();
@@ -217,7 +241,7 @@ impl<T: Tokenizer> BM25Index<T> {
             len: held.len(),
             total_tokens,
             version: state.stats.version,
-            slots: Mutex::new((state.layout, Arc::new(state.slots_of(&held)))),
+            slots: Mutex::new((state.layout.clone(), Arc::new(state.slots_of(&held)))),
             ids: held,
         }
     }
@@ -242,10 +266,7 @@ impl<T: Tokenizer> BM25Index<T> {
         }
         let plan = self.plan_words(query);
         let state = self.state.read();
-        let scope = Scope {
-            slots: scope.slots(&state),
-            corpus: Some((scope.len, scope.total_tokens)),
-        };
+        let scope = scope.resolve(&state);
         self.run(&state, plan, params, Some(scope), top_k, compare)
     }
 

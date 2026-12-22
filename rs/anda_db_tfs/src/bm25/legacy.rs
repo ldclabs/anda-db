@@ -72,8 +72,9 @@ impl Legacy {
             let bucket = &mut buckets[index];
             places.insert(id, (index, bucket.ids.len() as u32));
             bucket.ids.push(id);
-            let length = u32::try_from(self.doc_tokens[&id]).unwrap_or(u32::MAX);
-            bucket.lengths.push(length.max(1));
+            // Rebuild lengths from the surviving postings below. Older
+            // buckets can disagree after a partially completed flush.
+            bucket.lengths.push(0);
             bucket.live += 1;
             bucket.size += size;
         }
@@ -86,15 +87,15 @@ impl Legacy {
             placed.sort_unstable();
             placed.dedup_by_key(|(place, _)| *place);
             for group in placed.chunk_by(|a, b| a.0.0 == b.0.0) {
-                buckets[group[0].0.0].terms.insert(
-                    token.as_str().into(),
-                    group
-                        .iter()
-                        .map(|((_, slot), freq)| {
-                            (*slot, u32::try_from(*freq).unwrap_or(u32::MAX).max(1))
-                        })
-                        .collect(),
-                );
+                let bucket = &mut buckets[group[0].0.0];
+                let mut postings = Vec::with_capacity(group.len());
+                for &((_, slot), freq) in group {
+                    let freq = u32::try_from(freq).unwrap_or(u32::MAX).max(1);
+                    let length = &mut bucket.lengths[slot as usize];
+                    *length = length.saturating_add(freq);
+                    postings.push((slot, freq));
+                }
+                bucket.terms.insert(token.as_str().into(), postings);
             }
         }
         for bucket in &mut buckets {

@@ -8,7 +8,7 @@ const MAX_TOKEN_BYTES: usize = 32;
 
 /// A type-erased [`Tokenizer`], optionally followed by [`TokenFilter`]s.
 ///
-/// Most callers want [`default_tokenizer`] or [`jieba_tokenizer`]. Any other
+/// Most callers want [`default_tokenizer`] or `jieba_tokenizer`. Any other
 /// implementation of the `tantivy-tokenizer-api` traits, such as the ones in
 /// the `tantivy` crate, can be wrapped with [`TokenizerChain::builder`]:
 ///
@@ -88,7 +88,7 @@ impl<T: Tokenizer> BoxableTokenizer for T {
 /// It splits text at everything that is not alphanumeric, drops words of 32
 /// bytes or more, converts the rest to lower case and stems them as English.
 /// It suits most text that puts spaces between words; for Chinese, Japanese
-/// and Korean use [`jieba_tokenizer`] (enabled by the `jieba` feature).
+/// and Korean use `jieba_tokenizer` (enabled by the `jieba` feature).
 ///
 /// The rules, including the stemmer's, are part of the index format: the text
 /// of a query and of a removal must split into the tokens that were indexed.

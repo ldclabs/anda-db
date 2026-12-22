@@ -26,8 +26,15 @@ struct MetadataForLoad {
     name: String,
     config: BM25Config,
     stats: BM25Stats,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "manifest_for_load")]
     buckets: Option<BTreeMap<u32, u64>>,
+}
+
+// Only a missing field selects legacy probing. A present field must be a map.
+fn manifest_for_load<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<u32, u64>>, D::Error> {
+    BTreeMap::deserialize(deserializer).map(Some)
 }
 
 impl<T: Tokenizer> BM25Index<T> {

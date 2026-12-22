@@ -9,7 +9,10 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::error::*;
@@ -119,11 +122,17 @@ struct State {
     manifest: BTreeMap<u32, u64>,
     /// `stats.version` of the committed metadata.
     saved_version: u64,
-    /// Changes whenever a document leaves its slot; see [`PreparedScope`].
-    layout: u64,
+    /// Allocation identity shared with scopes that still refer to this layout.
+    /// Each new or reopened index starts with a distinct allocation.
+    layout: Arc<()>,
 }
 
 impl State {
+    fn invalidate_slots(&mut self) {
+        // Detach only if a prepared scope still holds the previous layout.
+        Arc::make_mut(&mut self.layout);
+    }
+
     /// Records the slots of the documents that `bucket_id` got from `start` on.
     fn locate_from(&mut self, bucket_id: u32, start: usize) {
         let ids = &self.buckets[&bucket_id].ids;
@@ -152,7 +161,7 @@ impl State {
             let bucket = &self.buckets[&id];
             if bucket.live == 0 {
                 self.buckets.remove(&id);
-                self.layout += 1;
+                self.invalidate_slots();
                 continue;
             }
             // Compact buckets with removed slots before deciding whether they
@@ -160,7 +169,7 @@ impl State {
             let mut compact = None;
             let size = if bucket.live < bucket.ids.len() {
                 let bucket = self.buckets.remove(&id).unwrap();
-                self.layout += 1;
+                self.invalidate_slots();
                 let mut clean = Bucket::default();
                 clean.absorb(bucket);
                 let size = clean.size;
@@ -179,7 +188,7 @@ impl State {
                 }
                 (compact, Some(home_id)) => {
                     let bucket = compact.unwrap_or_else(|| {
-                        self.layout += 1;
+                        self.invalidate_slots();
                         self.buckets.remove(&id).unwrap()
                     });
                     let home = self.buckets.get_mut(&home_id).unwrap();

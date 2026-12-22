@@ -127,7 +127,7 @@ impl<T: Tokenizer> BM25Index<T> {
 
 impl State {
     fn count_removals(&mut self, count: usize, now_ms: u64) {
-        self.layout += 1;
+        self.invalidate_slots();
         self.stats.version += 1;
         self.stats.last_deleted = now_ms;
         self.stats.delete_count += count as u64;

@@ -214,6 +214,9 @@ impl Bucket {
         }
         let tokens = input.count()?;
         bucket.terms.reserve(tokens);
+        // Removal relies on the sum of a document's frequencies to detect
+        // missing postings when the caller supplies different text.
+        let mut lengths = vec![0u32; documents];
         for _ in 0..tokens {
             let length = input.count()?;
             let token = std::str::from_utf8(input.bytes(length)?)
@@ -231,10 +234,15 @@ impl Bucket {
                     return Err("posting of an unknown document");
                 }
                 let freq = if gap & 1 == 1 {
-                    input.small()?.saturating_add(2)
+                    input
+                        .small()?
+                        .checked_add(2)
+                        .ok_or("frequency out of range")?
                 } else {
                     1
                 };
+                let length = &mut lengths[slot as usize];
+                *length = length.saturating_add(freq);
                 postings.push((slot as u32, freq));
                 next = slot + 1;
             }
@@ -244,6 +252,9 @@ impl Bucket {
         }
         if !input.0.is_empty() {
             return Err("trailing bytes");
+        }
+        if lengths != bucket.lengths {
+            return Err("document length disagrees with postings");
         }
         Ok(bucket)
     }
@@ -286,6 +297,9 @@ impl<'a> Input<'a> {
     fn integer(&mut self) -> Result<u64, &'static str> {
         let mut value = 0u64;
         for (index, byte) in self.0.iter().enumerate().take(10) {
+            if index == 9 && *byte > 1 {
+                return Err("integer out of range");
+            }
             value |= ((byte & 0x7f) as u64) << (7 * index);
             if byte & 0x80 == 0 {
                 self.0 = &self.0[index + 1..];

@@ -97,8 +97,6 @@ enum Lexeme<'a> {
 struct Parser<'a> {
     lexemes: Vec<Lexeme<'a>>,
     next: usize,
-    /// Groups currently open; outside of them a `)` is unmatched.
-    open_groups: usize,
     operands: usize,
     too_deep: bool,
 }
@@ -106,6 +104,7 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new(query: &'a str) -> Self {
         let mut lexemes = Vec::new();
+        let mut open_groups = 0;
         for chunk in query.split_whitespace() {
             for part in chunk.split_inclusive(['(', ')']) {
                 let (word, parenthesis) = match part.strip_suffix('(') {
@@ -118,13 +117,20 @@ impl<'a> Parser<'a> {
                 if !word.is_empty() {
                     lexemes.push(Lexeme::Word(word));
                 }
+                // Drop unmatched closes before operator lookahead so they
+                // cannot hide an operand or turn a leading NOT into a word.
+                match parenthesis {
+                    Some(Lexeme::Open) => open_groups += 1,
+                    Some(Lexeme::Close) if open_groups == 0 => continue,
+                    Some(Lexeme::Close) => open_groups -= 1,
+                    _ => {}
+                }
                 lexemes.extend(parenthesis);
             }
         }
         Self {
             lexemes,
             next: 0,
-            open_groups: 0,
             operands: 0,
             too_deep: false,
         }
@@ -176,7 +182,7 @@ impl<'a> Parser<'a> {
         let mut operands = Vec::new();
         while let Some(lexeme) = self.peek() {
             let ends = match lexeme {
-                Lexeme::Close => self.open_groups > 0,
+                Lexeme::Close => depth > 0,
                 Lexeme::Word(_) => {
                     !operands.is_empty() && (self.at_operator("OR") || self.at_operator("AND"))
                 }
@@ -189,9 +195,7 @@ impl<'a> Parser<'a> {
             match lexeme {
                 Lexeme::Word(word) => operands.push(QueryType::Term(word.to_string())),
                 Lexeme::Open if depth < MAX_LOGICAL_QUERY_DEPTH => {
-                    self.open_groups += 1;
                     operands.push(self.or(depth + 1));
-                    self.open_groups -= 1;
                     if self.peek() == Some(Lexeme::Close) {
                         self.next += 1;
                     }
@@ -476,6 +480,17 @@ mod tests {
 
     #[test]
     fn unmatched_closing_parentheses_are_ignored() {
+        for (query, canonical) in [
+            (")NOT alpha", "NOT alpha"),
+            ("alpha AND ))NOT(beta)", "alpha AND NOT beta"),
+            ("alpha AND) beta", "alpha AND beta"),
+        ] {
+            assert_eq!(
+                QueryType::parse(query),
+                QueryType::parse(canonical),
+                "{query}"
+            );
+        }
         assert_eq!(
             QueryType::parse("hello AND world))"),
             QueryType::And(vec![

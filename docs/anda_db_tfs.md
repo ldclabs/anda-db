@@ -86,7 +86,8 @@ Removals leave buckets sparse. A flush drops the empty slots of the buckets it w
 - Any method may be called from any thread. Searches share one `RwLock` and see a consistent index for the whole query. `insert`, `remove`, `purge_ids` and `compact_buckets` take it exclusively. Text is tokenized before the lock is taken, which is most of the work of a mutation.
 - The caller must keep a flush from overlapping mutations, compaction and other flushes for the entire async call. The exclusive operation lease of `anda_db`'s `Collection` does this. No lock is held while a callback runs.
 - One writer per durable index is a deployment contract.
-- A search scores bucket by bucket into an array with one entry per document of the bucket, so its extra memory depends on the bucket size and not on the size of the index. It keeps the best `top_k` hits while it goes.
+- A search reuses its score array across buckets and keeps the best `top_k` hits as it goes. It also stores a posting-list reference per query token and bucket.
+- `search_scoped` reads membership, lengths and postings under one read lock. A `PreparedScope` caches a bitmap per participating bucket and remaps its IDs after compaction or reopening. Prepare it again if any document in the scope changes.
 
 ---
 
@@ -129,7 +130,7 @@ tokens,    then per token:    byte length, bytes, postings,
                               frequency - 2 if `more`, else it is 1
 ```
 
-Most postings take one byte. The loader checks every count, slot and string before it uses them, and rejects a damaged bucket.
+Most postings take one byte. The loader checks counts, slots and strings and rejects a bucket if a document's term frequencies do not add up to its stored length. When converting legacy buckets, it recomputes lengths from the surviving postings.
 
 Buckets written by releases before 0.15 are CBOR maps, which never start with that byte. They are split by token, so the loader reads all of them, rebuilds buckets split by document, and the first flush replaces every old object. **Older releases cannot read the new buckets** and fail to open the index.
 
