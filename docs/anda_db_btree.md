@@ -26,12 +26,12 @@ a different PK for an occupied FV returns `BTreeError::AlreadyExists`.
   `remove_array(...) -> usize` batch associations and coalesce duplicates.
 - `batch_update(pk, old, new, now_ms) -> Result<(removed, inserted), BTreeError>`
   applies the difference. Supply the document's actual old values.
+- `purge_ids(&ids, now_ms) -> usize` removes documents whose values are
+  unknown, in one pass over the index. Pass all ids in one call.
 
-Batches amortize ordered-key locks, bucket accounting and stats. They are not
-transactions. A concurrent uniqueness conflict after the precheck, or a
-serialization failure mid-insertion, may leave an applied prefix. Its
-bookkeeping is completed before returning the error. Batch update inserts
-before removing; an insertion error leaves old associations in place.
+`insert_array` inserts all values or, on a uniqueness conflict or a value that
+cannot be serialized, none. Batch update inserts before removing; an insertion
+error leaves old associations in place.
 
 IDs are unique and always in ascending order, in memory and on disk.
 Membership is a binary search. Postings written by earlier releases in arrival
@@ -94,19 +94,19 @@ checks complexity and key conversion.
 
 ## Concurrency
 
-Share the index through Arc. Mutations hold the mutation gate shared, update
-posting/bucket shards and briefly lock metadata for stats. New or removed
-ordered keys require a B-tree write lock. Compaction holds the mutation gate
-exclusively; queries can still run.
+Share the index through Arc. Mutations and compaction run one at a time under
+a single writer lock, which also guards the bucket layout. Queries never take
+it: they wait only for the posting, map shard or ordered key set that a
+mutation is changing at that moment. Calling mutations from several threads is
+safe but does not raise write throughput.
 
 Callbacks run under internal locks. Range/prefix callbacks may hold both an
 ordered-key read lock and a posting guard. They must not re-enter the same
 index; slow callbacks also delay writers.
 
-Removing the last ID and removing its posting are atomic under one posting
-shard lock. Concurrent queries do not receive a transient empty ID list, and
-unique inserts do not mistake an emptied posting for a conflicting owner.
-Ordered-key and bucket cleanup still recheck ownership after releasing that lock.
+Removing the last ID takes the whole key out of the index and leaves its
+posting as it was, so concurrent queries see the old posting or no key, never
+an empty ID list.
 
 The caller must exclude mutations, compaction and other flushes for the
 entire flush, including async callbacks. AndaDB's Collection operation gate
@@ -170,8 +170,7 @@ is the authoritative mapping from bucket IDs to object generations.
    postings are left out of the manifest and never written; their previous
    objects are reported as obsolete. This includes empty objects committed by
    earlier releases, which drop out at the next flush.
-2. Encodes and writes one bucket at a time without cloning postings or their
-   auxiliary membership maps.
+2. Encodes each bucket just before its write, without cloning postings.
 3. Invokes metadata_writer after all required bucket writes succeed.
 4. On confirmed success, publishes the manifest, clears matching dirty marks
    and returns `FlushOutcome { saved, obsolete }`.
@@ -245,9 +244,10 @@ N = indexed FVs, D = IDs in one posting, B = buckets, K = visited matches.
 | Flush | Dirty data serialization and O(B) bookkeeping, one bucket buffer |
 | Load | Read/decode referenced objects, rebuild posting and ordered-key structures |
 
-FVs exist in the posting map, ordered set and bucket membership hash set:
-long keys have three owned copies. Bucket membership has no insertion-order
-contract; queries use the global ordered key set.
+The posting map, the ordered set and the buckets share one allocation per key,
+which holds the FV and its posting. Range scans therefore reach a posting
+without a hash lookup. Bucket membership has no insertion-order contract;
+queries use the global ordered key set.
 Hash-table capacity remains a material memory cost; bucket iteration during
 flush can scan unused capacity after extensive deletions.
 

@@ -74,13 +74,23 @@ impl<PK: Ord + Clone> PostingList<PK> {
         };
         let ids = self.ids_mut();
         ids.remove(index);
-        // Reclaim peak allocations after substantial deletion, with slack for
-        // regrowth, so that shrinking stays amortized over many removals.
-        let retained = ids.len().max(MIN_RETAINED_CAPACITY);
-        if ids.capacity() > retained.saturating_mul(4) {
-            ids.shrink_to(retained * 2);
-        }
+        reclaim(ids);
         true
+    }
+
+    pub(super) fn retain(&mut self, keep: impl FnMut(&PK) -> bool) {
+        let ids = self.ids_mut();
+        ids.retain(keep);
+        reclaim(ids);
+    }
+}
+
+/// Releases peak allocations after substantial deletion, with slack for
+/// regrowth, so that shrinking stays amortized over many removals.
+fn reclaim<PK>(ids: &mut Vec<PK>) {
+    let retained = ids.len().max(MIN_RETAINED_CAPACITY);
+    if ids.capacity() > retained.saturating_mul(4) {
+        ids.shrink_to(retained * 2);
     }
 }
 

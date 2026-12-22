@@ -765,35 +765,9 @@ impl BTree {
     }
 
     /// Removes every posting of `ids` without knowing their keys, in one
-    /// sweep over the key space. Only keys that reference a purged id are
-    /// cloned; returns the number of removed postings.
-    // The body is instantiated for Copy (`u64`/`i64`) and owned keys alike.
-    #[allow(clippy::clone_on_copy)]
+    /// sweep over the key space. Returns the number of removed postings.
     pub fn purge_ids(&self, ids: &BTreeSet<DocumentId>, now_ms: u64) -> usize {
-        with_inner!(self, |btree| {
-            // `Not(Include([]))` excludes nothing, i.e. it walks every key.
-            // The scan holds the index read lock while the callback runs, so
-            // stale postings are only collected here and removed afterwards.
-            let stale = btree.index.range_query_with(
-                RangeQuery::Not(Box::new(RangeQuery::Include(Vec::new()))),
-                |key, pks| {
-                    let hits: Vec<DocumentId> =
-                        pks.iter().copied().filter(|id| ids.contains(id)).collect();
-                    if hits.is_empty() {
-                        (true, Vec::new())
-                    } else {
-                        (true, vec![(key.clone(), hits)])
-                    }
-                },
-            );
-            let mut removed = 0;
-            for (key, hits) in stale {
-                for id in hits {
-                    removed += usize::from(btree.index.remove(id, key.clone(), now_ms));
-                }
-            }
-            removed
-        })
+        with_inner!(self, |btree| btree.index.purge_ids(ids, now_ms))
     }
 
     /// Returns index keys after `cursor`, limited by `limit` when provided.

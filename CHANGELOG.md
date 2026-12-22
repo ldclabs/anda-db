@@ -45,6 +45,23 @@ that adds it.
   gone from `BTreeIndex` and from `BTree` in `anda_db`, and so is
   `QueryStats::bitmap_ids`, because opening a posting no longer has a cold path
   to plan around.
+- `anda_db_btree`: the hash map, the ordered key set and the buckets share one
+  entry per key, so range scans no longer look every key up by hash, and keys
+  are hashed with Fx instead of SipHash. Measured on 1,000,000 keys, first for
+  `u64` and then for `String` keys at `opt-level = "z"`:
+  - full scan per key: 190 to 17 ns, 375 to 58 ns
+  - page of 100 keys: 27 to 6 µs, 39 to 8 µs
+  - point lookup: 197 to 158 ns, 523 to 261 ns
+  - insert: 640 to 350 ns, 1.9 to 1.5 µs
+  - load: 550 to 369 ms, 1.28 to 0.94 s
+  - memory per key: 166 to 123 bytes, 202 to 156 bytes
+- `anda_db_btree`: mutations run one at a time under a single writer lock;
+  queries never wait for it as a whole. Running them concurrently was already
+  slower than one thread, and needed rechecks for every interleaving.
+  `insert_array` now inserts all values or none, where a serialization failure
+  or a concurrent uniqueness conflict used to leave a prefix behind.
+- `anda_db_btree`: added `BTreeIndex::purge_ids`, which removes documents with
+  unknown field values in one pass; `BTree::purge_ids` in `anda_db` uses it.
 - `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
   a typed or `Json` field either stores what they stand for or fails, as the
   CBOR route does. Some of these writes used to store the marker's internal

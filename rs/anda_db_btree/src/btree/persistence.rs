@@ -1,13 +1,96 @@
 use super::*;
 use futures::stream::{self, FuturesUnordered, StreamExt};
 
-// Rebuild once from surviving postings on every exit, including cancellation
-// while awaiting a bucket. No lock is held across an await.
-struct RebuildKeysOnDrop<'a, PK: BTreeKey, FV: BTreeKey>(&'a mut BTreeIndex<PK, FV>);
+/// Applies fetched bucket objects in ascending `bucket_id` order.
+///
+/// Dropping it builds the ordered key set once, from the postings that were
+/// loaded. That covers every exit, including an error and cancellation while
+/// awaiting a bucket.
+struct BucketLoad<'a, PK: BTreeKey, FV: BTreeKey> {
+    index: &'a mut BTreeIndex<PK, FV>,
+    allow_partial: bool,
+    loaded: Vec<u32>,
+    missing: Vec<BucketObject>,
+}
 
-impl<PK: BTreeKey, FV: BTreeKey> Drop for RebuildKeysOnDrop<'_, PK, FV> {
+impl<PK: BTreeKey, FV: BTreeKey> Drop for BucketLoad<'_, PK, FV> {
     fn drop(&mut self) {
-        *self.0.btree.get_mut() = self.0.postings.iter().map(|e| e.key().clone()).collect();
+        let entries = self.index.postings.iter();
+        *self.index.btree.get_mut() = entries.map(|entry| entry.key().clone()).collect();
+    }
+}
+
+impl<PK: BTreeKey, FV: BTreeKey> BucketLoad<'_, PK, FV> {
+    fn apply(
+        &mut self,
+        object: BucketObject,
+        data: Result<Option<Vec<u8>>, BoxError>,
+    ) -> Result<(), BTreeError> {
+        let index = &mut *self.index;
+        let id = object.bucket_id;
+        let Some(data) = data.map_err(|err| index.generic_error(err))? else {
+            // The legacy layout was sparse.
+            if !index.legacy_format {
+                if !self.allow_partial {
+                    return Err(index.generic_error(format!(
+                        "bucket object ({id}, {}) referenced by the manifest is missing",
+                        object.generation
+                    )));
+                }
+                log::warn!(
+                    "BTreeIndex '{}': bucket object ({id}, {}) referenced by the manifest is missing; index is read-only",
+                    index.name,
+                    object.generation
+                );
+                self.missing.push(object);
+            }
+            return Ok(());
+        };
+
+        self.loaded.push(id);
+        let stored: BucketOwned<PK, FV> =
+            cbor2::from_slice(&data).map_err(|err| index.serialization_error(err))?;
+        let writer = index.writer.get_mut();
+        let mut bucket = Bucket {
+            size: data.len(),
+            ..Default::default()
+        };
+        bucket.entries.reserve(stored.postings.len());
+        for (field_value, (_, _, docs)) in stored.postings {
+            let empty = docs.is_empty();
+            let entry = EntryRef::new(field_value, id, docs);
+            if empty || !index.postings.insert(entry.clone()) {
+                // Legacy layouts only: this bucket has a newer copy of a key
+                // that an earlier one lists too, or a tombstone for it.
+                if let Some(previous) = index.postings.remove(&entry) {
+                    writer.detach(&previous, entry_size(&previous));
+                }
+                if empty {
+                    // Rewrite the bucket without the tombstone.
+                    bucket.mark_dirty();
+                    continue;
+                }
+                index.postings.insert(entry.clone());
+            }
+            bucket.entries.insert(entry);
+        }
+        writer.buckets.insert(id, bucket);
+        Ok(())
+    }
+
+    /// Marks the index as complete unless objects were missing, which it returns.
+    fn finish(mut self) -> Vec<BucketObject> {
+        let index = &mut *self.index;
+        if self.missing.is_empty() {
+            index.load_state = LoadState::Ready;
+        }
+        if index.legacy_format {
+            let metadata = index.metadata.get_mut();
+            metadata.buckets = self.loaded.iter().map(|id| (*id, 0)).collect();
+            metadata.stats.version += 1;
+            index.legacy_format = false;
+        }
+        std::mem::take(&mut self.missing)
     }
 }
 
@@ -77,9 +160,8 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // (e.g. zero) bucket_overload_size from an older or corrupted file.
         metadata.config.clamp();
 
-        // Extract configuration values
-        let max_bucket_id = AtomicU32::new(metadata.stats.max_bucket_id);
         let last_saved_version = AtomicU64::new(metadata.stats.version);
+        let writer = Writer::new(metadata.stats.max_bucket_id);
 
         // `num_elements` comes from untrusted storage; cap the pre-allocation
         // so a corrupted value cannot trigger a huge allocation (or a capacity
@@ -92,14 +174,11 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         Ok(BTreeIndex {
             name: metadata.name.clone(),
             config: metadata.config.clone(),
-            postings: DashMap::with_capacity(capacity),
-            buckets: DashMap::from_iter([(0, BucketState::default())]),
+            postings: DashSet::with_capacity_and_hasher(capacity, Default::default()),
             btree: RwLock::new(BTreeSet::new()),
             metadata: RwLock::new(metadata),
-            max_bucket_id,
+            writer: Mutex::new(writer),
             last_saved_version,
-            mutation_gate: RwLock::new(()),
-            dirty_hint: AtomicBool::new(false),
             load_state: LoadState::MetadataOnly,
             legacy_format,
         })
@@ -141,37 +220,47 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         F: Fn(BucketObject) -> Fut,
         Fut: Future<Output = Result<Option<Vec<u8>>, BoxError>>,
     {
-        let concurrency = concurrency.clamp(1, 64);
-        let (legacy, objects) = self.prepare_bucket_load()?;
-        let mut missing = Vec::new();
-        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
-        let loaded = async {
-            let guard = RebuildKeysOnDrop(self);
-            let index = &mut *guard.0;
-            let f = &f;
-            let mut fetches = stream::iter(objects)
-                .map(|object| async move { (object, f(object).await) })
-                .buffered(concurrency);
-            while let Some((object, result)) = fetches.next().await {
-                let data = result.map_err(|err| index.generic_error(err))?;
-                index.apply_loaded_bucket(
-                    object,
-                    data,
-                    legacy,
-                    false,
-                    &mut missing,
-                    &mut loaded_bucket_ids,
-                )?;
-            }
-            Ok::<(), BTreeError>(())
+        let objects = self.prepare_bucket_load()?;
+        let mut load = self.bucket_load(false);
+        let f = &f;
+        let mut fetches = stream::iter(objects)
+            .map(|object| async move { (object, f(object).await) })
+            .buffered(concurrency.clamp(1, 64));
+        while let Some((object, data)) = fetches.next().await {
+            load.apply(object, data)?;
         }
-        .await;
-        loaded?;
-        self.finish_bucket_load(legacy, &loaded_bucket_ids, missing)
-            .map(|_| ())
+        load.finish();
+        Ok(())
     }
 
-    fn prepare_bucket_load(&mut self) -> Result<(bool, Vec<BucketObject>), BTreeError> {
+    async fn load_buckets_inner<F>(
+        &mut self,
+        mut f: F,
+        allow_partial: bool,
+    ) -> Result<Vec<BucketObject>, BTreeError>
+    where
+        F: AsyncFnMut(BucketObject) -> Result<Option<Vec<u8>>, BoxError>,
+    {
+        let objects = self.prepare_bucket_load()?;
+        let mut load = self.bucket_load(allow_partial);
+        for object in objects {
+            let data = f(object).await;
+            load.apply(object, data)?;
+        }
+        Ok(load.finish())
+    }
+
+    fn bucket_load(&mut self, allow_partial: bool) -> BucketLoad<'_, PK, FV> {
+        BucketLoad {
+            index: self,
+            allow_partial,
+            loaded: Vec::new(),
+            missing: Vec::new(),
+        }
+    }
+
+    /// Discards a previous incomplete attempt and lists the objects to fetch.
+    fn prepare_bucket_load(&mut self) -> Result<Vec<BucketObject>, BTreeError> {
         if self.load_state == LoadState::Ready {
             return Err(
                 self.generic_error("buckets are already loaded; reopen to discard live state")
@@ -180,155 +269,31 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         self.load_state = LoadState::Partial;
         self.postings.clear();
         self.btree.get_mut().clear();
-        self.buckets.clear();
-        self.dirty_hint.store(false, Ordering::Release);
-        let manifest = self.metadata.get_mut().buckets.clone();
-        for id in manifest.keys().copied().chain(std::iter::once(0)) {
-            self.buckets.insert(id, BucketState::default());
-        }
-        let legacy = self.legacy_format;
-        let objects: Vec<BucketObject> = if legacy {
-            let max_bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
-            if max_bucket_id > MAX_LEGACY_BUCKET_ID {
-                return Err(self.generic_error(format!(
-                    "legacy metadata max_bucket_id {max_bucket_id} exceeds the supported \
-                         scan range {MAX_LEGACY_BUCKET_ID}; the metadata is corrupted"
-                )));
-            }
-            (0..=max_bucket_id)
-                .map(|bucket_id| BucketObject {
-                    bucket_id,
-                    generation: 0,
-                })
-                .collect()
-        } else {
-            manifest
+        let metadata = self.metadata.get_mut();
+        let max_bucket_id = metadata.stats.max_bucket_id;
+        *self.writer.get_mut() = Writer::new(max_bucket_id);
+        if !self.legacy_format {
+            return Ok(metadata
+                .buckets
                 .iter()
-                .map(|(bucket_id, generation)| BucketObject {
-                    bucket_id: *bucket_id,
-                    generation: *generation,
+                .map(|(&bucket_id, &generation)| BucketObject {
+                    bucket_id,
+                    generation,
                 })
-                .collect()
-        };
-        Ok((legacy, objects))
-    }
-
-    fn apply_loaded_bucket(
-        &mut self,
-        object: BucketObject,
-        data: Option<Vec<u8>>,
-        legacy: bool,
-        allow_partial: bool,
-        missing: &mut Vec<BucketObject>,
-        loaded_bucket_ids: &mut Vec<u32>,
-    ) -> Result<(), BTreeError> {
-        let i = object.bucket_id;
-        let Some(data) = data else {
-            if !legacy {
-                if !allow_partial {
-                    return Err(self.generic_error(format!(
-                        "bucket object ({i}, {}) referenced by the manifest is missing",
-                        object.generation
-                    )));
-                }
-                log::warn!(
-                    "BTreeIndex '{}': bucket object ({}, {}) referenced by the manifest is missing; index is read-only",
-                    self.name,
-                    i,
-                    object.generation
-                );
-                missing.push(object);
-            }
-            return Ok(());
-        };
-
-        loaded_bucket_ids.push(i);
-        let bucket: BucketOwned<PK, FV> =
-            cbor2::from_slice(&data).map_err(|err| self.serialization_error(err))?;
-        let mut bks =
-            FxHashSet::with_capacity_and_hasher(bucket.postings.len(), Default::default());
-        let mut needs_repair = false;
-
-        for (field_value, stored) in bucket.postings {
-            let mut posting = Posting::from(stored);
-            if posting.docs.is_empty() {
-                needs_repair = true;
-                if let Some((_, previous)) = self.postings.remove(&field_value) {
-                    self.detach_superseded_posting(&field_value, &previous, i);
-                }
-                continue;
-            }
-
-            let key = SharedKey::new(field_value);
-            posting.bucket_id = i;
-            if let Some(previous) = self.postings.insert(key.clone(), posting) {
-                self.detach_superseded_posting(&key, &previous, i);
-            }
-
-            bks.insert(key);
+                .collect());
         }
-
-        if needs_repair {
-            self.dirty_hint.store(true, Ordering::Release);
+        if max_bucket_id > MAX_LEGACY_BUCKET_ID {
+            return Err(self.generic_error(format!(
+                "legacy metadata max_bucket_id {max_bucket_id} exceeds the supported \
+                 scan range {MAX_LEGACY_BUCKET_ID}; the metadata is corrupted"
+            )));
         }
-        self.buckets.insert(
-            i,
-            BucketState::new(data.len(), needs_repair, bks, u64::from(needs_repair)),
-        );
-        Ok(())
-    }
-
-    fn finish_bucket_load(
-        &mut self,
-        legacy: bool,
-        loaded_bucket_ids: &[u32],
-        missing: Vec<BucketObject>,
-    ) -> Result<Vec<BucketObject>, BTreeError> {
-        if missing.is_empty() {
-            self.load_state = LoadState::Ready;
-        }
-
-        if legacy {
-            self.update_metadata(|m| {
-                m.buckets = loaded_bucket_ids.iter().map(|id| (*id, 0)).collect();
-                m.stats.version += 1;
-            });
-        }
-
-        self.legacy_format = false;
-        Ok(missing)
-    }
-
-    pub(super) async fn load_buckets_inner<F>(
-        &mut self,
-        mut f: F,
-        allow_partial: bool,
-    ) -> Result<Vec<BucketObject>, BTreeError>
-    where
-        F: AsyncFnMut(BucketObject) -> Result<Option<Vec<u8>>, BoxError>,
-    {
-        let (legacy, objects) = self.prepare_bucket_load()?;
-        let mut missing = Vec::new();
-        let mut loaded_bucket_ids: Vec<u32> = Vec::new();
-        let loaded = async {
-            let guard = RebuildKeysOnDrop(self);
-            let index = &mut *guard.0;
-            for object in objects {
-                let data = f(object).await.map_err(|err| index.generic_error(err))?;
-                index.apply_loaded_bucket(
-                    object,
-                    data,
-                    legacy,
-                    allow_partial,
-                    &mut missing,
-                    &mut loaded_bucket_ids,
-                )?;
-            }
-            Ok::<(), BTreeError>(())
-        }
-        .await;
-        loaded?;
-        self.finish_bucket_load(legacy, &loaded_bucket_ids, missing)
+        Ok((0..=max_bucket_id)
+            .map(|bucket_id| BucketObject {
+                bucket_id,
+                generation: 0,
+            })
+            .collect())
     }
 
     /// Persists metadata and every currently-dirty bucket.
@@ -433,8 +398,8 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     ///
     /// The caller must not run a flush concurrently with mutations,
     /// compaction, or another flush (see the crate-level concurrency
-    /// contract). Each bucket is encoded just before its write, bounding the
-    /// payload buffer to one bucket. No internal guard crosses an await.
+    /// contract). Each bucket is encoded just before its write. No internal
+    /// guard crosses an await.
     ///
     /// # Arguments
     ///
@@ -498,45 +463,50 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         FFut: Future<Output = Result<(), BoxError>>,
     {
         let concurrency = concurrency.clamp(1, 64);
-        let max_in_flight_bytes = max_in_flight_bytes.max(1);
         self.ensure_ready()?;
 
-        // Freeze identities and prepare the manifest. The caller keeps the
-        // index quiescent until all streaming writes and the commit finish.
-        let has_dirty = self.has_dirty_buckets();
-        if !has_dirty && !self.has_pending_metadata_flush() {
-            return Ok(FlushOutcome::default());
+        // Prepare the manifest. The caller keeps the index quiescent until all
+        // streaming writes and the commit finish.
+        let mut meta;
+        let committed;
+        // Dirty buckets to write, and the versions this flush will have saved.
+        let mut uploads = Vec::new();
+        let mut saved = Vec::new();
+        {
+            let writer = self.writer.lock();
+            let has_dirty = writer.has_dirty_buckets();
+            if !self.has_pending_metadata_flush() {
+                if !has_dirty {
+                    return Ok(FlushOutcome::default());
+                }
+                // A bucket object only becomes reachable through the manifest,
+                // so dirty buckets always require a metadata commit. Loading
+                // can mark buckets dirty (stale-entry repair) without bumping
+                // the stats version; force a fresh version in that case.
+                self.update_metadata(|m| m.stats.version += 1);
+            }
+            meta = self.metadata();
+            committed = std::mem::take(&mut meta.buckets);
+            for (&id, bucket) in &writer.buckets {
+                let generation = if bucket.dirty {
+                    Some(meta.stats.version)
+                } else {
+                    committed.get(&id).copied()
+                };
+                if bucket.entries.is_empty() {
+                    saved.push((id, bucket.dirty_version));
+                } else if let Some(generation) = generation {
+                    meta.buckets.insert(id, generation);
+                    if bucket.dirty {
+                        uploads.push(id);
+                    }
+                }
+            }
         }
-
-        // A bucket object only becomes reachable through the manifest, so
-        // dirty buckets always require a metadata commit. Loading can mark
-        // buckets dirty (stale-entry repair) without bumping the stats
-        // version; force a fresh version in that case.
-        if has_dirty && !self.has_pending_metadata_flush() {
-            self.update_metadata(|m| m.stats.version += 1);
-        }
-
-        let dirty = self.dirty_bucket_ids();
-
-        let mut meta = self.metadata();
         meta.stats.last_saved = now_ms.max(meta.stats.last_saved);
         // This flush's generation: unique per committed manifest because the
         // stats version increases monotonically and is claimed exactly once.
         let generation = meta.stats.version;
-
-        let committed = std::mem::take(&mut meta.buckets);
-        let dirty_ids: FxHashSet<u32> = dirty.iter().copied().collect();
-        for entry in self.buckets.iter() {
-            let id = *entry.key();
-            if entry.fields.is_empty() {
-                continue;
-            }
-            if dirty_ids.contains(&id) {
-                meta.buckets.insert(id, generation);
-            } else if let Some(committed_generation) = committed.get(&id) {
-                meta.buckets.insert(id, *committed_generation);
-            }
-        }
 
         let mut meta_buf = Vec::with_capacity(256);
         cbor2::to_vec_into(&BTreeIndexRef { metadata: &meta }, &mut meta_buf)
@@ -551,104 +521,54 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             })
             .collect();
 
-        // Phase 1: write every dirty bucket to its new immutable object.
-        let mut saved_marks = Vec::with_capacity(dirty.len());
-        if concurrency == 1 {
-            for bucket_id in dirty {
-                if !meta.buckets.contains_key(&bucket_id) {
-                    if let Some(bucket) = self.buckets.get(&bucket_id) {
-                        saved_marks.push((bucket_id, bucket.dirty_version));
-                    }
-                    continue;
-                }
-                let snapshot = self.serialize_bucket_snapshot(bucket_id)?.ok_or_else(|| {
-                    self.generic_error("bucket changed during flush; exclude concurrent mutations")
-                })?;
-                saved_marks.push((snapshot.bucket_id, snapshot.dirty_version));
-                bucket_writer(
-                    BucketObject {
-                        bucket_id: snapshot.bucket_id,
-                        generation,
+        // Phase 1: write every dirty bucket to its new immutable object. A
+        // failure starts no further writes, but waits for those in flight.
+        let mut uploads = uploads.into_iter();
+        let mut pending = FuturesUnordered::new();
+        let mut in_flight_bytes = 0usize;
+        let mut staged: Option<BucketPersistenceSnapshot> = None;
+        let mut first_error: Option<BTreeError> = None;
+        loop {
+            while first_error.is_none() && pending.len() < concurrency {
+                let next = match staged.take() {
+                    Some(snapshot) => Ok(snapshot),
+                    None => match uploads.next() {
+                        Some(bucket_id) => self.serialize_bucket_snapshot(bucket_id),
+                        None => break,
                     },
-                    snapshot.data,
-                )
-                .await
-                .map_err(|source| self.generic_error(source))?;
-            }
-        } else {
-            let mut to_upload = Vec::with_capacity(dirty.len());
-            for bucket_id in dirty {
-                if !meta.buckets.contains_key(&bucket_id) {
-                    if let Some(bucket) = self.buckets.get(&bucket_id) {
-                        saved_marks.push((bucket_id, bucket.dirty_version));
-                    }
-                } else {
-                    to_upload.push(bucket_id);
-                }
-            }
-            let mut pending = FuturesUnordered::new();
-            let mut offset = 0usize;
-            let mut in_flight_bytes = 0usize;
-            let mut staged: Option<BucketPersistenceSnapshot> = None;
-            let mut first_error: Option<BTreeError> = None;
-
-            while offset < to_upload.len() || staged.is_some() || !pending.is_empty() {
-                while first_error.is_none()
-                    && pending.len() < concurrency
-                    && (staged.is_some() || offset < to_upload.len())
-                {
-                    let snapshot = match staged.take() {
-                        Some(snap) => snap,
-                        None => {
-                            let bucket_id = to_upload[offset];
-                            offset += 1;
-                            match self.serialize_bucket_snapshot(bucket_id) {
-                                Ok(Some(snap)) => snap,
-                                Ok(None) => {
-                                    first_error = Some(self.generic_error(
-                                        "bucket changed during flush; exclude concurrent mutations",
-                                    ));
-                                    break;
-                                }
-                                Err(err) => {
-                                    first_error = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                    };
-                    let size = snapshot.data.len();
-                    if !pending.is_empty()
-                        && in_flight_bytes.saturating_add(size) > max_in_flight_bytes
-                    {
-                        staged = Some(snapshot);
+                };
+                let snapshot = match next {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        first_error = Some(err);
                         break;
                     }
-                    saved_marks.push((snapshot.bucket_id, snapshot.dirty_version));
-                    let fut = bucket_writer(
-                        BucketObject {
-                            bucket_id: snapshot.bucket_id,
-                            generation,
-                        },
-                        snapshot.data,
-                    );
-                    pending.push(async move { (size, fut.await) });
-                    in_flight_bytes = in_flight_bytes.saturating_add(size);
-                }
-                if let Some((size, result)) = pending.next().await {
-                    in_flight_bytes = in_flight_bytes.saturating_sub(size);
-                    if let Err(source) = result
-                        && first_error.is_none()
-                    {
-                        first_error = Some(self.generic_error(source));
-                    }
-                } else if first_error.is_some() {
+                };
+                let size = snapshot.data.len();
+                if !pending.is_empty() && in_flight_bytes.saturating_add(size) > max_in_flight_bytes
+                {
+                    staged = Some(snapshot);
                     break;
                 }
+                in_flight_bytes += size;
+                saved.push((snapshot.bucket_id, snapshot.dirty_version));
+                let object = BucketObject {
+                    bucket_id: snapshot.bucket_id,
+                    generation,
+                };
+                let write = bucket_writer(object, snapshot.data);
+                pending.push(async move { (size, write.await) });
             }
-            if let Some(err) = first_error {
-                return Err(err);
+            let Some((size, result)) = pending.next().await else {
+                break;
+            };
+            in_flight_bytes -= size;
+            if let Err(source) = result {
+                first_error.get_or_insert_with(|| self.generic_error(source));
             }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         // Phase 2: the manifest commit — the single atomic point.
@@ -657,17 +577,18 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             .map_err(|source| self.generic_error(source))?;
 
         // Publish the committed state in memory.
+        let mut writer = self.writer.lock();
         self.last_saved_version
             .fetch_max(generation, Ordering::Release);
         self.update_metadata(|m| {
             m.stats.last_saved = meta.stats.last_saved.max(m.stats.last_saved);
             m.buckets = meta.buckets;
         });
-        for (bucket_id, dirty_version) in saved_marks {
-            self.mark_bucket_snapshot_saved(bucket_id, dirty_version);
-        }
-        if !self.buckets.iter().any(|bucket| bucket.dirty) {
-            self.dirty_hint.store(false, Ordering::Release);
+        for (bucket_id, dirty_version) in saved {
+            let bucket = writer.bucket(bucket_id);
+            if bucket.dirty_version == dirty_version {
+                bucket.dirty = false;
+            }
         }
 
         Ok(FlushOutcome {
@@ -677,17 +598,35 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     }
 
     /// Returns whether there are dirty buckets pending persistence.
-    ///
-    /// Cheap to poll: the full bucket scan only runs after some mutation
-    /// marked a bucket dirty since the last flush.
     pub fn has_dirty_buckets(&self) -> bool {
-        self.dirty_hint.load(Ordering::Acquire) && self.buckets.iter().any(|bucket| bucket.dirty)
+        self.writer.lock().has_dirty_buckets()
+    }
+
+    fn serialize_bucket_snapshot(
+        &self,
+        bucket_id: u32,
+    ) -> Result<BucketPersistenceSnapshot, BTreeError> {
+        let writer = self.writer.lock();
+        let bucket = writer
+            .buckets
+            .get(&bucket_id)
+            .filter(|bucket| bucket.dirty)
+            .ok_or_else(|| {
+                self.generic_error("bucket changed during flush; exclude concurrent mutations")
+            })?;
+        let mut data = Vec::with_capacity(bucket.size.clamp(256, 1024 * 1024));
+        cbor2::to_vec_into(&BucketView(&bucket.entries), &mut data)
+            .map_err(|err| self.serialization_error(err))?;
+        Ok(BucketPersistenceSnapshot {
+            bucket_id,
+            dirty_version: bucket.dirty_version,
+            data,
+        })
     }
 
     /// Returns whether metadata has a newer logical version than the last
     /// serialized metadata snapshot.
     pub fn has_pending_metadata_flush(&self) -> bool {
-        let current_version = { self.metadata.read().stats.version };
-        self.last_saved_version.load(Ordering::Acquire) < current_version
+        self.last_saved_version.load(Ordering::Acquire) < self.metadata.read().stats.version
     }
 }

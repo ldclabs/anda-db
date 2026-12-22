@@ -9,36 +9,34 @@
 //! Conceptually the index is an inverted map:
 //!
 //! ```text
-//! field_value (FV)  →  Posting { bucket_id, Vec<primary_key (PK)> }
+//! field_value (FV)  →  ascending primary keys (PK)
 //! ```
 //!
-//! Field values are additionally kept in an in-memory [`std::collections::BTreeSet`]
-//! to enable sorted range iteration. To scale persistence, postings are grouped
-//! into **buckets** of a target size (configurable via
-//! [`BTreeConfig::bucket_overload_size`]). Each bucket is serialized/loaded as
-//! a single CBOR blob, which makes incremental flush cheap: only buckets whose
-//! content changed since the last `flush` are rewritten.
+//! To scale persistence, postings are grouped into **buckets** of a target
+//! size (configurable via [`BTreeConfig::bucket_overload_size`]). Each bucket
+//! is serialized/loaded as a single CBOR blob, which makes incremental flush
+//! cheap: only buckets whose content changed since the last `flush` are
+//! rewritten.
 //!
 //! ## In-memory State
 //!
-//! The [`BTreeIndex`] struct keeps four coordinated collections:
+//! Every key has one shared entry holding its posting. [`BTreeIndex`] reaches
+//! it from three sides:
 //!
-//! | Field       | Type                                    | Purpose                                                    |
-//! |-------------|-----------------------------------------|------------------------------------------------------------|
-//! | `postings`  | `DashMap<FV, Posting<PK>>`         | Per-field-value posting list, enables concurrent point ops |
-//! | `btree`     | `RwLock<BTreeSet<FV>>`                  | Ordered key set for range / prefix queries                 |
-//! | `buckets`   | `DashMap<u32, BucketState<FV>>` | Packing metadata used to schedule incremental flushes      |
-//! | `metadata`  | `RwLock<BTreeMetadata>`                 | Name, config and aggregate statistics                      |
+//! | Field      | Type                       | Purpose                                             |
+//! |------------|----------------------------|-----------------------------------------------------|
+//! | `postings` | `DashSet<EntryRef>`        | Point lookups by key                                |
+//! | `btree`    | `RwLock<BTreeSet<EntryRef>>` | Range / prefix queries in key order               |
+//! | `writer`   | `Mutex<Writer>`            | Bucket layout, used to schedule incremental flushes |
+//! | `metadata` | `RwLock<BTreeMetadata>`    | Name, config and aggregate statistics               |
 //!
 //! ## Concurrency Model
 //!
-//! - Mutations share a compaction gate, lock posting/bucket shards, and
-//!   briefly lock metadata for statistics. The ordered-key write lock is
-//!   needed only when creating or removing a key.
-//! - Uniqueness (when `allow_duplicates == false`) is re-checked inside the
-//!   `postings` entry lock to avoid TOCTOU races against concurrent writers.
-//! - Removing the last ID also removes the posting under the same shard lock,
-//!   so queries and unique inserts never observe a transient empty posting.
+//! - Mutations and compaction run one at a time under the `writer` lock.
+//!   Queries never take it: they wait only for the entry, map shard or key
+//!   set that a mutation is changing at that moment.
+//! - Removing the last id takes the whole entry out of the index and leaves
+//!   its posting intact, so queries never observe an empty posting.
 //! - Flush is lock-friendly: bucket contents are snapshotted inside the lock,
 //!   then the caller's async writer runs **after** the lock is released.
 //!
@@ -68,9 +66,7 @@
 //! ## Concurrency contract
 //!
 //! Concurrent `insert*`/`remove*`/query calls are safe, and so is running
-//! [`BTreeIndex::compact_buckets`] alongside them: compaction rebuilds the
-//! bucket map non-atomically, so it holds an internal mutation gate
-//! exclusively while mutations hold it shared. Coordinating mutations against
+//! [`BTreeIndex::compact_buckets`] alongside them. Coordinating mutations against
 //! `flush`, and flushes against each other or against compaction, is the
 //! **caller's** responsibility (`anda_db`'s `Collection` holds an exclusive
 //! operation gate across every flush). A single writer per durable index is a
@@ -85,19 +81,19 @@
 //!   [`RangeQuery::And`] / [`RangeQuery::Or`] / [`RangeQuery::Not`]).
 //! - String prefix queries via [`BTreeIndex::prefix_query_with`].
 //! - Batch variants ([`BTreeIndex::insert_array`],
-//!   [`BTreeIndex::remove_array`], [`BTreeIndex::batch_update`]) with reduced
-//!   lock contention.
+//!   [`BTreeIndex::remove_array`], [`BTreeIndex::batch_update`]), and
+//!   [`BTreeIndex::purge_ids`] for ids whose field values are unknown.
 //! - [`BTreeIndex::compact_buckets`] re-packs fragmented buckets using
 //!   best-fit-decreasing bin packing.
 
 mod posting;
 use posting::PostingList;
 mod state;
-use dashmap::DashMap;
-use parking_lot::RwLock;
-use rustc_hash::{FxHashMap, FxHashSet};
+use dashmap::DashSet;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use state::{BucketState, Posting, Removal, SharedKey, stored_posting};
+use state::{Bucket, Entry, EntryRef, Writer};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
@@ -105,7 +101,7 @@ use std::{
     hash::Hash,
     io::{Read, Write},
     ops::Bound,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use crate::{BTreeError, BoxError};
@@ -115,32 +111,24 @@ use crate::{BTreeError, BoxError};
 pub trait BTreeKey: Ord + Hash + Debug + Clone + Serialize + DeserializeOwned {}
 impl<T: Ord + Hash + Debug + Clone + Serialize + DeserializeOwned> BTreeKey for T {}
 
-/// Serialization-only views. No posting, PK, FV or membership map is cloned.
-struct BucketView<'a, PK, FV> {
-    index: &'a BTreeIndex<PK, FV>,
-    id: u32,
-    fields: &'a FxHashSet<SharedKey<FV>>,
-}
+/// Serializes the entries of a bucket without cloning any posting or key.
+struct BucketView<'a, PK, FV>(&'a FxHashSet<EntryRef<PK, FV>>);
 impl<PK: BTreeKey, FV: BTreeKey> Serialize for BucketView<'_, PK, FV> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("Bucket", 1)?;
-        state.serialize_field("p", &PostingsView(self))?;
+        state.serialize_field("p", &PostingsView(self.0))?;
         state.end()
     }
 }
-struct PostingsView<'a, 'b, PK, FV>(&'a BucketView<'b, PK, FV>);
-impl<PK: BTreeKey, FV: BTreeKey> Serialize for PostingsView<'_, '_, PK, FV> {
+struct PostingsView<'a, PK, FV>(&'a FxHashSet<EntryRef<PK, FV>>);
+impl<PK: BTreeKey, FV: BTreeKey> Serialize for PostingsView<'_, PK, FV> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
-        for key in self.0.fields.iter() {
-            if let Some(posting) = self.0.index.postings.get(key)
-                && posting.bucket_id == self.0.id
-                && !posting.docs.is_empty()
-            {
-                map.serialize_entry(key, &*posting)?;
-            }
+        for entry in self.0 {
+            let docs = entry.docs.read();
+            map.serialize_entry(&entry.key, &stored_posting(entry.bucket_id(), &*docs))?;
         }
         map.end()
     }
@@ -183,61 +171,29 @@ fn json_value<T: ?Sized + Serialize>(value: &T) -> serde_json::Value {
 }
 
 /// Estimated serialized size of one full `(field_value, posting)` bucket
-/// entry.
+/// entry, failing for a field value that cannot be serialized.
 ///
-/// Every site that accounts for a whole posting entry (create, migrate,
-/// remove-last, compaction) must use this same formula: the field value key
-/// contributes to the serialized bucket alongside the posting payload, and
-/// mixing key-inclusive with key-exclusive estimates would let bucket sizes
-/// drift from reality (long string keys made buckets overshoot
-/// `bucket_overload_size` before this was unified).
-fn posting_entry_size<FV, P>(field_value: &FV, posting: &P) -> usize
-where
-    FV: Serialize,
-    P: Serialize,
-{
-    cbor_serialized_size(&(field_value, posting)) + 2
-}
-
-/// Fallible variant of [`posting_entry_size`] for paths that can still reject
-/// the value before mutating any state.
-fn try_posting_entry_size<FV, P>(field_value: &FV, posting: &P) -> Result<usize, BoxError>
-where
-    FV: Serialize,
-    P: Serialize,
-{
-    Ok(try_cbor_serialized_size(&(field_value, posting))? + 2)
-}
-
-fn previous_posting_size_after_append<PK, FV>(
+/// The bucket id counts at its widest encoding. Using the actual one would
+/// change the packing order of a compacted index after renumbering across
+/// CBOR's 23/24 or 255/256 boundaries, causing repeated compactions to rewrite
+/// an otherwise stable layout.
+fn try_entry_size<PK: Serialize, FV: Serialize>(
     field_value: &FV,
-    bucket_id: u32,
-    doc_ids_after_append: &PostingList<PK>,
-) -> usize
-where
-    PK: Eq + Hash + Clone + Serialize,
-    FV: Serialize,
-{
-    // Drop the most recently appended doc_id to approximate the pre-append
-    // posting. Between the append and this call another thread may have
-    // appended its own doc_id to the same posting, so the popped element is
-    // not necessarily the one appended by the current caller; the resulting
-    // size is still a valid one-element-smaller estimate, and any residual
-    // drift in bucket accounting is bounded by the saturating arithmetic at
-    // the call sites. Do not assert on the popped element here.
-    let previous = stored_posting(
-        bucket_id,
-        &doc_ids_after_append[..doc_ids_after_append.len().saturating_sub(1)],
-    );
-    posting_entry_size(field_value, &previous)
+    docs: &PostingList<PK>,
+) -> Result<usize, BoxError> {
+    try_cbor_serialized_size(&(field_value, stored_posting(u32::MAX, docs)))
+}
+
+/// Infallible variant of [`try_entry_size`] for an indexed posting.
+fn entry_size<PK: Serialize, FV: Serialize>(entry: &Entry<PK, FV>) -> usize {
+    try_entry_size(&entry.key, &entry.docs.read()).unwrap_or(0)
 }
 
 /// Thread-safe, bucket-based B-tree index with range query support.
 ///
 /// `PK` is the primary key type (typically the document id) and `FV` is the
 /// indexed field value type. The index maintains an inverted mapping
-/// `FV → Vec<PK>` together with an ordered `BTreeSet<FV>` to serve range and
-/// prefix queries efficiently.
+/// `FV → Vec<PK>` that is reachable both by hash and in key order.
 ///
 /// See the [crate-level documentation](crate) for architecture, concurrency
 /// model, and persistence details.
@@ -249,16 +205,15 @@ where
 ///
 /// # Invariants
 ///
-/// 1. Every key in `btree` has a corresponding entry in `postings`, and vice
-///    versa. Empty postings are removed together with their btree key.
-/// 2. Each posting is tracked by exactly one bucket. Migrations mark both the
+/// 1. `postings`, `btree` and the buckets list the same entries, and none of
+///    their postings is empty. Queries may see a key that is being added or
+///    removed in one of the first two only.
+/// 2. Each entry is listed by exactly one bucket. Migrations mark both the
 ///    source and destination bucket dirty.
-/// 3. `max_bucket_id` only grows between compactions. It may exceed the
-///    actual largest populated bucket id transiently during concurrent
-///    inserts, bucket ids may be sparse, and [`BTreeIndex::compact_buckets`]
-///    renumbers buckets densely from `0` and resets it. Durable objects are
-///    addressed by `(bucket_id, generation)`, so a reused id never collides
-///    with a retired object.
+/// 3. The highest bucket id only grows between compactions, and bucket ids may
+///    be sparse; [`BTreeIndex::compact_buckets`] renumbers buckets densely
+///    from `0`. Durable objects are addressed by `(bucket_id, generation)`, so
+///    a reused id never collides with a retired object.
 pub struct BTreeIndex<PK, FV> {
     /// Index name
     name: String,
@@ -266,50 +221,22 @@ pub struct BTreeIndex<PK, FV> {
     /// Index configuration
     config: BTreeConfig,
 
-    /// Packing metadata for each on-disk bucket.
-    ///
-    /// `bucket_id → (bucket_size, is_dirty, field_values, dirty_version)`:
-    ///
-    /// - `bucket_size`  — estimated CBOR size (bytes) of the bucket payload.
-    ///   Used to decide when to spill into a fresh bucket.
-    /// - `is_dirty`     — `true` if there are unpersisted changes.
-    /// - `field_values` — the set of `FV` whose posting lives in this bucket.
-    /// - `dirty_version`— monotonic counter, bumped on every mutation. It is
-    ///   sampled before an async write and re-checked after it, so that a
-    ///   concurrent mutation during persistence keeps the bucket dirty.
-    buckets: DashMap<u32, BucketState<FV>>,
+    /// Every entry, by key.
+    postings: DashSet<EntryRef<PK, FV>, FxBuildHasher>,
 
-    /// Inverted index: field value → posting list. See [`Posting`].
-    postings: DashMap<SharedKey<FV>, Posting<PK>>,
+    /// Every entry in key order, backing all range/prefix queries.
+    btree: RwLock<BTreeSet<EntryRef<PK, FV>>>,
 
-    /// Ordered key set backing all range/prefix queries.
-    btree: RwLock<BTreeSet<SharedKey<FV>>>,
+    /// The bucket layout. Every mutation holds this lock from start to end and
+    /// takes it first, so mutations and compaction never interleave.
+    writer: Mutex<Writer<PK, FV>>,
 
     /// Index metadata (name, config, stats).
     metadata: RwLock<BTreeMetadata>,
 
-    /// Highest bucket id currently in use (monotonic).
-    max_bucket_id: AtomicU32,
-
     /// Version of the last successfully persisted metadata.
     /// Prevents re-serializing identical metadata.
     last_saved_version: AtomicU64,
-
-    /// Held *shared* by every synchronous mutation and *exclusively* by
-    /// [`BTreeIndex::compact_buckets`], which rebuilds the whole bucket map
-    /// non-atomically: a posting created after compaction snapshotted
-    /// `postings` would otherwise be re-binned into nothing and silently lost
-    /// on the next flush. Mutations still run concurrently with each other —
-    /// they only take the shared side — and this is the first lock a mutation
-    /// acquires, so it never nests inside a DashMap shard guard.
-    mutation_gate: RwLock<()>,
-
-    /// Fast-path hint for [`BTreeIndex::has_dirty_buckets`]: `false` means no
-    /// bucket is dirty, so pollers skip the full bucket scan. It is raised
-    /// after every dirty mark and lowered only by a flush that verified — at
-    /// quiescence, which the flush contract guarantees — that nothing is
-    /// dirty any more, so it can never hide a dirty bucket.
-    dirty_hint: AtomicBool,
 
     /// Bootstrap completeness. A flush rebuilds the manifest from the
     /// in-memory bucket map, so flushing an index whose buckets were never
@@ -375,6 +302,10 @@ pub struct FlushOutcome {
 /// - `doc_ids`   — unique primary keys in ascending order. Earlier releases
 ///   wrote them in arrival order; loading sorts those.
 type StoredPosting<PK> = (u32, u64, PostingList<PK>);
+
+fn stored_posting<D: ?Sized>(bucket_id: u32, docs: &D) -> (u32, u64, &D) {
+    (bucket_id, 0, docs)
+}
 
 /// Configuration parameters for the B-tree index
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -534,186 +465,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     /// Default in-flight serialized payload budget for concurrent bucket flushes.
     pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
 
-    /// Marks a bucket as dirty and bumps its `dirty_version`.
-    ///
-    /// The `dirty_version` counter is sampled while a flush serializes the
-    /// bucket and re-checked after the commit; if it has changed, the bucket
-    /// remains dirty for the next flush.
-    fn mark_bucket_dirty(&self, bucket: &mut BucketState<FV>) {
-        // Raise the poller hint *before* the dirty bit. A reader that loads
-        // `false` has then provably run before this store, hence before the
-        // bit was set, so short-circuiting its scan is a correct answer as of
-        // that moment. Setting the bit first would leave a window in which a
-        // reader reports "clean" for a bucket that is already dirty.
-        self.dirty_hint.store(true, Ordering::Release);
-        bucket.dirty_version = bucket.dirty_version.wrapping_add(1);
-        bucket.dirty = true;
-    }
-
-    /// Returns the id of the bucket new postings currently go to, creating
-    /// its entry if a concurrent migration advanced `max_bucket_id` before
-    /// materializing the bucket (or if the index was restored by
-    /// `load_metadata` alone, whose watermark is ahead of its buckets).
-    ///
-    /// `contains_key` (shard read lock) first: every insert hits the same
-    /// current bucket id, so taking the shard write lock via `entry()` each
-    /// time would serialize concurrent inserts on this hot path.
-    fn current_bucket(&self) -> u32 {
-        let bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
-        if !self.buckets.contains_key(&bucket_id) {
-            self.buckets.entry(bucket_id).or_default();
-        }
-        bucket_id
-    }
-
-    /// Picks the bucket that a posting of `size` bytes leaving `source` moves
-    /// to: the current bucket while it has room, otherwise a new one. Opening
-    /// a new bucket for every move would scatter growing postings over
-    /// thousands of tiny objects.
-    ///
-    /// Call without holding a bucket lock. Concurrent writers may pick the
-    /// same bucket and overshoot its soft limit slightly.
-    fn migration_target(&self, source: u32, size: usize) -> u32 {
-        let current = self.current_bucket();
-        let has_room = current != source
-            && self.buckets.get(&current).is_some_and(|bucket| {
-                bucket.fields.is_empty()
-                    || bucket.size.saturating_add(size) < self.config.bucket_overload_size
-            });
-        if has_room {
-            current
-        } else {
-            self.max_bucket_id.fetch_add(1, Ordering::Relaxed) + 1
-        }
-    }
-
-    /// Lists `field_value`, whose posting already points at `bucket_id`, in
-    /// that bucket, creating the bucket if needed.
-    fn register_in_bucket(&self, bucket_id: u32, size: usize, field_value: SharedKey<FV>) {
-        let mut bucket = self.buckets.entry(bucket_id).or_default();
-        bucket.size = bucket.size.saturating_add(size);
-        self.mark_bucket_dirty(&mut bucket);
-        bucket.fields.insert(field_value);
-    }
-
-    /// Whether `field_value`'s posting, already listed by `bucket`, may keep
-    /// growing where it is.
-    ///
-    /// A posting that fills a bucket on its own stays put: migrating it would
-    /// only land it alone in a fresh bucket that is just as full, leaving an
-    /// empty bucket behind on every append. One that shares its bucket does
-    /// move out once the bucket is over the soft limit, so a hot posting ends
-    /// up isolated instead of dragging its neighbours into every rewrite.
-    ///
-    /// `insert` and `insert_array` must agree here — they diverged before,
-    /// and `insert_array` never migrating an existing posting is exactly the
-    /// bug this rule replaced.
-    fn member_posting_stays(&self, bucket: &BucketState<FV>, additional_size: usize) -> bool {
-        bucket.size.saturating_add(additional_size) < self.config.bucket_overload_size
-            || bucket.fields.len() == 1
-    }
-
-    /// Detaches `field_value` from the bucket that owned `previous`, a
-    /// posting superseded while loading (a newer copy lives in bucket
-    /// `current_bucket_id`, or the key was tombstoned). The old bucket's
-    /// size estimate is corrected and it is marked dirty so its stale
-    /// on-disk copy is rewritten by the next flush.
-    fn detach_superseded_posting(
-        &self,
-        field_value: &FV,
-        previous: &Posting<PK>,
-        current_bucket_id: u32,
-    ) {
-        let previous_bucket_id = previous.bucket_id;
-        if previous_bucket_id != current_bucket_id
-            && let Some(mut previous_bucket) = self.buckets.get_mut(&previous_bucket_id)
-            && previous_bucket.fields.remove(field_value)
-        {
-            let previous_size = posting_entry_size(field_value, previous);
-            previous_bucket.size = previous_bucket.size.saturating_sub(previous_size);
-            self.mark_bucket_dirty(&mut previous_bucket);
-        }
-    }
-
-    fn serialize_bucket_snapshot(
-        &self,
-        bucket_id: u32,
-    ) -> Result<Option<BucketPersistenceSnapshot>, BTreeError> {
-        let Some(bucket) = self.buckets.get(&bucket_id) else {
-            return Ok(None);
-        };
-        if !bucket.dirty {
-            return Ok(None);
-        }
-
-        let dirty_version = bucket.dirty_version;
-        let mut data = Vec::with_capacity(bucket.size.clamp(256, 1024 * 1024));
-        cbor2::to_vec_into(
-            &BucketView {
-                index: self,
-                id: bucket_id,
-                fields: &bucket.fields,
-            },
-            &mut data,
-        )
-        .map_err(|err| self.serialization_error(err))?;
-        drop(bucket);
-
-        Ok(Some(BucketPersistenceSnapshot {
-            bucket_id,
-            dirty_version,
-            data,
-        }))
-    }
-
-    /// Captures only dirty bucket identities; payloads are encoded one at a time.
-    fn dirty_bucket_ids(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = self
-            .buckets
-            .iter()
-            .filter_map(|bucket| bucket.dirty.then_some(*bucket.key()))
-            .collect();
-        ids.sort_unstable();
-        ids
-    }
-
-    fn mark_bucket_snapshot_saved(&self, bucket_id: u32, dirty_version: u64) {
-        if let Some(mut bucket) = self.buckets.get_mut(&bucket_id)
-            && bucket.dirty
-            && bucket.dirty_version == dirty_version
-        {
-            bucket.dirty = false;
-        }
-    }
-
-    fn remove_btree_key_if_posting_absent(&self, field_value: &FV) {
-        self.remove_btree_keys_if_postings_absent(std::slice::from_ref(field_value));
-    }
-
-    /// Drops each key in `field_values` from the ordered set, under a single
-    /// btree write lock.
-    ///
-    /// The posting is re-checked *inside* that lock: a concurrent `insert`
-    /// may have re-created the entry after the caller emptied it, and
-    /// removing the key anyway would leave a posting no range query can
-    /// reach.
-    fn remove_btree_keys_if_postings_absent<'a, I>(&self, field_values: I)
-    where
-        FV: 'a,
-        I: IntoIterator<Item = &'a FV>,
-    {
-        let mut field_values = field_values.into_iter().peekable();
-        if field_values.peek().is_none() {
-            return;
-        }
-        let mut btree = self.btree.write();
-        for field_value in field_values {
-            if !self.postings.contains_key(field_value) {
-                btree.remove(field_value);
-            }
-        }
-    }
-
     /// Creates a new empty B-tree index with the given configuration
     ///
     /// # Arguments
@@ -734,19 +485,16 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         BTreeIndex {
             name: name.clone(),
             config: config.clone(),
-            postings: DashMap::new(),
-            buckets: DashMap::from_iter(vec![(0, BucketState::default())]),
+            postings: DashSet::default(),
             btree: RwLock::new(BTreeSet::new()),
+            writer: Mutex::new(Writer::new(0)),
             metadata: RwLock::new(BTreeMetadata {
                 name,
                 config,
                 stats,
                 buckets: BTreeMap::new(),
             }),
-            max_bucket_id: AtomicU32::new(0),
             last_saved_version: AtomicU64::new(0),
-            mutation_gate: RwLock::new(()),
-            dirty_hint: AtomicBool::new(false),
             load_state: LoadState::Ready,
             legacy_format: false,
         }
@@ -806,7 +554,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     pub fn metadata(&self) -> BTreeMetadata {
         let mut metadata = self.metadata.read().clone();
         metadata.stats.num_elements = self.postings.len() as u64;
-        metadata.stats.max_bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
         metadata
     }
 
@@ -814,7 +561,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     pub fn stats(&self) -> BTreeStats {
         let mut stats = { self.metadata.read().stats.clone() };
         stats.num_elements = self.postings.len() as u64;
-        stats.max_bucket_id = self.max_bucket_id.load(Ordering::Relaxed);
         stats
     }
 
@@ -859,22 +605,20 @@ impl<PK: BTreeKey> BTreeIndex<PK, String> {
         // 以 prefix 开头的键在 BTreeSet 中是连续区段，因此这种写法是完备的；
         // 而旧实现构造 "prefix + char::MAX" 作为闭区间上界，会漏掉
         // "prefix + char::MAX + 任意后缀" 这类键。空前缀自然退化为全量遍历。
-        for k in self
+        for entry in self
             .btree
             .read()
             .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
         {
-            if !k.starts_with(prefix) {
+            if !entry.key.starts_with(prefix) {
                 break;
             }
-            if let Some(posting) = self.postings.get(k) {
-                let (con, rt) = f(k.as_str(), &posting.docs);
-                if let Some(r) = rt {
-                    results.push(r);
-                }
-                if !con {
-                    break;
-                }
+            let (con, rt) = f(&entry.key, &entry.docs.read());
+            if let Some(r) = rt {
+                results.push(r);
+            }
+            if !con {
+                break;
             }
         }
 

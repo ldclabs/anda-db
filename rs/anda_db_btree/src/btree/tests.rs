@@ -18,7 +18,7 @@ fn serialize_legacy_metadata<S: serde::Serializer>(
 use super::*;
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Barrier;
 
@@ -117,18 +117,23 @@ fn create_populated_index() -> BTreeIndex<u64, String> {
 }
 
 fn encode_bucket(index: &BTreeIndex<u64, String>, bucket_id: u32) -> Vec<u8> {
-    let bucket = index.buckets.get(&bucket_id).unwrap();
-    let mut buf = Vec::new();
-    cbor2::to_writer(
-        &BucketView {
-            index,
-            id: bucket_id,
-            fields: &bucket.fields,
-        },
-        &mut buf,
-    )
-    .unwrap();
-    buf
+    index.with_bucket(bucket_id, |bucket| {
+        cbor2::to_vec(&BucketView(&bucket.entries)).unwrap()
+    })
+}
+
+impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
+    fn owner(&self, key: &FV) -> u32 {
+        self.postings.get(key).expect("indexed key").bucket_id()
+    }
+
+    fn with_bucket<R>(&self, id: u32, f: impl FnOnce(&mut Bucket<PK, FV>) -> R) -> R {
+        f(self.writer.lock().buckets.get_mut(&id).expect("bucket"))
+    }
+
+    fn bucket_count(&self) -> usize {
+        self.writer.lock().buckets.len()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -203,36 +208,32 @@ fn install_capture_logger() {
 
 /// Every live posting must be listed by exactly the bucket it points at
 /// (stale listings of removed postings are tolerated drift).
+/// Every entry is reachable from the hash map, the ordered set and exactly
+/// one bucket, which is the one it points at.
 fn assert_bucket_ownership<PK, FV>(index: &BTreeIndex<PK, FV>)
 where
     PK: BTreeKey,
     FV: BTreeKey,
 {
-    for entry in index.postings.iter() {
-        let bucket_id = entry.value().bucket_id;
-        let bucket = index
-            .buckets
-            .get(&bucket_id)
-            .unwrap_or_else(|| panic!("{:?} points at missing bucket {bucket_id}", entry.key()));
-        assert!(
-            bucket.fields.contains(entry.key()),
-            "bucket {bucket_id} does not list {:?}",
-            entry.key()
-        );
-    }
-    for bucket in index.buckets.iter() {
-        for fv in bucket.fields.iter() {
-            if let Some(posting) = index.postings.get(fv) {
-                assert_eq!(
-                    posting.bucket_id,
-                    *bucket.key(),
-                    "{fv:?} listed by bucket {} but owned by bucket {}",
-                    bucket.key(),
-                    posting.bucket_id
-                );
+    let btree = index.btree.read();
+    assert_eq!(btree.len(), index.postings.len());
+    let writer = index.writer.lock();
+    let mut listed = 0;
+    for (id, bucket) in &writer.buckets {
+        assert!(*id <= writer.current);
+        for entry in &bucket.entries {
+            assert_eq!(entry.bucket_id(), *id, "{:?}", entry.key);
+            assert!(!entry.docs.read().is_empty());
+            for found in [
+                index.postings.get(&entry.key).unwrap().key().clone(),
+                btree.get(entry).unwrap().clone(),
+            ] {
+                assert!(std::ptr::eq(&*found, &**entry), "{:?}", entry.key);
             }
         }
+        listed += bucket.entries.len();
     }
+    assert_eq!(listed, btree.len());
 }
 
 #[test]
@@ -1031,10 +1032,7 @@ async fn test_flush_commits_manifest_even_if_metadata_version_unchanged() {
     assert!(!index.has_dirty_buckets());
 
     // Simulate a load-time repair: dirty bucket, no version bump.
-    {
-        let mut bucket = index.buckets.get_mut(&0).expect("bucket 0 exists");
-        index.mark_bucket_dirty(&mut bucket);
-    }
+    index.with_bucket(0, |bucket| bucket.mark_dirty());
     assert!(!index.has_pending_metadata_flush());
     assert!(index.has_dirty_buckets());
 
@@ -1150,7 +1148,7 @@ async fn test_legacy_load_reconciles_stale_source_bucket_duplicate() {
         doc_id += 1;
     }
     let apple = "apple".to_string();
-    let migrated_bucket_id = index.postings.get(&apple).unwrap().bucket_id;
+    let migrated_bucket_id = index.owner(&apple);
     assert!(
         migrated_bucket_id > 0,
         "apple should migrate out of bucket 0"
@@ -1195,7 +1193,7 @@ async fn test_legacy_load_reconciles_stale_source_bucket_duplicate() {
         "stale source bucket needs repair"
     );
     assert_eq!(
-        loaded.postings.get(&apple).unwrap().bucket_id,
+        loaded.owner(&apple),
         migrated_bucket_id,
         "the higher-numbered legacy bucket must win"
     );
@@ -1207,10 +1205,7 @@ async fn test_legacy_load_reconciles_stale_source_bucket_duplicate() {
     assert!(outcome.saved);
 
     let reloaded: BTreeIndex<u64, String> = load_from(&repaired).await;
-    assert_eq!(
-        reloaded.postings.get(&apple).unwrap().bucket_id,
-        migrated_bucket_id
-    );
+    assert_eq!(reloaded.owner(&apple), migrated_bucket_id);
     assert!(!reloaded.has_dirty_buckets());
 }
 
@@ -1574,12 +1569,15 @@ async fn test_insert_hot_posting_grows_in_place_after_isolation() {
     // The hot posting left the shared bucket exactly once, then grew in
     // place.
     assert_eq!(index.stats().max_bucket_id, 1);
-    assert_eq!(index.buckets.len(), 2);
-    let hot_bucket = index.postings.get(&"hot".to_string()).unwrap().bucket_id;
-    let cold_bucket = index.postings.get(&"cold".to_string()).unwrap().bucket_id;
+    assert_eq!(index.bucket_count(), 2);
+    let hot_bucket = index.owner(&"hot".to_string());
+    let cold_bucket = index.owner(&"cold".to_string());
     assert_ne!(hot_bucket, cold_bucket);
-    assert_eq!(index.buckets.get(&hot_bucket).unwrap().fields.len(), 1);
-    assert!(index.buckets.get(&cold_bucket).unwrap().size < 64);
+    assert_eq!(
+        index.with_bucket(hot_bucket, |bucket| bucket.entries.len()),
+        1
+    );
+    assert!(index.with_bucket(cold_bucket, |bucket| bucket.size) < 64);
     assert_bucket_ownership(&index);
 
     let mut store = MemStore::default();
@@ -1622,15 +1620,18 @@ async fn test_insert_array_isolates_hot_posting_from_shared_bucket() {
     }
 
     assert_eq!(index.stats().max_bucket_id, 1);
-    let hot_bucket = index.postings.get(&"hot".to_string()).unwrap().bucket_id;
-    let cold_bucket = index.postings.get(&"cold".to_string()).unwrap().bucket_id;
+    let hot_bucket = index.owner(&"hot".to_string());
+    let cold_bucket = index.owner(&"cold".to_string());
     assert_ne!(
         hot_bucket, cold_bucket,
         "the hot posting must leave the shared bucket"
     );
-    assert_eq!(index.buckets.get(&hot_bucket).unwrap().fields.len(), 1);
+    assert_eq!(
+        index.with_bucket(hot_bucket, |bucket| bucket.entries.len()),
+        1
+    );
     // The cold bucket reclaimed the migrated posting's size.
-    assert!(index.buckets.get(&cold_bucket).unwrap().size < 64);
+    assert!(index.with_bucket(cold_bucket, |bucket| bucket.size) < 64);
     assert_bucket_ownership(&index);
 
     let mut store = MemStore::default();
@@ -1816,7 +1817,7 @@ fn test_compact_buckets_splits_oversized_single_bucket() {
     for i in 0..30u64 {
         index.insert(i, format!("value_{i:03}"), now_ms()).unwrap();
     }
-    assert_eq!(index.buckets.len(), 1);
+    assert_eq!(index.bucket_count(), 1);
 
     // A single bucket within its limit is left alone.
     assert_eq!(index.compact_buckets(), (1, 1));
@@ -1828,15 +1829,14 @@ fn test_compact_buckets_splits_oversized_single_bucket() {
     let (old, new) = index.compact_buckets();
     assert_eq!(old, 1);
     assert!(new > 1, "oversized bucket should be split, got {new}");
-    assert_eq!(index.buckets.len(), new);
+    assert_eq!(index.bucket_count(), new);
     assert_eq!(index.stats().max_bucket_id as usize, new - 1);
-    for bucket in index.buckets.iter() {
+    for (id, bucket) in &index.writer.lock().buckets {
         assert!(
-            bucket.size < 64 || bucket.fields.len() == 1,
-            "bucket {} has size {} with {} postings",
-            bucket.key(),
+            bucket.size < 64 || bucket.entries.len() == 1,
+            "bucket {id} has size {} with {} postings",
             bucket.size,
-            bucket.fields.len()
+            bucket.entries.len()
         );
         assert!(bucket.dirty, "every rebuilt bucket is dirty");
     }
@@ -1850,15 +1850,14 @@ fn test_compact_buckets_splits_oversized_single_bucket() {
         single.insert(i, "hot".to_string(), now_ms()).unwrap();
     }
     single.config.bucket_overload_size = 64;
-    assert!(single.buckets.get(&0).unwrap().size > 64);
+    assert!(single.with_bucket(0, |bucket| bucket.size) > 64);
     assert_eq!(single.compact_buckets(), (1, 1));
 }
 
 #[tokio::test]
-async fn test_has_dirty_buckets_hint_tracks_flushes() {
+async fn test_has_dirty_buckets_tracks_flushes() {
     let index = create_test_index();
     assert!(!index.has_dirty_buckets());
-    assert!(!index.dirty_hint.load(Ordering::Acquire));
 
     index.insert(1, "a".to_string(), now_ms()).unwrap();
     assert!(index.has_dirty_buckets());
@@ -1866,10 +1865,6 @@ async fn test_has_dirty_buckets_hint_tracks_flushes() {
     let mut store = MemStore::default();
     flush_to(&index, &mut store, 1).await;
     assert!(!index.has_dirty_buckets());
-    assert!(
-        !index.dirty_hint.load(Ordering::Acquire),
-        "a flush that leaves nothing dirty lowers the hint"
-    );
 
     assert!(index.remove(1, "a".to_string(), now_ms()));
     assert!(index.has_dirty_buckets());
@@ -2594,7 +2589,7 @@ fn test_insert_array_grows_bucket_size_for_existing_postings() {
             now_ms(),
         )
         .unwrap();
-    let initial_size = index.buckets.get(&0).unwrap().size;
+    let initial_size = index.with_bucket(0, |bucket| bucket.size);
     assert!(initial_size > 0);
 
     // Add many additional doc_ids to all three EXISTING postings via insert_array.
@@ -2608,7 +2603,7 @@ fn test_insert_array_grows_bucket_size_for_existing_postings() {
             .unwrap();
     }
 
-    let grown_size = index.buckets.get(&0).unwrap().size;
+    let grown_size = index.with_bucket(0, |bucket| bucket.size);
     // Bucket size must reflect the new doc_ids, not stay flat.
     assert!(
         grown_size > initial_size,
@@ -2634,32 +2629,31 @@ fn test_insert_migration_subtracts_previous_posting_size_from_source_bucket() {
     }
 
     let moving_key = "moving".to_string();
-    let previous_posting_size = {
-        let posting = index.postings.get(&moving_key).unwrap();
-        posting_entry_size(&moving_key, &*posting)
-    };
-
-    let forced_source_size = {
-        let mut bucket = index.buckets.get_mut(&0).unwrap();
-        bucket.size = index.config.bucket_overload_size - 1;
-        bucket.size
-    };
+    let entry_size_of = |key| entry_size(index.postings.get(key).unwrap().key());
+    let previous_posting_size = entry_size_of(&moving_key);
+    let forced_source_size = index.config.bucket_overload_size - 1;
+    index.with_bucket(0, |bucket| bucket.size = forced_source_size);
 
     index.insert(24, moving_key.clone(), now_ms()).unwrap();
 
-    let moved_posting = index.postings.get(&moving_key).unwrap();
     assert_ne!(
-        moved_posting.bucket_id, 0,
+        index.owner(&moving_key),
+        0,
         "posting should migrate to a new bucket"
     );
-
-    let source_bucket = index.buckets.get(&0).unwrap();
+    assert_bucket_ownership(&index);
+    // The 24th id also widens the array header by the one byte that the
+    // source bucket never counted.
     assert_eq!(
-        source_bucket.size,
-        forced_source_size.saturating_sub(previous_posting_size),
+        index.with_bucket(0, |bucket| bucket.size),
+        forced_source_size - previous_posting_size - 1,
         "source bucket must reclaim the migrated posting's pre-insert size"
     );
-    assert!(!source_bucket.fields.contains(&moving_key));
+    let destination = index.owner(&moving_key);
+    assert_eq!(
+        index.with_bucket(destination, |bucket| bucket.size),
+        entry_size_of(&moving_key)
+    );
 }
 
 #[tokio::test]
@@ -2864,13 +2858,15 @@ async fn test_load_buckets_reconciles_duplicate_postings_from_newer_bucket() {
         loaded.query_with(&"same".to_string(), |ids| Some(ids.clone())),
         Some(vec![2])
     );
-    assert_eq!(loaded.postings.get("same").unwrap().bucket_id, 1);
-    let old_bucket = loaded.buckets.get(&0).unwrap();
-    assert!(
-        old_bucket.dirty,
-        "stale source bucket should be marked dirty"
-    );
-    assert!(!old_bucket.fields.contains("same"));
+    assert_eq!(loaded.owner(&"same".to_string()), 1);
+    loaded.with_bucket(0, |old_bucket| {
+        assert!(
+            old_bucket.dirty,
+            "stale source bucket should be marked dirty"
+        );
+        assert!(old_bucket.entries.is_empty());
+    });
+    assert_bucket_ownership(&loaded);
     assert!(loaded.has_dirty_buckets());
 }
 
@@ -2919,12 +2915,15 @@ async fn test_flush_error_and_noop_paths() {
 fn test_compact_buckets_repairs_empty_multi_bucket_index() {
     let index: BTreeIndex<u64, String> =
         BTreeIndex::new("empty_compact".to_string(), Some(BTreeConfig::default()));
-    index.buckets.insert(1, BucketState::default());
-    index.max_bucket_id.store(1, Ordering::Relaxed);
+    {
+        let mut writer = index.writer.lock();
+        writer.current = 1;
+        writer.bucket(1);
+    }
     assert_eq!(index.compact_buckets(), (2, 1));
     assert_eq!(index.stats().max_bucket_id, 0);
     assert!(index.has_dirty_buckets());
-    assert_eq!(index.buckets.get(&0).unwrap().dirty_version, 1);
+    assert_bucket_ownership(&index);
 }
 
 #[test]
@@ -3048,10 +3047,8 @@ fn test_chaos_concurrent_insert_remove_no_phantom_btree_keys() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_chaos_unique_insert_array_keeps_bookkeeping_consistent() {
-    // Regression test: when a unique-index insert_array hits a concurrent
-    // uniqueness conflict mid-loop, the values inserted before the conflict
-    // must keep consistent bookkeeping (btree keys + bucket tracking) so
-    // they survive flush + reload.
+    // Two documents claim the same unique values at once. One call gets all
+    // of them and the other none, and the result survives flush + reload.
     for _ in 0..10 {
         let index = Arc::new(BTreeIndex::<u64, String>::new(
             "unique_chaos".to_string(),
@@ -3069,22 +3066,20 @@ async fn test_chaos_unique_insert_array_keeps_bookkeeping_consistent() {
             let b = barrier.clone();
             handles.push(tokio::spawn(async move {
                 b.wait().await;
-                // One of the two calls may fail with AlreadyExists; the
-                // applied prefix must still be consistent.
-                let _ = index.insert_array(doc_id, keys, now_ms());
+                index.insert_array(doc_id, keys, now_ms()).ok()
             }));
         }
-        futures::future::try_join_all(handles).await.unwrap();
+        let mut inserted = futures::future::try_join_all(handles).await.unwrap();
+        inserted.sort();
+        assert_eq!(inserted, [None, Some(50)]);
 
         let btree_keys = index.keys(None, None);
-        for key in &btree_keys {
-            assert!(index.postings.contains_key(key));
+        assert_eq!(btree_keys, keys);
+        let owner = index.query_with(&keys[0], |ids| Some(ids.clone()));
+        for key in &keys {
+            assert_eq!(index.query_with(key, |ids| Some(ids.clone())), owner);
         }
-        assert_eq!(
-            btree_keys.len(),
-            index.postings.len(),
-            "every applied posting must have a btree key"
-        );
+        assert_bucket_ownership(&index);
 
         let mut store = MemStore::default();
         flush_to(&index, &mut store, now_ms()).await;
@@ -3262,115 +3257,14 @@ async fn test_load_buckets_empty_posting_tombstones_stale_lower_bucket_copy() {
         loaded.query_with(&"same".to_string(), |ids| Some(ids.clone())),
         None
     );
-    let stale_bucket = loaded.buckets.get(&0).unwrap();
-    assert!(
-        stale_bucket.dirty,
-        "stale lower bucket must be marked dirty"
-    );
-    assert!(!stale_bucket.fields.contains("same"));
-    drop(stale_bucket);
+    loaded.with_bucket(0, |stale_bucket| {
+        assert!(
+            stale_bucket.dirty,
+            "stale lower bucket must be marked dirty"
+        );
+        assert!(stale_bucket.entries.is_empty());
+    });
     assert!(loaded.has_dirty_buckets());
-}
-
-#[tokio::test]
-async fn test_flush_filters_transiently_empty_posting() {
-    // A posting that is empty at serialization time (e.g. loaded legacy
-    // data mid-repair) must not be persisted: an empty posting on disk
-    // would resurrect as a ghost key.
-    let index = create_test_index();
-    index.insert(1, "a".to_string(), now_ms()).unwrap();
-    index.insert(2, "b".to_string(), now_ms()).unwrap();
-    {
-        let mut posting = index.postings.get_mut(&"a".to_string()).unwrap();
-        posting.docs.remove(&1);
-    }
-
-    let mut written: HashMap<u32, Vec<u8>> = Default::default();
-    {
-        let written = &mut written;
-        index
-            .flush(Vec::new(), now_ms(), |object, data| {
-                written.insert(object.bucket_id, data);
-                std::future::ready(Ok(()))
-            })
-            .await
-            .unwrap();
-    }
-
-    let bucket: BucketOwned<u64, String> =
-        cbor2::from_reader(&written.get(&0).unwrap()[..]).unwrap();
-    assert!(
-        !bucket.postings.contains_key("a"),
-        "transiently empty posting must not be persisted"
-    );
-    assert!(bucket.postings.contains_key("b"));
-}
-
-/// A posting owned by bucket N must be written **only** into bucket N's
-/// object, even while a higher-numbered bucket still lists its field value
-/// (a leftover of a migration or of compaction). Persisting it into both
-/// makes the stale copy win on reload — `load_buckets` forces
-/// `posting.bucket_id = i` walking buckets in ascending id order — which
-/// resurrects the doc set that was current when the non-owning bucket was
-/// last written and drops everything appended to the posting since.
-#[tokio::test]
-async fn test_flush_skips_posting_listed_by_a_non_owning_bucket() {
-    let index = create_test_index();
-    let mut store = MemStore::default();
-    let apple = "apple".to_string();
-    let banana = "banana".to_string();
-
-    // Bucket 0 owns "apple", bucket 1 owns "banana".
-    index.insert(1, apple.clone(), now_ms()).unwrap();
-    index.max_bucket_id.store(1, Ordering::Relaxed);
-    index.insert(10, banana.clone(), now_ms()).unwrap();
-    assert_eq!(index.postings.get(&apple).unwrap().bucket_id, 0);
-    assert_eq!(index.postings.get(&banana).unwrap().bucket_id, 1);
-
-    // Corrupt the packing metadata the way an interrupted migration can:
-    // bucket 1 also lists "apple", whose posting bucket 0 owns.
-    index
-        .buckets
-        .get_mut(&1)
-        .unwrap()
-        .fields
-        .insert(SharedKey::new(apple.clone()));
-
-    flush_to(&index, &mut store, now_ms()).await;
-    assert!(!index.has_dirty_buckets());
-
-    // Appending to the posting dirties its owner only, so the stale
-    // bucket 1 object stays pinned at the generation committed above.
-    index.insert(2, apple.clone(), now_ms()).unwrap();
-    assert!(index.buckets.get(&0).unwrap().dirty, "owner must be dirty");
-    assert!(
-        !index.buckets.get(&1).unwrap().dirty,
-        "the non-owning bucket must not be rewritten"
-    );
-    flush_to(&index, &mut store, now_ms()).await;
-
-    // The non-owning bucket's object must not carry the foreign posting.
-    let generation = *index.metadata().buckets.get(&1).unwrap();
-    let bucket1: BucketOwned<u64, String> = cbor2::from_reader(
-        &store.buckets[&BucketObject {
-            bucket_id: 1,
-            generation,
-        }][..],
-    )
-    .unwrap();
-    assert!(
-        !bucket1.postings.contains_key(&apple),
-        "a bucket must never persist a posting owned by another bucket"
-    );
-    assert!(bucket1.postings.contains_key(&banana));
-
-    let loaded: BTreeIndex<u64, String> = load_from(&store).await;
-    assert_eq!(
-        loaded.query_with(&apple, |ids| Some(ids.clone())),
-        Some(vec![1, 2]),
-        "the stale copy in the higher-numbered bucket must not win on load"
-    );
-    assert_eq!(loaded.postings.get(&apple).unwrap().bucket_id, 0);
 }
 
 #[test]
@@ -3391,40 +3285,19 @@ fn test_compact_buckets_restores_ownership_invariants() {
         new_count - 1,
         "max_bucket_id must match the compacted bucket range"
     );
-    assert_eq!(index.buckets.len(), new_count);
+    assert_eq!(index.bucket_count(), new_count);
 
-    // Every bucket's tracked field values point back at that bucket, and
-    // every posting is tracked by exactly one bucket.
-    let mut tracked = 0usize;
-    for bucket in index.buckets.iter() {
-        let id = *bucket.key();
-        assert!(
-            (id as usize) < new_count,
-            "bucket id beyond compacted range"
-        );
+    assert_bucket_ownership(&index);
+    for bucket in index.writer.lock().buckets.values() {
         assert!(
             bucket.dirty,
             "compacted buckets must be dirty for persistence"
         );
-        for fv in bucket.fields.iter() {
-            let posting = index
-                .postings
-                .get(fv)
-                .expect("bucket must track only live postings");
-            assert_eq!(posting.bucket_id, id, "posting bucket id must match owner");
-        }
-        tracked += bucket.fields.len();
     }
-    assert_eq!(
-        tracked,
-        index.postings.len(),
-        "every posting must be tracked by exactly one bucket"
-    );
 }
 
 /// Compaction must exclude mutations, not merely be documented as
-/// requiring the caller to do so: it holds the mutation gate exclusively
-/// while every mutator holds it shared.
+/// requiring the caller to do so: both hold the writer lock.
 #[test]
 fn test_compaction_excludes_mutations() {
     let index = Arc::new(BTreeIndex::new(
@@ -3439,9 +3312,9 @@ fn test_compaction_excludes_mutations() {
             .insert(id, format!("key-{id}-{}", "x".repeat(96)), now_ms())
             .unwrap();
     }
-    assert!(index.buckets.len() > 1);
+    assert!(index.bucket_count() > 1);
 
-    let mutation_in_progress = index.mutation_gate.read();
+    let mutation_in_progress = index.writer.lock();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let compact_index = index.clone();
@@ -3456,7 +3329,7 @@ fn test_compaction_excludes_mutations() {
         done_rx
             .recv_timeout(std::time::Duration::from_millis(50))
             .is_err(),
-        "compaction ran while a mutation held the shared gate"
+        "compaction ran while a mutation held the writer lock"
     );
     drop(mutation_in_progress);
     let (old_count, new_count) = done_rx
@@ -3609,11 +3482,8 @@ fn test_range_query_depth_cap_logs_warning() {
 
 #[test]
 fn test_concurrent_appends_to_same_posting_with_migrations() {
-    // Regression test for the removed debug_assert in
-    // previous_posting_size_after_append: two threads appending to the
-    // same field value while bucket migrations run means the popped doc
-    // id is not necessarily this thread's; that used to panic in debug
-    // builds.
+    // Two threads appending to the same field value while it migrates between
+    // buckets lose no id.
     let index = BTreeIndex::<u64, String>::new(
         "hot_fv".to_string(),
         Some(BTreeConfig {
@@ -3836,35 +3706,65 @@ fn test_insert_rejects_unserializable_values_without_mutation() {
 }
 
 #[test]
-fn test_insert_array_defers_serialization_error_and_keeps_applied_values() {
-    let index = BTreeIndex::<u64, Flaky>::new("bad_fv_array".to_string(), None);
-    let err = index
-        .insert_array(
-            1,
-            vec![Flaky(1, false), Flaky(2, true), Flaky(3, false)],
-            now_ms(),
-        )
-        .unwrap_err();
-    assert!(matches!(err, BTreeError::Serialization { .. }));
+fn test_insert_array_applies_all_values_or_none() {
+    let index = BTreeIndex::<u64, Flaky>::new(
+        "all_or_none".to_string(),
+        Some(BTreeConfig {
+            allow_duplicates: false,
+            ..Default::default()
+        }),
+    );
+    index.insert(9, Flaky(9, false), now_ms()).unwrap();
+    let before = index.stats();
 
-    // The value applied before the failure keeps consistent bookkeeping.
-    assert_eq!(index.len(), 1);
-    assert_eq!(index.keys(None, None), vec![Flaky(1, false)]);
-    assert_eq!(
-        index.query_with(&Flaky(1, false), |ids| Some(ids.clone())),
-        Some(vec![1])
+    // The last value fails, for a serialization error or a uniqueness conflict.
+    for (last, conflict) in [(Flaky(3, true), false), (Flaky(9, false), true)] {
+        let err = index
+            .insert_array(1, vec![Flaky(1, false), Flaky(2, false), last], now_ms())
+            .unwrap_err();
+        assert_eq!(matches!(err, BTreeError::AlreadyExists { .. }), conflict);
+        assert_eq!(matches!(err, BTreeError::Serialization { .. }), !conflict);
+        assert_eq!(index.keys(None, None), vec![Flaky(9, false)]);
+        assert_eq!(index.stats(), before);
+        assert_bucket_ownership(&index);
+    }
+
+    let values = vec![Flaky(1, false), Flaky(2, false), Flaky(1, false)];
+    assert_eq!(index.insert_array(1, values, now_ms()).unwrap(), 2);
+    assert_eq!(index.len(), 3);
+}
+
+#[tokio::test]
+async fn purge_ids_drops_documents_without_knowing_their_values() {
+    let index = BTreeIndex::<u64, u64>::new(
+        "purge_ids".into(),
+        Some(BTreeConfig {
+            bucket_overload_size: 256,
+            allow_duplicates: true,
+        }),
     );
-    // The failing value and the values after it were not applied.
-    assert!(
-        index
-            .query_with(&Flaky(2, true), |ids| Some(ids.clone()))
-            .is_none()
-    );
-    assert!(
-        index
-            .query_with(&Flaky(3, false), |ids| Some(ids.clone()))
-            .is_none()
-    );
+    for id in 0..300u64 {
+        index.insert_array(id, vec![7, 1_000 + id], 1).unwrap();
+    }
+    let mut store = MemStore::default();
+    flush_to(&index, &mut store, 1).await;
+    assert_eq!(index.purge_ids(&BTreeSet::new(), 2), 0);
+    assert_eq!(index.purge_ids(&BTreeSet::from([999]), 2), 0);
+    assert!(!index.has_dirty_buckets());
+
+    let doc_ids: BTreeSet<u64> = (0..300).step_by(3).collect();
+    let deleted = index.stats().delete_count;
+    assert_eq!(index.purge_ids(&doc_ids, 2), 200);
+    assert_eq!(index.stats().delete_count, deleted + 200);
+    assert_bucket_ownership(&index);
+    let kept: Vec<u64> = (0..300).filter(|id| id % 3 != 0).collect();
+    flush_to(&index, &mut store, 3).await;
+    let reloaded: BTreeIndex<u64, u64> = load_from(&store).await;
+    for index in [&index, &reloaded] {
+        assert_eq!(**index.ordered_ids(&7).unwrap(), kept);
+        assert_eq!(index.len(), 201);
+        assert_eq!(index.keys(Some(7), Some(2)), [1_001, 1_002]);
+    }
 }
 
 #[tokio::test]
@@ -3932,8 +3832,8 @@ async fn flush_drops_emptied_buckets_from_the_manifest() {
     }
     let mut store = MemStore::default();
     flush_to(&index, &mut store, 1).await;
-    let before = index.metadata().buckets.len();
-    assert!(before > 4, "fixture needs several buckets, got {before}");
+    let before = index.metadata().buckets;
+    assert!(before.len() > 4, "fixture needs several buckets");
 
     // Retire the oldest keys: the buckets that held them empty out entirely.
     for i in 0..190u64 {
@@ -3941,11 +3841,15 @@ async fn flush_drops_emptied_buckets_from_the_manifest() {
     }
     let outcome = flush_to(&index, &mut store, 2).await;
     let manifest = index.metadata().buckets;
-    assert!(manifest.len() < before);
+    assert!(manifest.len() < before.len());
+    let untouched = before
+        .iter()
+        .filter(|(id, generation)| manifest.get(id) == Some(generation))
+        .count();
     assert_eq!(
         outcome.obsolete.len(),
-        before,
-        "every old object was replaced or retired"
+        before.len() - untouched,
+        "every other old object was replaced or retired"
     );
     assert_eq!(
         store.buckets.len(),
@@ -3993,7 +3897,7 @@ async fn empty_bucket_objects_left_by_older_releases_are_retired() {
     // Older releases rewrote an emptied bucket as an empty payload and kept
     // referencing it from the manifest.
     let object = *store.buckets.keys().find(|o| o.bucket_id == 0).unwrap();
-    let emptied = index.buckets.get(&0).unwrap().fields.len();
+    let emptied = index.with_bucket(0, |bucket| bucket.entries.len());
     let mut empty = Vec::new();
     cbor2::to_writer(
         &BucketOwned::<u64, u64> {
@@ -4061,19 +3965,18 @@ async fn failed_bucket_load_keeps_loaded_postings_range_queryable() {
 
 #[test]
 fn postings_do_not_keep_the_legacy_update_counter() {
-    // Bucket id plus alignment padding, then the id list: no counter field.
-    assert_eq!(
-        std::mem::size_of::<Posting<u64>>(),
-        8 + std::mem::size_of::<PostingList<u64>>()
-    );
     // Older releases persisted a real counter; it is ignored on load and
     // written back as a constant, keeping the triple decodable by them.
-    let stored: StoredPosting<u64> = (7, 42, PostingList::from(vec![1, 2]));
-    let posting = Posting::from(stored);
-    let mut bytes = Vec::new();
-    cbor2::to_writer(&posting, &mut bytes).unwrap();
-    let decoded: (u32, u64, Vec<u64>) = cbor2::from_reader(&bytes[..]).unwrap();
-    assert_eq!(decoded, (7, 0, vec![1, 2]));
+    let bytes = cbor2::to_vec(&(7u32, 42u64, vec![1u64, 2])).unwrap();
+    let (_, _, docs): StoredPosting<u64> = cbor2::from_slice(&bytes).unwrap();
+    let mut writer = Writer::new(7);
+    writer.attach(7, EntryRef::new("k".to_string(), 7, docs), 1);
+    let bytes = cbor2::to_vec(&BucketView(&writer.bucket(7).entries)).unwrap();
+    let bucket: cbor2::Value = cbor2::from_slice(&bytes).unwrap();
+    assert_eq!(
+        bucket,
+        cbor2::cbor!({ "p" => { "k" => [7, 0, [1, 2]] } }).unwrap()
+    );
 }
 
 #[test]

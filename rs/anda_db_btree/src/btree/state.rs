@@ -1,121 +1,188 @@
-//! Named runtime state. Persistence keeps the existing tuple/array wire format.
+//! In-memory state: the entries that readers and the writer share, and the
+//! bucket layout that only the writer sees.
 use super::*;
-use std::{borrow::Borrow, ops::Deref, sync::Arc};
+use std::{borrow::Borrow, cmp::Ordering as Cmp, hash::Hasher, ops::Deref, sync::Arc};
 
-/// Reference-counted key shared across `postings`, `btree`, and `buckets` so
-/// each distinct indexed field value is allocated only once in memory while
-/// borrowed `&FV` (and `&str` for `String`) lookups remain allocation-free.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct SharedKey<T>(Arc<T>);
+/// One indexed key with its posting. The hash map, the ordered key set and
+/// the key's bucket all hold the same allocation, so walking any of them
+/// reaches the posting without another lookup.
+#[derive(Debug)]
+pub(super) struct Entry<PK, FV> {
+    pub(super) key: FV,
+    /// The bucket that lists this entry; only the writer uses it.
+    bucket_id: AtomicU32,
+    /// Never empty while the entry can be reached through the index.
+    pub(super) docs: RwLock<PostingList<PK>>,
+}
 
-impl<T> SharedKey<T> {
-    #[inline]
-    pub(super) fn new(value: T) -> Self {
-        Self(Arc::new(value))
+impl<PK, FV> Entry<PK, FV> {
+    pub(super) fn bucket_id(&self) -> u32 {
+        self.bucket_id.load(Ordering::Relaxed)
     }
 }
 
-impl<T> Clone for SharedKey<T> {
-    #[inline]
+/// A shared [`Entry`] that compares and hashes like its key.
+#[derive(Debug)]
+pub(super) struct EntryRef<PK, FV>(Arc<Entry<PK, FV>>);
+
+impl<PK, FV> EntryRef<PK, FV> {
+    pub(super) fn new(key: FV, bucket_id: u32, docs: PostingList<PK>) -> Self {
+        Self(Arc::new(Entry {
+            key,
+            bucket_id: AtomicU32::new(bucket_id),
+            docs: RwLock::new(docs),
+        }))
+    }
+}
+impl<PK, FV> Clone for EntryRef<PK, FV> {
     fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(self.0.clone())
     }
 }
-
-impl<T> Deref for SharedKey<T> {
-    type Target = T;
-    #[inline]
+impl<PK, FV> Deref for EntryRef<PK, FV> {
+    type Target = Entry<PK, FV>;
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
-
-impl<T> Borrow<T> for SharedKey<T> {
-    #[inline]
-    fn borrow(&self) -> &T {
-        &self.0
+impl<PK, FV: Eq> Eq for EntryRef<PK, FV> {}
+impl<PK, FV: PartialEq> PartialEq for EntryRef<PK, FV> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
     }
 }
-
-impl Borrow<str> for SharedKey<String> {
-    #[inline]
+impl<PK, FV: Ord> Ord for EntryRef<PK, FV> {
+    fn cmp(&self, other: &Self) -> Cmp {
+        self.key.cmp(&other.key)
+    }
+}
+impl<PK, FV: Ord> PartialOrd for EntryRef<PK, FV> {
+    fn partial_cmp(&self, other: &Self) -> Option<Cmp> {
+        Some(self.cmp(other))
+    }
+}
+impl<PK, FV: Hash> Hash for EntryRef<PK, FV> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+impl<PK, FV> Borrow<FV> for EntryRef<PK, FV> {
+    fn borrow(&self) -> &FV {
+        &self.key
+    }
+}
+impl<PK> Borrow<str> for EntryRef<PK, String> {
     fn borrow(&self) -> &str {
-        self.0.as_str()
+        &self.key
     }
 }
 
-impl<T: Serialize> Serialize for SharedKey<T> {
-    #[inline]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
+/// The entries persisted together as one object.
 #[derive(Debug)]
-pub(super) struct BucketState<FV> {
+pub(super) struct Bucket<PK, FV> {
+    /// Estimated CBOR size in bytes, which decides when the bucket is full.
     pub(super) size: usize,
     pub(super) dirty: bool,
-    // Bucket membership has no ordering contract; queries use the global
-    // BTreeSet, and the bucket payload is serialized as a map.
-    pub(super) fields: FxHashSet<SharedKey<FV>>,
+    /// Bumped by every change. A flush clears `dirty` only if the version is
+    /// still the one it wrote.
     pub(super) dirty_version: u64,
+    // No ordering contract: queries use the ordered key set, and the bucket
+    // is serialized as a map.
+    pub(super) entries: FxHashSet<EntryRef<PK, FV>>,
 }
-impl<FV> Default for BucketState<FV> {
+
+impl<PK, FV> Default for Bucket<PK, FV> {
     fn default() -> Self {
-        Self::new(0, false, FxHashSet::default(), 0)
-    }
-}
-impl<FV> BucketState<FV> {
-    pub(super) fn new(
-        size: usize,
-        dirty: bool,
-        fields: FxHashSet<SharedKey<FV>>,
-        dirty_version: u64,
-    ) -> Self {
         Self {
-            size,
-            dirty,
-            fields,
-            dirty_version,
+            size: 0,
+            dirty: false,
+            dirty_version: 0,
+            entries: FxHashSet::default(),
         }
     }
 }
 
+impl<PK, FV: Eq + Hash> Bucket<PK, FV> {
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty_version = self.dirty_version.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    pub(super) fn grow(&mut self, size: usize) {
+        self.size = self.size.saturating_add(size);
+        self.mark_dirty();
+    }
+
+    pub(super) fn shrink(&mut self, size: usize) {
+        self.size = self.size.saturating_sub(size);
+        self.mark_dirty();
+    }
+
+    /// Whether the postings listed here may stay after the bucket has grown.
+    ///
+    /// A posting that fills a bucket on its own stays put: migrating it would
+    /// only land it alone in a fresh bucket that is just as full. One that
+    /// shares its bucket does move out once the bucket is over the soft limit,
+    /// so a hot posting ends up isolated instead of dragging its neighbours
+    /// into every rewrite.
+    pub(super) fn holds(&self, limit: usize) -> bool {
+        self.size < limit || self.entries.len() == 1
+    }
+}
+
+/// The bucket layout. Mutations, compaction and flushes lock it as a whole;
+/// queries never do.
 #[derive(Debug)]
-pub(super) struct Posting<PK> {
-    pub(super) bucket_id: u32,
-    pub(super) docs: PostingList<PK>,
+pub(super) struct Writer<PK, FV> {
+    pub(super) buckets: BTreeMap<u32, Bucket<PK, FV>>,
+    /// The highest bucket id, which new and migrated postings go to.
+    pub(super) current: u32,
 }
-impl<PK: Ord + Hash + Clone> Posting<PK> {
-    pub(super) fn new(bucket_id: u32, id: PK) -> Self {
+
+impl<PK, FV: Eq + Hash> Writer<PK, FV> {
+    pub(super) fn new(current: u32) -> Self {
         Self {
-            bucket_id,
-            docs: vec![id].into(),
+            buckets: BTreeMap::from([(0, Bucket::default())]),
+            current,
         }
     }
-}
-// The persisted triple still carries the per-posting update counter that
-// earlier releases kept but never read. It is ignored on load and written as
-// a constant, so older releases can still decode new buckets.
-impl<PK> From<StoredPosting<PK>> for Posting<PK> {
-    fn from((bucket_id, _, docs): StoredPosting<PK>) -> Self {
-        Self { bucket_id, docs }
-    }
-}
-impl<PK: Serialize> Serialize for Posting<PK> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        stored_posting(self.bucket_id, &self.docs).serialize(serializer)
-    }
-}
 
-/// The persisted `(bucket_id, legacy counter, doc_ids)` triple.
-pub(super) fn stored_posting<D: ?Sized>(bucket_id: u32, docs: &D) -> (u32, u64, &D) {
-    (bucket_id, 0, docs)
-}
+    pub(super) fn bucket(&mut self, id: u32) -> &mut Bucket<PK, FV> {
+        self.buckets.entry(id).or_default()
+    }
 
-pub(super) struct Removal<FV> {
-    pub(super) field_value: FV,
-    pub(super) bucket_id: u32,
-    pub(super) size_decrease: usize,
-    pub(super) entry_removed: bool,
+    pub(super) fn has_dirty_buckets(&self) -> bool {
+        self.buckets.values().any(|bucket| bucket.dirty)
+    }
+
+    /// Picks a bucket for a posting of `size` bytes that is new or leaves
+    /// `source`: the current bucket while it has room, otherwise a new one.
+    pub(super) fn place(&mut self, size: usize, source: Option<u32>, limit: usize) -> u32 {
+        let current = self.current;
+        let bucket = self.bucket(current);
+        let has_room = bucket.entries.is_empty() || bucket.size.saturating_add(size) < limit;
+        if source == Some(current) || !has_room {
+            self.current += 1;
+        }
+        self.current
+    }
+
+    /// Lists `entry`, a posting of `size` bytes, in bucket `id`.
+    pub(super) fn attach(&mut self, id: u32, entry: EntryRef<PK, FV>, size: usize) {
+        entry.bucket_id.store(id, Ordering::Relaxed);
+        let bucket = self.bucket(id);
+        bucket.grow(size);
+        bucket.entries.insert(entry);
+    }
+
+    /// Drops `entry`, which accounts for `size` bytes, from its bucket. The
+    /// bucket gets dirty, or its durable copy would bring the posting back.
+    pub(super) fn detach(&mut self, entry: &EntryRef<PK, FV>, size: usize) {
+        let bucket = self.bucket(entry.bucket_id());
+        bucket.entries.remove(entry);
+        bucket.shrink(size);
+        if bucket.entries.is_empty() {
+            bucket.size = 0;
+        }
+    }
 }

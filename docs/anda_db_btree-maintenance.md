@@ -2,6 +2,47 @@
 
 [中文版](anda_db_btree-maintenance.zh.md)
 
+## 2026-12-22 Follow-up
+
+Implemented against `dd42146`, without subagents or new dependencies. Bucket
+and metadata payloads keep their CBOR layout.
+
+- [x] Move a migrated posting to the current bucket while that has room. Every
+  migration used to open a bucket of its own, which scattered growing indexes
+  into thousands of small objects.
+- [x] Keep the ids of a posting in ascending order, and share long postings
+  with readers. This replaces the position map, the ordered snapshot cache and
+  the cold path in the `anda_db` query planner.
+- [x] Share one entry per key between the hash map, the ordered key set and the
+  buckets. Range scans no longer look every key up by hash.
+- [x] Serialize mutations and compaction under one writer lock that owns the
+  bucket layout. The rechecks for concurrent interleavings are gone, and
+  `insert_array` is all-or-nothing.
+- [x] Use one code path for sequential and concurrent flushes, and one for
+  both kinds of bucket loading.
+
+Not adopted: replacing the hand-written `RangeQuery` decoder with a derived one
+(it enforces budgets while decoding, and the derived one needs more than
+512 KiB of stack for deeply nested CBOR in debug builds); `foldhash` for the
+key map (slower than Fx for `u64` keys at `opt-level = "z"`).
+
+### Measurements
+
+Apple M1 Pro (10 CPUs), rustc 1.99.1. An ad hoc A/B harness (not committed)
+ran both versions twice, alternating; the table shows the better run before and
+the worse run after. The machine was busy with other builds, but the runs agreed closely.
+
+| Scenario | Before | After |
+|---|---:|---:|
+| Buckets of 20,000 keys and 400,000 documents (1 MiB limit) | 14,645 | 4 |
+| Full scan of 1M `u64` keys, O3 / z (ns per key) | 78 / 190 | 12.7 / 17 |
+| Full scan of 1M `String` keys, O3 / z (ns per key) | 218 / 375 | 31 / 58 |
+| Load 1M `u64` keys, O3 / z | 363 / 550 ms | 255 / 369 ms |
+| Load 1M `String` keys, O3 / z | 960 / 1,275 ms | 685 / 943 ms |
+| `ordered_ids` after a write, 1M ids, one deleted before (O3) | 10.7 ms | < 0.1 µs |
+| Remove an id from the middle / front of 1M ids (O3) | 0.4 / 0.3 µs | 79 / 168 µs |
+| Insert new `u64` keys, 1 / 8 threads, O3 (M ops/s) | 2.7 / 1.7 | 4.7 / 1.9 |
+
 ## 2026-09-24 Follow-up
 
 Implemented against `5a093df`, without subagents or new dependencies. Bucket

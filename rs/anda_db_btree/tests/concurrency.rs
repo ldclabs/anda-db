@@ -10,7 +10,8 @@ use std::{
 };
 
 // Pause a remover at a public operation boundary without production test hooks.
-// A single remove pauses at its second lookup; a batch pauses before key 2.
+// A single remove pauses before it takes the key out of the hash map; a batch
+// pauses after it removed key 1 and before key 2.
 struct HashPause {
     key: u64,
     remaining: usize,
@@ -89,21 +90,13 @@ fn last_id_removal_never_exposes_empty_postings_or_rejects_same_id_reinsertion()
                     index.insert(1, PausingKey(1), 3).map(usize::from)
                 }
             };
-            // The single remover may hold the ordered-key lock during cleanup.
-            // Batches have not taken it yet, so reinsert before resuming them.
-            let inserted = if batch_remove {
-                let result = reinsert();
-                resume_tx.send(()).unwrap();
-                result
-            } else {
-                resume_tx.send(()).unwrap();
-                reinsert()
-            };
+            // Mutations exclude each other, so this one waits for the remover.
+            resume_tx.send(()).unwrap();
+            let inserted = reinsert();
             remover.join().unwrap();
-            assert_eq!(
-                visible_during_cleanup, None,
-                "empty postings must be removed under the posting lock"
-            );
+            // The key is either still there or gone, never there without ids.
+            let expected = (!batch_remove).then(|| vec![1]);
+            assert_eq!(visible_during_cleanup, expected);
             assert_eq!(inserted.unwrap(), 1);
             assert_eq!(index.keys(None, None), vec![PausingKey(1)]);
             assert!(index.insert(2, PausingKey(1), 4).is_err());
@@ -195,7 +188,7 @@ fn overlapping_batches_and_last_id_removal_survive_repeated_checkpoints() {
             });
             assert_eq!(found, Some(ids), "round {round}, key {key}");
         }
-        // Exercise position-map shrink and complete posting removal after load.
+        // Remove every posting completely after load.
         for worker in 0..4u64 {
             for batch in 0..8u64 {
                 loaded.remove_array(worker * 100 + batch, (0..32).collect(), 2);

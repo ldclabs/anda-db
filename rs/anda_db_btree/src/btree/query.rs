@@ -590,16 +590,15 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     where
         F: FnOnce(&Vec<PK>) -> Option<R>,
     {
-        self.postings
-            .get(field_value)
-            .and_then(|posting| f(&posting.docs))
+        let entry = self.postings.get(field_value)?;
+        f(&entry.docs.read())
     }
 
     /// Tests an id without scanning a large posting. No index state escapes.
     pub fn contains_id(&self, field_value: &FV, id: &PK) -> bool {
         self.postings
             .get(field_value)
-            .is_some_and(|posting| posting.docs.contains(id))
+            .is_some_and(|entry| entry.docs.read().contains(id))
     }
 
     /// The ids of one posting in ascending order, as an immutable snapshot.
@@ -608,7 +607,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     pub fn ordered_ids(&self, field_value: &FV) -> Option<Arc<Vec<PK>>> {
         self.postings
             .get(field_value)
-            .map(|posting| posting.docs.snapshot())
+            .map(|entry| entry.docs.read().snapshot())
     }
 
     /// Intersects candidates with a range by probing the smaller side of each
@@ -621,28 +620,16 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // One posting is already unique: a temporary result hash set only
         // adds allocation and hashing for dense complete intersections.
         if let RangeQuery::Eq(key) = &query {
-            let Some(posting) = self.postings.get(key) else {
+            let Some(entry) = self.postings.get(key) else {
                 return Ok((Vec::new(), 0));
             };
-            return if candidates.len() < posting.docs.len() {
-                Ok((
-                    candidates
-                        .iter()
-                        .filter(|id| posting.docs.contains(id))
-                        .cloned()
-                        .collect(),
-                    candidates.len(),
-                ))
+            let docs = entry.docs.read();
+            return if candidates.len() < docs.len() {
+                let ids = candidates.iter().filter(|id| docs.contains(id));
+                Ok((ids.cloned().collect(), candidates.len()))
             } else {
-                Ok((
-                    posting
-                        .docs
-                        .iter()
-                        .filter(|id| candidates.contains(*id))
-                        .cloned()
-                        .collect(),
-                    posting.docs.len(),
-                ))
+                let ids = docs.iter().filter(|id| candidates.contains(*id));
+                Ok((ids.cloned().collect(), docs.len()))
             };
         }
         let mut found = FxHashSet::default();
@@ -809,127 +796,26 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             query.discard();
             return Err(self.generic_error(source));
         }
+        let mut visit = |entry: &Entry<PK, FV>| f(&entry.key, &entry.docs.read());
         Ok(match query {
             RangeQuery::Eq(key) => match self.postings.get(&key) {
-                Some(posting) => f(&key, &posting.docs).1,
+                Some(entry) => visit(&entry).1,
                 None => Vec::new(),
             },
-            RangeQuery::Gt(start_key) => {
-                let btree = self.btree.read();
-                self.walk_keys(
-                    btree
-                        .range::<FV, _>((Bound::Excluded(&start_key), Bound::Unbounded))
-                        .map(|k| &**k),
-                    descending,
-                    &mut f,
-                )
-            }
-            RangeQuery::Ge(start_key) => {
-                let btree = self.btree.read();
-                self.walk_keys(
-                    btree
-                        .range::<FV, _>((Bound::Included(&start_key), Bound::Unbounded))
-                        .map(|k| &**k),
-                    descending,
-                    &mut f,
-                )
-            }
-            RangeQuery::Lt(end_key) => {
-                let btree = self.btree.read();
-                self.walk_keys(
-                    btree
-                        .range::<FV, _>((Bound::Unbounded, Bound::Excluded(&end_key)))
-                        .map(|k| &**k),
-                    descending,
-                    &mut f,
-                )
-            }
-            RangeQuery::Le(end_key) => {
-                let btree = self.btree.read();
-                self.walk_keys(
-                    btree
-                        .range::<FV, _>((Bound::Unbounded, Bound::Included(&end_key)))
-                        .map(|k| &**k),
-                    descending,
-                    &mut f,
-                )
-            }
-            RangeQuery::Between(start_key, end_key) => {
-                if start_key > end_key {
-                    return Ok(Vec::new()); // empty result for invalid range
-                }
-                let btree = self.btree.read();
-                self.walk_keys(
-                    btree
-                        .range::<FV, _>((Bound::Included(&start_key), Bound::Included(&end_key)))
-                        .map(|k| &**k),
-                    descending,
-                    &mut f,
-                )
-            }
             RangeQuery::Include(mut keys) => {
                 keys.sort_unstable();
                 keys.dedup();
-                self.walk_keys(keys.iter(), descending, &mut f)
+                let entries = keys.iter().filter_map(|key| self.postings.get(key));
+                walk(entries, descending, |entry| visit(&entry))
             }
-            query @ (RangeQuery::And(_) | RangeQuery::Or(_) | RangeQuery::Not(_)) => {
-                let spans = query::compile(&query);
+            query => {
                 let btree = self.btree.read();
-                let keys = spans
+                let entries = compile(&query)
                     .into_iter()
-                    .flat_map(|bounds| btree.range::<FV, _>(bounds))
-                    .map(|k| &**k);
-                self.walk_keys(keys, descending, &mut f)
+                    .flat_map(|span| btree.range::<FV, _>(span));
+                walk(entries, descending, |entry| visit(entry))
             }
         })
-    }
-
-    /// Visits `keys` in the requested direction, feeding each key's posting
-    /// to `f` until it asks to stop.
-    ///
-    /// `descending` decides which keys a bounded scan collects, never how
-    /// they are ordered on the way out: the output always ascends by key
-    /// (a descending walk is reversed group by group), while each key's own
-    /// output stays as the callback produced it. Both directions stop as
-    /// soon as `f` says so, so either end of a range is equally cheap to
-    /// page.
-    pub(super) fn walk_keys<'a, I, F, R>(&self, keys: I, descending: bool, f: &mut F) -> Vec<R>
-    where
-        FV: 'a,
-        I: DoubleEndedIterator<Item = &'a FV>,
-        F: FnMut(&FV, &PostingList<PK>) -> (bool, Vec<R>),
-    {
-        if descending {
-            let mut groups: Vec<Vec<R>> = Vec::new();
-            for k in keys.rev() {
-                if let Some(posting) = self.postings.get(k) {
-                    let (conti, rt) = f(k, &posting.docs);
-                    if !rt.is_empty() {
-                        groups.push(rt);
-                    }
-                    if !conti {
-                        break;
-                    }
-                }
-            }
-            return groups.into_iter().rev().flatten().collect();
-        }
-
-        let mut results = Vec::new();
-        for k in keys {
-            if let Some(posting) = self.postings.get(k) {
-                let (conti, rt) = f(k, &posting.docs);
-                if results.is_empty() {
-                    results = rt;
-                } else {
-                    results.extend(rt);
-                }
-                if !conti {
-                    break;
-                }
-            }
-        }
-        results
     }
 
     /// Returns a vector of keys in the index
@@ -950,7 +836,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             .read()
             .range::<FV, _>((start, Bound::Unbounded))
             .take(limit.unwrap_or(usize::MAX))
-            .map(|k| (**k).clone())
+            .map(|entry| entry.key.clone())
             .collect()
     }
 
@@ -958,4 +844,45 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     pub(super) fn range_keys(&self, query: RangeQuery<FV>) -> Vec<FV> {
         self.range_query_with(query, |key, _| (true, vec![key.clone()]))
     }
+}
+
+/// Visits `entries` in the requested direction until `visit` asks to stop.
+///
+/// `descending` decides which keys a bounded scan collects, never how they
+/// are ordered on the way out: the output always ascends by key (a descending
+/// walk is reversed group by group), while each key's own output stays as the
+/// callback produced it. Both directions stop as soon as `visit` says so, so
+/// either end of a range is equally cheap to page.
+fn walk<I: DoubleEndedIterator, R>(
+    entries: I,
+    descending: bool,
+    mut visit: impl FnMut(I::Item) -> (bool, Vec<R>),
+) -> Vec<R> {
+    if descending {
+        let mut groups: Vec<Vec<R>> = Vec::new();
+        for entry in entries.rev() {
+            let (more, group) = visit(entry);
+            if !group.is_empty() {
+                groups.push(group);
+            }
+            if !more {
+                break;
+            }
+        }
+        return groups.into_iter().rev().flatten().collect();
+    }
+
+    let mut results = Vec::new();
+    for entry in entries {
+        let (more, group) = visit(entry);
+        if results.is_empty() {
+            results = group;
+        } else {
+            results.extend(group);
+        }
+        if !more {
+            break;
+        }
+    }
+    results
 }
