@@ -319,11 +319,17 @@ mod tests {
         );
         assert!(requests(&faults, FaultOp::Delete).is_empty());
 
+        // Both objects changed: in a graph this small, one more vector counts.
         faults.reset();
         insert(&index, 2);
         assert!(index.flush(4).await.unwrap());
-        assert_eq!(requests(&faults, FaultOp::Put), ["v_0_3.cbor", "meta.cbor"]);
-        assert_eq!(requests(&faults, FaultOp::Delete), ["v_0_2.cbor"]);
+        assert_eq!(
+            requests(&faults, FaultOp::Put),
+            ["v_0_3.cbor", "l_0_3.cbor", "meta.cbor"]
+        );
+        let mut deleted = requests(&faults, FaultOp::Delete);
+        deleted.sort_unstable();
+        assert_eq!(deleted, ["l_0_2.cbor", "v_0_2.cbor"]);
 
         faults.reset();
         assert!(!index.has_pending_flush());

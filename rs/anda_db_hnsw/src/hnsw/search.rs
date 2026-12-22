@@ -113,6 +113,9 @@ struct Closest {
     limit: usize,
     metric: DistanceMetric,
     heap: BinaryHeap<Ranked<u64>>,
+    /// Ranks above this one were found to be too far away. It turns down most
+    /// candidates of a scan with a single comparison.
+    too_far: f32,
 }
 
 impl Closest {
@@ -121,19 +124,25 @@ impl Closest {
             limit,
             metric,
             heap: BinaryHeap::with_capacity(limit),
+            too_far: f32::INFINITY,
         }
     }
 
     #[inline]
     fn offer(&mut self, rank: f32, id: u64) {
+        if rank > self.too_far {
+            return;
+        }
         // Different squared distances can round to the same Euclidean distance.
         let hit = Ranked(self.metric.finish(rank), id);
         if self.heap.len() < self.limit {
             self.heap.push(hit);
-        } else if let Some(mut worst) = self.heap.peek_mut()
-            && hit < *worst
-        {
-            *worst = hit;
+        } else if let Some(mut worst) = self.heap.peek_mut() {
+            if hit < *worst {
+                *worst = hit;
+            } else if hit.0 > worst.0 {
+                self.too_far = rank;
+            }
         }
     }
 
@@ -180,12 +189,15 @@ impl HnswIndex {
         let state = self.state.read();
         let graph = &state.graph;
         let mut closest = Closest::new(top_k, graph.metric);
-        let scan = |slot| closest.offer(graph.rank(&query, slot), graph.node(slot).id);
         if graph.entry.is_some() && graph.slots.len() <= self.config.graph_threshold {
             // Deletions can leave a graph in memory below the search threshold.
-            graph.live_slots().for_each(scan);
+            for slot in graph.live_slots() {
+                closest.offer(graph.rank(&query, slot), graph.node(slot).id);
+            }
         } else {
-            graph.unlinked.iter().copied().for_each(scan);
+            for slot in &graph.unlinked {
+                closest.offer(graph.rank(&query, *slot), graph.node(*slot).id);
+            }
             if let Some(entry) = graph.entry {
                 WORKSPACE.with_borrow_mut(|workspace| {
                     let entry = graph.descend(&query, entry, 0);

@@ -10,8 +10,9 @@ use std::{collections::BTreeSet, ops::Range};
 const SEGMENT_BYTES: usize = 256 * 1024;
 const MAX_SEGMENT_SLOTS: usize = 1024;
 
-/// A sweep runs once this fraction of the linked vectors was removed.
-const SWEEP_FRACTION: usize = 16;
+/// A sweep runs once this fraction of the linked vectors was removed, and the
+/// links are stored again once this fraction of them changed.
+const CHANGED_FRACTION: usize = 16;
 
 /// Slots per segment, a power of two.
 pub(super) fn segment_slots(dimension: usize) -> usize {
@@ -255,8 +256,7 @@ impl Graph {
             })
             .collect();
         nodes.sort_unstable_by_key(|(slot, _)| *slot);
-        let dropped = stored - nodes.len();
-        self.changes += dropped;
+        self.changes += stored - nodes.len();
         linked.fill(false);
         for (slot, layers) in &nodes {
             linked[*slot as usize] = true;
@@ -289,43 +289,6 @@ impl Graph {
         self.unlinked = live;
         self.unlinked.retain(|slot| !linked[*slot as usize]);
         self.entry = self.find_entry();
-        // Only a sweep could have repaired links missing from this snapshot.
-        if dropped * SWEEP_FRACTION > self.linked()
-            && let Some(entry) = self.entry
-        {
-            self.unlink_unreachable(entry, linked);
-        }
-    }
-
-    /// A stale snapshot lacks the replacement links made by a sweep. Scan
-    /// components cut off from the entry until they can be linked again.
-    fn unlink_unreachable(&mut self, entry: u32, mut unseen: Vec<bool>) {
-        let mut pending = vec![entry];
-        unseen[entry as usize] = false;
-        while let Some(slot) = pending.pop() {
-            for &next in self.links(0, slot) {
-                if std::mem::take(&mut unseen[next as usize]) {
-                    pending.push(next);
-                }
-            }
-        }
-        if !unseen.contains(&true) {
-            return;
-        }
-        for (slot, &missing) in unseen.iter().enumerate() {
-            if missing {
-                self.set_links(0, slot as u32, &[]);
-                self.unlinked.push(slot as u32);
-                self.changes += 1;
-            }
-        }
-        self.unlinked.sort_unstable();
-        for layer in &mut self.upper {
-            layer.retain(|&slot, links| {
-                links.retain(|&next| !unseen[next as usize]);
-                !unseen[slot as usize]
-            });
-        }
     }
 
     /// Any node of the highest layer. The choice is the same on every run.
@@ -541,7 +504,13 @@ impl Graph {
 
     /// Whether enough vectors were removed to take them out of the graph.
     pub fn needs_sweep(&self) -> bool {
-        self.dead.len() * SWEEP_FRACTION > self.linked()
+        self.dead.len() * CHANGED_FRACTION > self.linked()
+    }
+
+    /// Whether the stored links are too old. They always are after a sweep, so
+    /// links are never loaded without the replacements that a sweep made.
+    pub fn needs_store(&self) -> bool {
+        self.changes * CHANGED_FRACTION > self.linked()
     }
 
     /// Finds new links for the nodes that link to removed vectors. The

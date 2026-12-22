@@ -287,6 +287,31 @@ fn equal_distances_are_ordered_by_id_before_truncation() {
     }
 }
 
+/// Candidates are turned down early, which must not change what is found among
+/// distances that differ by the last bit or not at all.
+#[test]
+fn close_calls_are_decided_by_distance_and_id() {
+    let mut random = StdRng::seed_from_u64(5);
+    let index = index_with(config(1000));
+    let query = [0.0, 0.0];
+    let mut expected = Vec::new();
+    for id in 0..400u64 {
+        let id = id * 7919 % 400;
+        let vector = [1.0, random.random_range(0..12) as f32 * 1e-4].map(bf16::from_f32);
+        index.insert(id, vector.to_vec(), 1).unwrap();
+        let distance = DistanceMetric::Euclidean.compute_mixed(&query, &vector);
+        expected.push((id, distance.unwrap()));
+    }
+    expected.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    assert!(expected[0].1 < expected[399].1);
+    let all: Vec<u64> = (0..400).rev().collect();
+    for top_k in [1, 2, 7, 50, 200, 399, 400] {
+        let hits = &expected[..top_k];
+        assert_eq!(index.search_f32(&query, top_k).unwrap(), hits);
+        assert_eq!(index.search_f32_in_ids(&query, top_k, &all).unwrap(), hits);
+    }
+}
+
 #[tokio::test]
 async fn shrinking_to_the_threshold_restores_exact_search() {
     let index = line(
@@ -305,6 +330,17 @@ async fn shrinking_to_the_threshold_restores_exact_search() {
     for index in [&index, &loaded] {
         assert_eq!(index.len(), 40);
         assert_eq!(index.search_f32(&[79.0, 0.0], 1).unwrap(), [(79, 0.0)]);
+
+        // No search uses the graph now, so new vectors wait until one does.
+        let linked = || index.state.read().graph.linked();
+        assert_eq!(linked(), 40);
+        assert!(index.remove(79, 3));
+        index.insert_f32(100, vec![100.0, 0.0], 3).unwrap();
+        assert_eq!(linked(), 39);
+        assert_eq!(index.search_f32(&[100.0, 0.0], 1).unwrap(), [(100, 0.0)]);
+        index.insert_f32(101, vec![101.0, 0.0], 3).unwrap();
+        assert_eq!(linked(), 41);
+        check(index);
     }
 }
 
@@ -520,8 +556,8 @@ async fn flush_writes_only_what_changed() {
 
     // Vectors already waiting when the links were saved are not new changes.
     let mut restarted = store.clone();
-    loaded.insert_f32(5001, vector(1), 1).unwrap();
-    restarted.flush(&loaded).await;
+    assert!(loaded.remove(900, 1));
+    assert!(restarted.flush(&loaded).await.saved);
     assert_eq!(restarted.links(), links);
 
     // The links are stored again once enough of them changed.
@@ -637,6 +673,8 @@ async fn unreadable_links_are_built_again() {
     }
 }
 
+/// A sweep gives the survivors new links. A restart must not go back to links
+/// from before it, in which they are cut off from each other.
 #[tokio::test]
 async fn stale_links_do_not_hide_survivors_after_reload() {
     let index = line(
@@ -668,14 +706,14 @@ async fn deletions_across_restarts_eventually_rewrite_links() {
     store.flush(&index).await;
     let original_links = store.links()[0];
 
-    for id in 0..150 {
+    for id in 0..20 {
         assert!(index.remove(id, 2));
     }
     store.flush(&index).await;
     assert_eq!(store.links(), [original_links]);
 
     let loaded = store.load().await.unwrap();
-    for id in 150..300 {
+    for id in 20..30 {
         assert!(loaded.remove(id, 3));
     }
     let outcome = store.flush(&loaded).await;
@@ -683,8 +721,8 @@ async fn deletions_across_restarts_eventually_rewrite_links() {
     assert_eq!(store.links().len(), 1);
     assert_ne!(store.links()[0], original_links);
     let reloaded = store.load().await.unwrap();
-    assert_eq!(reloaded.len(), 100);
-    assert_eq!(reloaded.state.read().graph.linked(), 100);
+    assert_eq!(reloaded.len(), 370);
+    assert_eq!(reloaded.state.read().graph.linked(), 370);
 }
 
 #[tokio::test]

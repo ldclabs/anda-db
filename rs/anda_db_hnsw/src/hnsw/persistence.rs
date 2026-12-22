@@ -17,11 +17,6 @@ use std::{
 /// Slots per links object.
 const PART_SLOTS: u32 = 16_384;
 
-/// The links are stored again once this fraction of them changed, but not for
-/// fewer changes than [`MIN_LINK_CHANGES`].
-const LINK_CHANGES_FRACTION: usize = 16;
-const MIN_LINK_CHANGES: usize = 256;
-
 /// Names one stored object of an index, besides its metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HnswObject {
@@ -501,8 +496,7 @@ impl HnswIndex {
                 return None;
             }
             let graph = &state.graph;
-            let limit = (graph.linked() / LINK_CHANGES_FRACTION).max(MIN_LINK_CHANGES);
-            graph.entry.is_some() && (state.manifest.links.is_none() || graph.changes > limit)
+            graph.entry.is_some() && (state.manifest.links.is_none() || graph.needs_store())
         };
         if store_links {
             // Stored links do not refer to removed vectors.

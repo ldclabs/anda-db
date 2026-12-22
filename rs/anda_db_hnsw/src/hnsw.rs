@@ -252,8 +252,8 @@ impl HnswIndex {
         self.insert(id, vector.into_iter().map(bf16::from_f32).collect(), now_ms)
     }
 
-    /// Links one of the waiting vectors, if there is a graph or enough vectors
-    /// for one.
+    /// Links one of the waiting vectors, if there are enough vectors for
+    /// searches to use the graph.
     fn link_next(&self, writer: &mut Writer) {
         let (slot, level) = {
             let state = self.state.read();
@@ -261,7 +261,7 @@ impl HnswIndex {
             let Some(slot) = graph.unlinked.first().copied() else {
                 return;
             };
-            if graph.entry.is_none() && graph.slots.len() <= self.config.graph_threshold {
+            if graph.slots.len() <= self.config.graph_threshold {
                 return;
             }
             let level = writer.draw_level(&self.config, graph.upper.len());

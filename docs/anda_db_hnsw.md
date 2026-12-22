@@ -87,7 +87,8 @@ register: NEON on AArch64, AVX2 with FMA on x86-64 when the CPU has it, and
 - Above the threshold, each insertion links up to two waiting vectors.
   Searches combine a scan of the waiting vectors with a walk of the graph.
 - When deletions bring the count back to the threshold, exact scans resume
-  immediately. The next sweep at or below half the threshold drops the graph.
+  immediately, and new vectors wait without links. The graph is kept in case
+  the index grows again, until a sweep at or below half the threshold drops it.
 
 Removing a linked vector only marks it as dead. Searches still walk through it
 and leave it out of their results. When dead nodes exceed a sixteenth of the
@@ -162,11 +163,10 @@ flush before the metadata write leaves the previous commit intact and can
 be retried. If the outcome of the metadata write is unknown, reload the index.
 `outcome.saved` tells whether there was anything to write.
 
-After the first link snapshot, a flush rewrites it when changes exceed both
-256 and a sixteenth of the linked nodes. Vectors already waiting when the
-snapshot was taken do not count as changes on reload. Later insertions link
-the waiting vectors. After a batch of deletions, loading also puts nodes cut
-off from the entry on the base layer back on the waiting list.
+After the first link snapshot, a flush rewrites it when more than a sixteenth of
+the linked nodes changed. That is also when removed vectors are taken out of the
+graph, so a restart always finds the links that replaced theirs. Vectors already
+waiting when the snapshot was taken do not count as changes on reload.
 
 `HnswIndex::load_all(metadata, concurrency, f)` reads the objects through `f`.
 Missing or invalid vector segments and inconsistent vector counts are errors.
