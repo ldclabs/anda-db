@@ -67,27 +67,56 @@ impl DocumentIds {
         self.bitmap.iter()
     }
     pub(super) fn range(&self, range: RangeInclusive<u64>) -> IdRange<'_> {
-        let (lo, hi) = (*range.start(), *range.end());
-        if lo > hi {
-            return IdRange {
-                buckets: self.bitmap.map.range(..0),
-                front: None,
-                back: None,
-                lo,
-                hi,
-                remaining: 0,
-            };
-        }
-        let before = if lo == 0 { 0 } else { self.bitmap.rank(lo - 1) };
-        IdRange {
-            buckets: self.bitmap.map.range(high(lo)..=high(hi)),
-            front: None,
-            back: None,
-            lo,
-            hi,
-            remaining: self.bitmap.rank(hi) - before,
+        IdRange::new(&self.bitmap, range)
+    }
+    pub(super) fn bitmap(&self) -> &Treemap {
+        &self.bitmap
+    }
+}
+
+/// Sorts ids collected from postings and drops duplicates. They come from a
+/// limited range, so marking them in a bit array usually beats comparing them.
+pub(super) fn sort_unique(ids: &mut Vec<DocumentId>) {
+    if ids.is_sorted_by(|a, b| a < b) {
+        return;
+    }
+    let (min, max) = ids
+        .iter()
+        .fold((u64::MAX, 0), |(min, max), id| (min.min(*id), max.max(*id)));
+    let words = (max - min) / 64 + 1;
+    if words > ids.len() as u64 {
+        ids.sort_unstable();
+        ids.dedup();
+        return;
+    }
+    let mut marked = vec![0u64; words as usize];
+    for id in ids.drain(..) {
+        let offset = id - min;
+        marked[(offset / 64) as usize] |= 1 << (offset % 64);
+    }
+    for (index, mut word) in marked.into_iter().enumerate() {
+        let first = min + index as u64 * 64;
+        while word != 0 {
+            ids.push(first + u64::from(word.trailing_zeros()));
+            word &= word - 1;
         }
     }
+}
+
+/// Builds an id set from ascending ids. A bulk insert is several times
+/// cheaper than one insert per id.
+pub(super) fn id_set(ids: &[DocumentId]) -> Treemap {
+    let mut set = Treemap::new();
+    let mut low = Vec::with_capacity(ids.len().min(4096));
+    for bucket in ids.chunk_by(|a, b| high(*a) == high(*b)) {
+        let bitmap = set.map.entry(high(bucket[0])).or_default();
+        for chunk in bucket.chunks(4096) {
+            low.clear();
+            low.extend(chunk.iter().map(|id| *id as u32));
+            bitmap.add_many(&low);
+        }
+    }
+    set
 }
 
 fn high(id: u64) -> u32 {
@@ -112,6 +141,32 @@ pub(super) struct IdRange<'a> {
     hi: u64,
     remaining: u64,
 }
+
+impl<'a> IdRange<'a> {
+    pub(super) fn new(ids: &'a Treemap, range: RangeInclusive<u64>) -> Self {
+        let (lo, hi) = (*range.start(), *range.end());
+        if lo > hi {
+            return Self {
+                buckets: ids.map.range(..0),
+                front: None,
+                back: None,
+                lo,
+                hi,
+                remaining: 0,
+            };
+        }
+        let before = if lo == 0 { 0 } else { ids.rank(lo - 1) };
+        Self {
+            buckets: ids.map.range(high(lo)..=high(hi)),
+            front: None,
+            back: None,
+            lo,
+            hi,
+            remaining: ids.rank(hi) - before,
+        }
+    }
+}
+
 impl Iterator for IdRange<'_> {
     type Item = u64;
     fn next(&mut self) -> Option<u64> {
@@ -249,6 +304,32 @@ mod tests {
                 front.extend(back.into_iter().rev());
                 assert_eq!(front, expected);
             }
+        }
+    }
+
+    #[test]
+    fn posting_ids_are_sorted_and_collected_across_buckets() {
+        let dense = (0..20_000u64).map(|i| 77 + i * 7919 % 9_001);
+        let buckets = (0..20_000u64).map(|i| ((i / 3000 % 3) << 32) | (i * 7919 % 9_001));
+        let edges = [u64::MAX, 0, 63, 64, u64::MAX];
+        let top = [u64::MAX, u64::MAX - 1, u64::MAX - 64, u64::MAX - 65];
+        for mut ids in [
+            dense.collect::<Vec<u64>>(),
+            buckets.collect(),
+            edges.to_vec(),
+            top.to_vec(),
+            vec![5, 5],
+            vec![],
+        ] {
+            let expected: Vec<u64> = ids
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            sort_unique(&mut ids);
+            assert_eq!(ids, expected);
+            assert!(id_set(&ids).iter().eq(expected));
         }
     }
 }

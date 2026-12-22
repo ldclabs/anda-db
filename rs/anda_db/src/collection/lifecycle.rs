@@ -51,27 +51,14 @@ impl Collection {
                 extensions: BTreeMap::new(),
             };
 
+            // An interrupted creation is cleared by the next one: the database
+            // recorded this name as pending before calling this.
             let metadata_version = storage.create(Self::METADATA_PATH, &metadata).await?;
             let ids_data = Treemap::new().serialize::<Portable>();
-            let ids_version = match storage.create(Self::IDS_PATH, &ids_data).await {
-                Ok(ver) => ver,
-                Err(err) => {
-                    // Remove the metadata object written above, otherwise the
-                    // half-created collection blocks re-creation under this name.
-                    let _ = storage.delete(Self::METADATA_PATH).await;
-                    return Err(err);
-                }
-            };
-
-            // Created successfully; publish the storage metadata. A failure here
-            // must not leave the two objects behind either: nothing registers the
-            // collection, and its name would then be blocked by `AlreadyExists`
-            // on every later create.
-            if let Err(err) = storage.store_metadata(0, unix_ms()).await {
-                let _ = storage.delete(Self::IDS_PATH).await;
-                let _ = storage.delete(Self::METADATA_PATH).await;
-                return Err(err);
-            }
+            let (ids_version, ()) = try_join_await!(
+                storage.create(Self::IDS_PATH, &ids_data),
+                storage.store_metadata(0, unix_ms()),
+            )?;
 
             Ok(Self::from_snapshot(
                 &db,
@@ -83,6 +70,7 @@ impl Collection {
                     ids: Treemap::new(),
                     ids_version,
                     alloc_watermark: 0,
+                    mutations: MutationLog::default(),
                 },
                 false,
             ))
@@ -119,28 +107,31 @@ impl Collection {
             )
             .await?;
 
-            let (metadata, metadata_version) = storage
-                .fetch::<CollectionMetadata>(Self::METADATA_PATH)
-                .await?;
-
-            let (ids, ids_version) = storage.fetch_internal::<Vec<u8>>(Self::IDS_PATH).await?;
-            // The stored bitmap is kept as the collection's own: it already
-            // describes exactly the set materialized below.
-            let stored_ids =
+            let watermark = async {
+                // Collections created before the watermark existed load as 0;
+                // the metadata max keeps their repair window bounded.
+                match storage.fetch::<u64>(Self::ALLOCATION_WATERMARK_PATH).await {
+                    Ok((watermark, _)) => Ok(watermark),
+                    Err(DBError::NotFound { .. }) => Ok(0),
+                    Err(err) => Err(err),
+                }
+            };
+            let ((mut metadata, metadata_version), (ids, ids_version), alloc_watermark, mutations) =
+                try_join_await!(
+                    storage.fetch::<CollectionMetadata>(Self::METADATA_PATH),
+                    storage.fetch_internal::<Vec<u8>>(Self::IDS_PATH),
+                    watermark,
+                    MutationLog::load(&storage, &name),
+                )?;
+            // Before 0.15 only the storage metadata recorded the checkpoint.
+            metadata.stats.check_point =
+                metadata.stats.check_point.max(storage.stats().check_point);
+            // The stored bitmap is kept as the collection's own.
+            let ids =
                 Treemap::try_deserialize::<Portable>(&ids).ok_or_else(|| DBError::Generic {
                     name: name.clone(),
                     source: "Failed to deserialize ids".into(),
                 })?;
-
-            // The durable allocation watermark bounds the id window the repair
-            // scan below must probe. Collections created before the watermark
-            // existed load as 0; the metadata max keeps their bound intact.
-            let alloc_watermark = match storage.fetch::<u64>(Self::ALLOCATION_WATERMARK_PATH).await
-            {
-                Ok((watermark, _)) => watermark,
-                Err(DBError::NotFound { .. }) => 0,
-                Err(err) => return Err(err),
-            };
             let mut collection = Self::from_snapshot(
                 &db,
                 name,
@@ -148,9 +139,10 @@ impl Collection {
                 CollectionSnapshot {
                     metadata,
                     metadata_version,
-                    ids: stored_ids,
+                    ids,
                     ids_version,
                     alloc_watermark,
+                    mutations,
                 },
                 true,
             );
@@ -251,6 +243,7 @@ impl Collection {
             let elapsed = start.elapsed();
             match rt {
                 Ok(_) => {
+                    self.finish_close(now_ms).await;
                     self.lifecycle.store(LIFECYCLE_CLOSED, Ordering::Release);
                     log::info!(
                         action = "Collection::close",
@@ -315,25 +308,22 @@ impl Collection {
         })
     }
 
-    /// A checkpoint is a sequence of dependent writes (collection metadata,
-    /// indexes, ids bitmap, storage checkpoint, WAL retirement). Any error
+    /// A checkpoint is a sequence of dependent writes (indexes and ids bitmap,
+    /// collection metadata, mutation log retirement). Any error
     /// after the first write leaves memory and storage diverged in a way this
     /// handle no longer tracks — the caller ([`Collection::flush`]) poisons
     /// the handle, and reopening converges from storage. `flush` holds the
     /// exclusive `operation_gate`, so no mutation runs concurrently.
     pub(super) async fn flush_inner(&self, now_ms: u64) -> Result<bool, DBError> {
-        // On a live handle every retained intent belongs to a mutation that
+        // On a live handle every record in the log belongs to a mutation that
         // either completed (indexes and document agree) or failed
         // deterministically before its storage write (memory was rolled back
         // to the stored state). Unknown-outcome failures and cancellations
         // poison the handle before reaching this point, so no reconciliation
         // is needed here: the checkpoint below captures a consistent state
-        // and simply retires the intents afterwards. Reconciliation happens
-        // only on reopen (`replay_mutation_intents`).
-        let has_pending_mutations = {
-            !self.pending_mutations.lock().is_empty()
-                || !self.stale_mutation_intents.lock().is_empty()
-        };
+        // and simply retires the records afterwards. Reconciliation happens
+        // only on reopen (`recover`).
+        let has_pending_mutations = !self.mutations.lock().paths.is_empty();
         let has_pending_indexes = self.has_pending_index_flush();
         // Fast path: no collection metadata update and no index has pending
         // data. `store_metadata` re-checks the version itself; the check is
@@ -347,40 +337,72 @@ impl Collection {
             return Ok(false);
         }
 
-        // Indexes are persisted **before** the collection metadata that
-        // registers them. Metadata is the durable pointer to the index set:
-        // publishing it first makes a newly created index reachable while its
-        // own objects are still empty, and nothing ever re-backfills it — the
-        // next open bootstraps the empty durable index, `create_*_index_nx`
-        // sees it registered and swallows `AlreadyExists`, and the repair scan
-        // only covers ids above the storage checkpoint. The reverse order can
-        // only leave unreferenced index objects behind, which index creation
-        // overwrites.
-        let indexes_saved = if has_pending_indexes {
-            self.store_indexes(now_ms).await?
-        } else {
-            false
+        // Indexes and ids are persisted **before** the collection metadata,
+        // which carries the checkpoint they are covered by and registers the
+        // indexes. Publishing it first would make a newly created index
+        // reachable while its own objects are still empty, and nothing ever
+        // re-backfills it. This order can only leave indexes and ids behind
+        // that are newer than the checkpoint, which `recover` repairs, or
+        // unreferenced index objects, which index creation overwrites.
+        let indexes = async {
+            if has_pending_indexes {
+                self.store_indexes(now_ms).await
+            } else {
+                Ok(IndexFlush::default())
+            }
         };
+        let ids = async {
+            if has_pending_metadata {
+                self.store_ids().await?;
+            }
+            Ok::<_, DBError>(())
+        };
+        // Both run to completion even if one fails: no write of this flush
+        // may land after a reopen has read what it replaces.
+        let (indexes, ids) = futures::join!(indexes, ids);
+        let indexes = indexes?;
+        ids?;
 
-        let stored_check_point = self.store_metadata(now_ms).await?;
+        let (metadata_saved, ()) = futures::join!(
+            self.store_metadata(now_ms),
+            retire_objects(&self.storage, &self.name, indexes.obsolete),
+        );
+        let metadata_saved = metadata_saved?;
 
-        if let Some(check_point) = stored_check_point {
-            // The metadata snapshot was taken under the exclusive operation
-            // gate, so every id at or below `check_point` is already visible
-            // in the ids bitmap: there are no in-flight adds during a flush.
-            self.store_ids().await?;
-            // check_point is the last persisted document ID
-            self.storage.store_metadata(check_point, now_ms).await?;
-        }
-
-        // The intent log is the commit record for document/index atomicity and
-        // is removed last. A crash before this point replays the mutation; a
-        // crash after it observes durable indexes, ids and checkpoint.
+        // The mutation log is retired last. A crash before this point repairs
+        // the recorded documents again; a crash after it observes durable
+        // indexes, ids and checkpoint.
         if has_pending_mutations {
-            self.clear_mutation_intents().await?;
+            self.retire_mutation_log().await;
         }
 
-        Ok(stored_check_point.is_some() || indexes_saved || has_pending_mutations)
+        Ok(metadata_saved || indexes.saved || has_pending_mutations)
+    }
+
+    /// Bookkeeping of a clean shutdown, after the final flush and still under
+    /// the exclusive operation gate. All of it is optional: without it the
+    /// next open probes the ids that were reserved but never used, and the
+    /// storage statistics restart from the previous clean shutdown.
+    async fn finish_close(&self, now_ms: u64) {
+        let max_id = self.max_document_id.load(Ordering::Acquire);
+        let watermark = async {
+            if self.durable_alloc_watermark.load(Ordering::Acquire) > max_id {
+                self.storage
+                    .put(Self::ALLOCATION_WATERMARK_PATH, &max_id, None)
+                    .await?;
+            }
+            Ok::<_, DBError>(())
+        };
+        let check_point = self.metadata.read().stats.check_point;
+        let stats = self.storage.store_changed_metadata(check_point, now_ms);
+        let (watermark, stats) = futures::join!(watermark, stats);
+        for err in [watermark.err(), stats.err()].into_iter().flatten() {
+            log::warn!(
+                action = "Collection::close",
+                collection = self.name;
+                "Failed to store shutdown bookkeeping: {err:?}",
+            );
+        }
     }
 
     /// Irreversibly closes mutation admission before database metadata is
@@ -451,6 +473,7 @@ struct CollectionSnapshot {
     ids: Treemap,
     ids_version: ObjectVersion,
     alloc_watermark: u64,
+    mutations: MutationLog,
 }
 
 impl Collection {
@@ -467,6 +490,7 @@ impl Collection {
             ids,
             ids_version,
             alloc_watermark,
+            mutations,
         } = snapshot;
         let stats = &metadata.stats;
         Self {
@@ -477,6 +501,7 @@ impl Collection {
             bm25_indexes: Vec::new(),
             hnsw_indexes: Vec::new(),
             max_document_id: AtomicU64::new(stats.max_document_id),
+            adding: parking_lot::Mutex::new(BTreeSet::new()),
             search_count: AtomicU64::new(stats.search_count),
             get_count: AtomicU64::new(stats.get_count),
             last_saved_version: AtomicU64::new(if recovery_pending { stats.version } else { 0 }),
@@ -499,10 +524,8 @@ impl Collection {
             ids_version: RwLock::new(ids_version),
             index_hooks: Arc::new(DefaultIndexHooks),
             doc_locks: Self::new_doc_locks(),
-            pending_mutations: parking_lot::Mutex::new(BTreeSet::new()),
-            stale_mutation_intents: parking_lot::Mutex::new(BTreeSet::new()),
+            mutations: parking_lot::Mutex::new(mutations),
             extension_write_gate: tokio::sync::Mutex::new(()),
-            next_mutation_sequence: AtomicU64::new(unix_ms()),
             watermark_gate: tokio::sync::Mutex::new(()),
         }
     }

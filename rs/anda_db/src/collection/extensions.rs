@@ -1,5 +1,17 @@
 //! Collection extensions implementation.
 use super::*;
+use crate::extensions::{Extensible, Extensions, decode, encode};
+
+impl Extensible for CollectionMetadata {
+    const PATH: &'static str = Collection::METADATA_PATH;
+    // Flush overlays live counters (ids, hit counts, save time) on the
+    // snapshot; each CBOR u64 can grow by at most 8 bytes.
+    const SLACK: u64 = 64;
+
+    fn extensions_mut(&mut self) -> &mut Extensions {
+        &mut self.extensions
+    }
+}
 
 impl Collection {
     /// Gets the value of a user-defined extension key.
@@ -12,42 +24,23 @@ impl Collection {
     where
         T: DeserializeOwned,
     {
-        self.get_extension(key).and_then(|v| v.deserialized().ok())
+        self.get_extension(key).and_then(decode)
     }
 
-    /// Inserts an extension only if the persisted metadata snapshot still
-    /// fits the storage object budget, and bumps the version so the next
-    /// flush persists it. An oversized value left in memory would fail that
-    /// flush and poison the handle.
-    fn insert_extension(
-        &self,
-        meta: &mut CollectionMetadata,
-        key: String,
-        value: FieldValue,
-    ) -> Result<Option<FieldValue>, DBError> {
-        // Flush overlays live counters (ids, hit counts, save time) on the
-        // snapshot; each CBOR u64 can grow by at most 8 bytes.
-        const LIVE_STATS_SLACK: u64 = 64;
-        value.validate_complexity()?;
-        let limit = self.storage.max_small_object_size();
-        let old = meta.extensions.insert(key.clone(), value);
-        let size = cbor2::serialized_size(&*meta).map_err(|source| DBError::Serialization {
-            name: self.name.clone(),
-            source: source.into(),
-        })?;
-        if size.saturating_add(LIVE_STATS_SLACK) > limit as u64 {
-            match old {
-                Some(old) => meta.extensions.insert(key, old),
-                None => meta.extensions.remove(&key),
-            };
-            return Err(DBError::PayloadTooLarge {
-                path: self.storage.full_path(Self::METADATA_PATH).to_string(),
-                size: usize::try_from(size).unwrap_or(usize::MAX),
-                limit,
+    /// See [`Extensible::replace_extension`]. Bumps the version so the next
+    /// flush persists the change.
+    fn replace_extension<F>(&self, key: String, f: F) -> Option<FieldValue>
+    where
+        F: FnOnce(Option<&FieldValue>) -> Result<Option<FieldValue>, DBError>,
+    {
+        self.update_metadata(|meta| {
+            let (old, changed) = meta.replace_extension(&self.storage, key, |old| {
+                self.ensure_mutable()?;
+                f(old)
             });
-        }
-        meta.stats.version += 1;
-        Ok(old)
+            meta.stats.version += u64::from(changed);
+            old
+        })
     }
 
     /// Sets a user-defined extension key-value pair.
@@ -56,17 +49,7 @@ impl Collection {
     /// Values that fail [`FieldValue::validate_complexity`] or would push the
     /// metadata past the storage object budget are dropped with a warning.
     pub fn set_extension(&self, key: String, value: FieldValue) {
-        let mut meta = self.metadata.write();
-        let result = self
-            .ensure_mutable()
-            .and_then(|()| self.insert_extension(&mut meta, key, value));
-        if let Err(err) = result {
-            log::warn!(
-                action = "Collection::set_extension",
-                collection = self.name;
-                "Dropping extension value: {err:?}",
-            );
-        }
+        self.replace_extension(key, |_| Ok(Some(value)));
     }
 
     /// Sets a user-defined extension key-value pair with a serializable value.
@@ -76,17 +59,7 @@ impl Collection {
     where
         T: Serialize,
     {
-        match FieldValue::serialized(&value, None) {
-            Ok(value) => self.set_extension(key, value),
-            Err(err) => {
-                log::warn!(
-                    action = "Collection::set_extension_from",
-                    collection = self.name,
-                    key = key;
-                    "Dropping extension value that failed to serialize: {err:?}",
-                );
-            }
-        }
+        self.replace_extension(key, |_| encode(&value).map(Some));
     }
 
     /// Updates a user-defined extension using a functional approach.
@@ -109,22 +82,7 @@ impl Collection {
     where
         F: FnOnce(Option<&FieldValue>) -> Option<FieldValue>,
     {
-        let mut meta = self.metadata.write();
-        if self.ensure_mutable().is_err() {
-            return None;
-        }
-        let value = f(meta.extensions.get(&key))?;
-        match self.insert_extension(&mut meta, key, value) {
-            Ok(old) => old,
-            Err(err) => {
-                log::warn!(
-                    action = "Collection::set_extension_with",
-                    collection = self.name;
-                    "Dropping extension value: {err:?}",
-                );
-                None
-            }
-        }
+        self.replace_extension(key, |old| Ok(f(old)))
     }
 
     /// Updates a user-defined extension with a serializable value using a functional approach.
@@ -133,26 +91,13 @@ impl Collection {
         F: FnOnce(Option<T>) -> Option<T>,
         T: Serialize + DeserializeOwned,
     {
-        let mut meta = self.metadata.write();
-        if self.ensure_mutable().is_err() {
-            return None;
-        }
-        let old_value = meta.extensions.get(&key);
-        let value = f(old_value.and_then(|v| v.clone().deserialized().ok()))?;
-        let inserted = FieldValue::serialized(&value, None)
-            .map_err(DBError::from)
-            .and_then(|value| self.insert_extension(&mut meta, key, value));
-        match inserted {
-            Ok(old) => old.and_then(|v| v.deserialized().ok()),
-            Err(err) => {
-                log::warn!(
-                    action = "Collection::set_extension_from_with",
-                    collection = self.name;
-                    "Dropping extension value: {err:?}",
-                );
-                None
-            }
-        }
+        self.replace_extension(key, |old| {
+            f(old.cloned().and_then(decode))
+                .as_ref()
+                .map(encode)
+                .transpose()
+        })
+        .and_then(decode)
     }
 
     /// Sets a user-defined extension key-value pair and immediately persists the change.
@@ -167,7 +112,11 @@ impl Collection {
         Box::pin(async move {
             let _operation_lease = self.mutation_lease().await?;
             self.guarded("Collection::save_extension", async {
-                self.update_metadata(|meta| self.insert_extension(meta, key, value))?;
+                self.update_metadata(|meta| {
+                    meta.insert_extension(&self.storage, key, value)?;
+                    meta.stats.version += 1;
+                    Ok::<_, DBError>(())
+                })?;
                 // Persist the metadata object directly (a single small put)
                 // instead of running a full flush: extensions live only in the
                 // metadata object, and the full flush caused write amplification
@@ -193,10 +142,7 @@ impl Collection {
     where
         T: Serialize,
     {
-        Box::pin(async move {
-            let field_value = FieldValue::serialized(value, None)?;
-            self.save_extension(key, field_value).await
-        })
+        Box::pin(async move { self.save_extension(key, encode(value)?).await })
     }
 
     /// Removes a user-defined extension key and immediately persists the change.

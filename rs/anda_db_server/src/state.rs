@@ -933,7 +933,7 @@ impl AppState {
             db.set_extension(key.to_string(), previous);
             // Also repair a write whose acknowledgement was lost. If storage
             // remains unavailable, the restored snapshot stays dirty for retry.
-            if let Err(rollback) = db.flush_metadata(anda_db::unix_ms()).await {
+            if let Err(rollback) = db.flush_metadata().await {
                 log::error!(action = "persist_server_extension", extension = key; "rollback flush failed: {rollback:?}");
             }
             return Err(err.into());

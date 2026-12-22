@@ -39,6 +39,7 @@ pub mod collection;
 pub mod database;
 /// Error types returned by the core library.
 pub mod error;
+mod extensions;
 /// Index abstractions and concrete B-Tree, BM25, and HNSW integrations.
 pub mod index;
 /// Query structures for hybrid search, filters, and reranking.

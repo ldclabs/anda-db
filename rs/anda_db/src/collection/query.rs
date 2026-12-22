@@ -115,9 +115,9 @@ impl Collection {
     /// knowing the indexed values.
     ///
     /// Used for dead ids (the document bodies are gone) and for live ids
-    /// whose historical indexed values cannot be derived (a mutation-intent
-    /// image that no longer decodes) — in both cases value-keyed removal is
-    /// impossible, so each index is purged as far as it can be purged by id:
+    /// that changed after the last checkpoint (nothing records what they were
+    /// indexed under). In both cases value-keyed removal is impossible, so
+    /// each index is purged by id:
     ///
     /// - **HNSW** stores one vector per id and is purged directly.
     /// - **B-tree** needs the key, so the key space is swept **once** for the
@@ -221,7 +221,7 @@ impl Collection {
         }
         let Some(params) = query.search else {
             return match query.filter {
-                Some(filter) => self.filter_by_field(filter, &[], limit, ScanOrder::Ascending),
+                Some(filter) => self.first_ids(&filter, limit),
                 None => Ok(Vec::new()),
             };
         };
@@ -263,17 +263,13 @@ impl Collection {
                 "No HNSW index matches the query vector dimension; returning text-only results",
             );
         }
+        let settled = self.settled_below();
         let prefilter_limit = options.prefilter_limit.min(4096);
         let selected = if let Some(filter) = &query.filter
             && prefilter_limit > 0
             && self.filter_cardinality_hint(filter) <= prefilter_limit
         {
-            let ids = self.filter_by_field(
-                filter.clone(),
-                &[],
-                prefilter_limit + 1,
-                ScanOrder::Ascending,
-            )?;
+            let ids = self.first_ids(filter, prefilter_limit + 1)?;
             (ids.len() <= prefilter_limit).then_some(ids)
         } else {
             None
@@ -365,10 +361,12 @@ impl Collection {
             let mut matched = if selected.is_some() {
                 candidates
             } else if let Some(filter) = &query.filter {
-                self.filter_by_field(filter.clone(), &candidates, 0, ScanOrder::Ascending)?
+                self.filter_candidates(filter, &candidates)?
             } else {
                 candidates
             };
+            // The indexes may already know documents whose add is unfinished.
+            matched.retain(|id| *id < settled || self.contains(*id));
             if matched.len() >= limit
                 || selected.is_some()
                 || query.filter.is_none()
@@ -499,7 +497,7 @@ impl Collection {
         let limit = limit
             .unwrap_or(Self::MAX_SEARCH_LIMIT)
             .min(Self::MAX_SEARCH_LIMIT);
-        self.filter_by_field(filter, &[], limit, order)
+        self.filter_ids(&filter, limit, order, &mut QueryStats::default())
     }
 
     /// Queries **every** document ID matching a filter, with no result bound.
@@ -523,8 +521,7 @@ impl Collection {
         self.admit_filter(Some(&filter)).await?;
 
         self.search_count.fetch_add(1, Ordering::Relaxed);
-        // The internal scan uses `0` for "unbounded".
-        self.filter_by_field(filter, &[], 0, ScanOrder::Ascending)
+        self.all_ids(&filter)
     }
 
     /// Owned-handle variant that offloads broad CPU scans to the bounded
@@ -542,10 +539,7 @@ impl Collection {
             return self.query_candidate_ids(filter, limit).await;
         }
         self.search_count.fetch_add(1, Ordering::Relaxed);
-        crate::query::run_query_task(move || {
-            self.filter_by_field(filter, &[], limit, ScanOrder::Ascending)
-        })
-        .await?
+        crate::query::run_query_task(move || self.first_ids(&filter, limit)).await?
     }
 
     /// Complete owned-handle scan on the bounded query worker pool.
@@ -555,10 +549,7 @@ impl Collection {
     ) -> Result<Vec<DocumentId>, DBError> {
         self.admit_filter(Some(&filter)).await?;
         self.search_count.fetch_add(1, Ordering::Relaxed);
-        crate::query::run_query_task(move || {
-            self.filter_by_field(filter, &[], 0, ScanOrder::Ascending)
-        })
-        .await?
+        crate::query::run_query_task(move || self.all_ids(&filter)).await?
     }
 
     /// In-process bounded candidate query. Unlike query_ids, the explicit
@@ -575,7 +566,7 @@ impl Collection {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        self.filter_by_field(filter, &[], limit, ScanOrder::Ascending)
+        self.first_ids(&filter, limit)
     }
 
     /// Applies a filter to an explicit candidate set, preserving its order.
@@ -589,7 +580,7 @@ impl Collection {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        self.filter_by_field(filter, candidates, 0, ScanOrder::Ascending)
+        self.filter_candidates(&filter, candidates)
     }
 
     /// Bounded ascending ID query plus per-query execution work counters.
@@ -607,8 +598,7 @@ impl Collection {
             return Ok((Vec::new(), stats));
         }
         self.search_count.fetch_add(1, Ordering::Relaxed);
-        let ids =
-            self.filter_by_field_tracked(filter, &[], limit, ScanOrder::Ascending, &mut stats)?;
+        let ids = self.filter_ids(&filter, limit, ScanOrder::Ascending, &mut stats)?;
         stats.returned_ids = ids.len();
         Ok((ids, stats))
     }
@@ -681,458 +671,381 @@ impl Collection {
         Ok(obj)
     }
 
-    /// Filters documents by a field condition.
-    ///
-    /// # Arguments
-    /// * `filter` - The filter condition to apply
-    /// * `candidates` - Optional list of document IDs to filter (if empty, all documents are considered)
-    /// * `limit` - The number of results to stop retrieving. The returned vector may be shorter or larger than this limit.
-    ///
-    /// # Returns
-    /// A vector of document IDs matching the filter paired with the direction
-    /// the scan walked (see [`ScanOrder`]), or an error if filtering fails
-    pub(super) fn filter_by_field(
-        &self,
-        filter: Filter,
-        candidates: &[DocumentId],
-        limit: usize,
-        order: ScanOrder,
-    ) -> Result<Vec<DocumentId>, DBError> {
-        self.filter_by_field_tracked(filter, candidates, limit, order, &mut QueryStats::default())
+    fn first_ids(&self, filter: &Filter, limit: usize) -> Result<Vec<DocumentId>, DBError> {
+        let mut stats = QueryStats::default();
+        self.filter_ids(filter, limit, ScanOrder::Ascending, &mut stats)
     }
 
-    fn filter_by_field_tracked(
+    fn all_ids(&self, filter: &Filter) -> Result<Vec<DocumentId>, DBError> {
+        // The internal scan uses `0` for "unbounded".
+        self.first_ids(filter, 0)
+    }
+
+    /// The ids matching `filter`, ascending: the `limit` ids at the end `order`
+    /// asks for, or every one of them for `0`. Documents whose add has not
+    /// finished are left out.
+    ///
+    /// Id filters and equality filters are answered by walking an ordered list
+    /// from the requested end, so a page costs what it returns. Everything
+    /// else is evaluated as a whole by [`Self::matching`].
+    pub(super) fn filter_ids(
         &self,
-        filter: Filter,
-        candidates: &[DocumentId],
+        filter: &Filter,
         limit: usize,
         order: ScanOrder,
         stats: &mut QueryStats,
     ) -> Result<Vec<DocumentId>, DBError> {
-        if candidates.is_empty() {
-            let mut result =
-                self.filter_by_field_with_tracked(filter, None, limit, order, stats)?;
-            result.sort_unstable();
-            order.truncate(&mut result, limit);
-            Ok(result)
-        } else {
-            let cand_set: FxHashSet<DocumentId> = candidates.iter().copied().collect();
-            let matched: FxHashSet<DocumentId> = self
-                .filter_by_field_with_tracked(filter, Some(&cand_set), 0, order, stats)?
-                .into_iter()
-                .collect();
-
-            let mut result = Vec::with_capacity(matched.len().min(candidates.len()));
-            for id in candidates {
-                if matched.contains(id) {
-                    result.push(*id);
+        if let Some(query) = self.id_query(filter)? {
+            return Ok(self.filter_by_id(&query, limit, order));
+        }
+        if let Some((equalities, id_query)) = self.equality_query(filter)?
+            && (limit > 0 || equalities.len() == 1)
+        {
+            return self.equality_page(&equalities, &id_query, limit, order, stats);
+        }
+        if let Filter::Or(branches) = filter
+            && limit > 0
+        {
+            // The first/last K of a union is contained in the same end of
+            // each branch.
+            let mut page: Vec<DocumentId> = Vec::new();
+            for branch in branches {
+                page.extend(self.filter_ids(branch, limit, order, stats)?);
+                // Two sorted runs: the stable sort merges them linearly.
+                page.sort();
+                page.dedup();
+                if page.len() > limit {
+                    page = order.slice(&page, limit).to_vec();
                 }
             }
-            // The result follows the caller's candidate order (relevance
-            // descending for a hybrid search) and the inner scan ran unbounded,
-            // so an over-long result is always trimmed from the tail by the
-            // caller, regardless of `order`.
-            Ok(result)
+            return Ok(page);
         }
+        if let Filter::Field((name, query)) = filter {
+            // One range needs no id set.
+            let settled = self.settled_below();
+            let mut ids = Self::scan_field(self.filter_index(name)?, query, stats)?;
+            if ids.last().is_some_and(|last| *last >= settled) {
+                ids.retain(|id| *id < settled || self.contains(*id));
+            }
+            if limit > 0 && ids.len() > limit {
+                ids = order.slice(&ids, limit).to_vec();
+            }
+            return Ok(ids);
+        }
+        let ids = self.matching_committed(filter, None, stats)?;
+        Ok(order.collect(IdRange::new(&ids, 0..=u64::MAX), limit))
     }
 
-    /// Inner implementation of `filter_by_field` using a `FxHashSet` for O(1) candidate lookups.
-    ///
-    /// `order` is the end the caller wants. Walks over the id set itself
-    /// (`_id` filters, complements) run that way and stop after `limit`
-    /// hits; everything else — B-tree field scans (key order is not id
-    /// order) and composite filters (an operand bounded on its own would
-    /// drop matches the whole should keep) — is evaluated in full and the
-    /// caller trims the match set to `limit`.
-    fn filter_by_field_with_tracked(
+    /// The `candidates` matching `filter`, in their given order (relevance
+    /// descending for a hybrid search).
+    pub(super) fn filter_candidates(
         &self,
-        filter: Filter,
-        candidates: Option<&FxHashSet<DocumentId>>,
-        limit: usize,
-        order: ScanOrder,
-        stats: &mut QueryStats,
+        filter: &Filter,
+        candidates: &[DocumentId],
     ) -> Result<Vec<DocumentId>, DBError> {
-        stats.peak_intermediate_ids = stats
-            .peak_intermediate_ids
-            .max(candidates.map_or(0, FxHashSet::len));
-        if candidates.is_some_and(|ids| ids.is_empty()) {
-            return Ok(Vec::new());
+        let within: Treemap = candidates.iter().copied().collect();
+        let matched = self.matching_committed(filter, Some(&within), &mut QueryStats::default())?;
+        let kept = candidates.iter().copied();
+        Ok(kept.filter(|id| matched.contains(*id)).collect())
+    }
+
+    /// [`Self::matching`] without the documents whose add has not finished.
+    fn matching_committed(
+        &self,
+        filter: &Filter,
+        within: Option<&Treemap>,
+        stats: &mut QueryStats,
+    ) -> Result<Treemap, DBError> {
+        let settled = self.settled_below();
+        let mut ids = self.matching(filter, within, stats)?;
+        if ids.maximum().is_some_and(|last| last >= settled) {
+            ids.and_inplace(self.doc_ids.read().bitmap());
         }
-        if !matches!(filter, Filter::Field(_)) && only_id_fields(&filter) {
-            let range =
-                RangeQuery::try_convert_from(id_filter_range(filter)).map_err(|source| {
-                    DBError::Generic {
-                        name: self.name.clone(),
-                        source,
-                    }
-                })?;
-            return Ok(self.filter_by_id(range, candidates, limit, order));
+        Ok(ids)
+    }
+
+    /// Evaluates `filter` completely, restricted to `within` when given.
+    fn matching(
+        &self,
+        filter: &Filter,
+        within: Option<&Treemap>,
+        stats: &mut QueryStats,
+    ) -> Result<Treemap, DBError> {
+        if within.is_some_and(Treemap::is_empty) {
+            return Ok(Treemap::new());
         }
-        match filter {
-            Filter::Field((index_name, filter)) => {
-                if index_name == Schema::ID_KEY {
-                    let filter: RangeQuery<u64> =
-                        RangeQuery::try_convert_from(filter).map_err(|err| DBError::Generic {
-                            name: self.name.clone(),
-                            source: err,
-                        })?;
-                    Ok(self.filter_by_id(filter, candidates, limit, order))
-                } else if let Some(index) =
-                    self.btree_indexes.iter().find(|i| i.name() == index_name)
-                {
-                    if let Some(candidates) = candidates {
-                        let (mut ids, work) = index.intersect_ids(filter, candidates)?;
-                        stats.membership_probes += work;
-                        ids.sort_unstable();
-                        order.truncate(&mut ids, limit);
-                        return Ok(ids);
-                    }
-                    if let RangeQuery::Eq(value) = &filter {
-                        let ids = index.ordered_ids(value)?.unwrap_or_default();
-                        stats.index_keys += 1;
-                        stats.ordered_snapshot_ids += ids.len();
-                        let take = if limit == 0 {
-                            ids.len()
-                        } else {
-                            limit.min(ids.len())
-                        };
-                        let start = if order.is_descending() {
-                            ids.len() - take
-                        } else {
-                            0
-                        };
-                        stats.posting_ids += take;
-                        return Ok(ids[start..start + take].to_vec());
-                    }
-                    // Ranges may map a document under multiple unordered keys;
-                    // keep a bounded, deduplicated id-order page.
-                    let keep = |id: &&DocumentId| candidates.is_none_or(|s| s.contains(*id));
-                    if limit == 0 {
-                        let mut rt = Vec::new();
-                        index.try_range_query_ids(filter, false, |ids| {
-                            stats.index_keys += 1;
-                            stats.posting_ids += ids.len();
-                            rt.extend(ids.iter().filter(keep));
-                            true
-                        })?;
-                        rt.sort_unstable();
-                        rt.dedup();
-                        return Ok(rt);
-                    }
-                    let mut rt: BTreeSet<DocumentId> = BTreeSet::new();
-                    index.try_range_query_ids(filter, false, |ids| {
-                        stats.index_keys += 1;
-                        stats.posting_ids += ids.len();
-                        for id in ids.iter().filter(keep) {
-                            order.retain_id(&mut rt, *id, limit);
-                        }
-                        true
-                    })?;
-                    Ok(rt.into_iter().collect())
-                } else {
-                    Err(DBError::Index {
-                        name: self.name.clone(),
-                        source: format!("BTree index {index_name:?} not found").into(),
-                    })
-                }
+        if let Some(query) = self.id_query(filter)? {
+            return Ok(match (within, id_envelope(&query)) {
+                (_, None) => Treemap::new(),
+                (Some(ids), Some((lo, hi))) => IdRange::new(ids, lo..=hi)
+                    .filter(|id| matches_id_query(&query, *id))
+                    .collect(),
+                (None, _) => self
+                    .filter_by_id(&query, 0, ScanOrder::Ascending)
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        let ids = match filter {
+            Filter::Field((name, query)) => {
+                self.matching_field(self.filter_index(name)?, query, within, stats)?
             }
-            Filter::Or(queries) => {
-                // The first/last K of a union is contained in the same end of
-                // each branch. Retain a bounded, deduplicated union as we go.
-                let mut result = BTreeSet::new();
-                for query in queries {
-                    for id in
-                        self.filter_by_field_with_tracked(*query, candidates, limit, order, stats)?
-                    {
-                        order.retain_id(&mut result, id, limit);
-                    }
+            Filter::Or(branches) => {
+                let mut ids = Treemap::new();
+                for branch in branches {
+                    ids.or_inplace(&self.matching(branch, within, stats)?);
                 }
-                Ok(result.into_iter().collect())
+                ids
             }
-            Filter::And(mut queries) => {
-                // Complete dense results use a bulk intersection: taking a
-                // posting lock per returned id is wasteful without a limit.
-                if limit > 0
-                    && let Some(result) =
-                        self.indexed_id_page(&queries, candidates, limit, order, stats)
-                {
-                    return result;
+            Filter::And(operands) => {
+                // The most selective operand first: each one narrows the next.
+                let mut operands: Vec<&Filter> = operands.iter().map(|op| &**op).collect();
+                operands.sort_by_cached_key(|op| self.filter_cardinality_hint(op));
+                let mut ids: Option<Treemap> = None;
+                for operand in operands {
+                    ids = Some(self.matching(operand, ids.as_ref().or(within), stats)?);
                 }
-                queries.sort_by_cached_key(|filter| self.filter_cardinality_hint(filter));
-                let mut iter = queries.into_iter();
-                let Some(query) = iter.next() else {
-                    return Ok(Vec::new());
+                ids.unwrap_or_default()
+            }
+            Filter::Not(operand) => {
+                let mut ids = match within {
+                    Some(within) => within.clone(),
+                    None => self.doc_ids.read().bitmap().clone(),
                 };
-                let mut rt: FxHashSet<DocumentId> = self
-                    .filter_by_field_with_tracked(*query, candidates, 0, order, stats)?
-                    .into_iter()
-                    .collect();
-
-                for query in iter {
-                    if rt.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    rt = self
-                        .filter_by_field_with_tracked(*query, Some(&rt), 0, order, stats)?
-                        .into_iter()
-                        .collect();
-                    if rt.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                }
-
-                // Every operand ran unbounded, so this is the complete
-                // intersection; trim it to the requested end.
-                let mut result: Vec<_> = rt.into_iter().collect();
-                result.sort_unstable();
-                order.truncate(&mut result, limit);
-                Ok(result)
+                ids.andnot_inplace(&self.matching(operand, within, stats)?);
+                ids
             }
-            Filter::Not(query) => {
-                let exclude: FxHashSet<u64> = self
-                    .filter_by_field_with_tracked(*query, candidates, 0, order, stats)?
-                    .into_iter()
-                    .collect();
-                Ok(self.walk_complement(&exclude, candidates, limit, order))
-            }
-        }
+        };
+        stats.peak_intermediate_ids = stats.peak_intermediate_ids.max(ids.cardinality() as usize);
+        Ok(ids)
     }
 
-    /// Intersects equality postings in id order, including nested AND and ID
-    /// cursors. A shared ordered snapshot avoids holding index locks while
-    /// testing the other postings (which may belong to the same index).
-    fn indexed_id_page(
+    /// Evaluates one B-tree filter, restricted to `within` when given.
+    fn matching_field(
         &self,
-        queries: &[Box<Filter>],
-        candidates: Option<&FxHashSet<DocumentId>>,
-        limit: usize,
-        order: ScanOrder,
+        index: &BTree,
+        query: &RangeQuery<Fv>,
+        within: Option<&Treemap>,
         stats: &mut QueryStats,
-    ) -> Option<Result<Vec<DocumentId>, DBError>> {
-        if candidates.is_some() {
-            return None;
-        }
-        fn flatten<'a>(filter: &'a Filter, out: &mut Vec<&'a Filter>) {
-            match filter {
-                Filter::And(children) if !children.is_empty() => {
-                    for child in children {
-                        flatten(child, out);
-                    }
+    ) -> Result<Treemap, DBError> {
+        // Building a bitmap costs a few nanoseconds per posting id, a
+        // membership probe some tens of them per candidate.
+        const PROBE_COST: usize = 8;
+        const MAX_PROBED_IDS: usize = 4096;
+
+        let mut ids = if let RangeQuery::Eq(value) = query {
+            let posting = index.ordered_ids(value)?.unwrap_or_default();
+            stats.index_keys += 1;
+            stats.ordered_snapshot_ids += posting.len();
+            if let Some(within) = within {
+                let candidates = within.cardinality() as usize;
+                if candidates.saturating_mul(PROBE_COST) <= posting.len() {
+                    stats.membership_probes += candidates;
+                    let mut rest = &posting[..];
+                    let matched = within.iter().filter(|id| {
+                        rest = &rest[rest.partition_point(|posted| posted < id)..];
+                        rest.first() == Some(id)
+                    });
+                    return Ok(matched.collect());
                 }
-                _ => out.push(filter),
             }
+            stats.posting_ids += posting.len();
+            id_set(&posting)
+        } else {
+            if let Some(within) = within
+                && within.cardinality() as usize <= MAX_PROBED_IDS
+            {
+                let candidates: FxHashSet<DocumentId> = within.iter().collect();
+                let (ids, probes) = index.intersect_ids(query.clone(), &candidates)?;
+                stats.membership_probes += probes;
+                return Ok(ids.into_iter().collect());
+            }
+            id_set(&Self::scan_field(index, query, stats)?)
+        };
+        if let Some(within) = within {
+            ids.and_inplace(within);
         }
-        let mut flat = Vec::new();
-        for query in queries {
-            flatten(query, &mut flat);
+        Ok(ids)
+    }
+
+    /// The ids a range query matches, ascending.
+    fn scan_field(
+        index: &BTree,
+        query: &RangeQuery<Fv>,
+        stats: &mut QueryStats,
+    ) -> Result<Vec<DocumentId>, DBError> {
+        let mut ids = Vec::new();
+        index.try_range_query_ids(query.clone(), false, |posting| {
+            stats.index_keys += 1;
+            stats.posting_ids += posting.len();
+            ids.extend_from_slice(posting);
+            true
+        })?;
+        sort_unique(&mut ids);
+        Ok(ids)
+    }
+
+    /// The B-tree index a filter names.
+    fn filter_index(&self, name: &str) -> Result<&BTree, DBError> {
+        self.btree_indexes
+            .iter()
+            .find(|index| index.name() == name)
+            .ok_or_else(|| DBError::Index {
+                name: self.name.clone(),
+                source: format!("BTree index {name:?} not found").into(),
+            })
+    }
+
+    /// The filter as one id query, when it constrains nothing but `_id`.
+    fn id_query(&self, filter: &Filter) -> Result<Option<RangeQuery<DocumentId>>, DBError> {
+        if !only_id_fields(filter) {
+            return Ok(None);
         }
+        self.convert_id_query(id_filter_range(filter)).map(Some)
+    }
+
+    fn convert_id_query(&self, query: RangeQuery<Fv>) -> Result<RangeQuery<DocumentId>, DBError> {
+        let mut query = RangeQuery::try_convert_from(query).map_err(|source| DBError::Generic {
+            name: self.name.clone(),
+            source,
+        })?;
+        normalize_id_query(&mut query);
+        Ok(query)
+    }
+
+    /// Splits a filter into equality operands and one id query, when it is a
+    /// (nested) conjunction of nothing else and has at least one equality.
+    #[allow(clippy::type_complexity)]
+    fn equality_query<'a>(
+        &self,
+        filter: &'a Filter,
+    ) -> Result<Option<(Vec<(&'a str, &'a Fv)>, RangeQuery<DocumentId>)>, DBError> {
         let mut equalities = Vec::new();
         let mut id_queries = Vec::new();
-        for query in flat {
-            if only_id_fields(query) {
-                id_queries.push(Box::new(id_filter_range(query.clone())));
-            } else if let Filter::Field((name, RangeQuery::Eq(value))) = query {
-                equalities.push((name, value));
-            } else {
-                return None;
+        let mut operands = vec![filter];
+        while let Some(operand) = operands.pop() {
+            match operand {
+                _ if only_id_fields(operand) => {
+                    id_queries.push(Box::new(id_filter_range(operand)));
+                }
+                Filter::Field((name, RangeQuery::Eq(value))) => {
+                    equalities.push((name.as_str(), value));
+                }
+                Filter::And(nested) => operands.extend(nested.iter().map(|op| &**op)),
+                _ => return Ok(None),
             }
         }
         if equalities.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some((|| {
-            let mut indexes = Vec::new();
-            for (name, value) in equalities {
-                let index = self
-                    .btree_indexes
-                    .iter()
-                    .find(|index| index.name() == name)
-                    .ok_or_else(|| DBError::Index {
-                        name: self.name.clone(),
-                        source: format!("BTree index {name:?} not found").into(),
-                    })?;
-                let len = index.query_with(value, |ids| Some(ids.len())).unwrap_or(0);
-                indexes.push((len, index, value));
-            }
-            indexes.sort_by_key(|(len, ..)| *len);
-            let (_, driver, value) = indexes[0];
-            stats.index_keys += indexes.len();
-            let mut id_query = if id_queries.is_empty() {
-                RangeQuery::Ge(0)
-            } else {
-                RangeQuery::<u64>::try_convert_from(if id_queries.len() == 1 {
-                    *id_queries.pop().expect("one ID filter")
-                } else {
-                    RangeQuery::And(id_queries)
-                })
-                .map_err(|source| DBError::Generic {
-                    name: self.name.clone(),
-                    source,
-                })?
-            };
-            normalize_id_query(&mut id_query);
-            let Some((lo, hi)) = id_envelope(&id_query) else {
-                return Ok(Vec::new());
-            };
-            let ids = driver.ordered_ids(value)?.unwrap_or_default();
-            stats.ordered_snapshot_ids += ids.len();
-            let first = ids.partition_point(|id| *id < lo);
-            let last = ids.partition_point(|id| *id <= hi);
-            let posting = &ids[first..last];
-            // A short Include can span the entire posting. Both lists are
-            // sorted and unique, so walk the smaller one in page order.
-            let (scan, probe_posting) = match &id_query {
-                RangeQuery::Include(keys) if keys.len() < posting.len() => (keys.as_slice(), true),
-                _ => (posting, false),
-            };
-            let live = self.doc_ids.read();
-            let mut result = Vec::new();
-            let walk: Box<dyn Iterator<Item = &u64>> = if order.is_descending() {
-                Box::new(scan.iter().rev())
-            } else {
-                Box::new(scan.iter())
-            };
-            for &id in walk {
-                let matched = if probe_posting {
-                    stats.membership_probes += 1;
-                    posting.binary_search(&id).is_ok()
-                } else {
-                    stats.posting_ids += 1;
-                    matches_id_query(&id_query, id)
-                };
-                if !matched || !live.contains(&id) {
-                    continue;
-                }
-                let mut matches = true;
-                for (_, index, value) in &indexes[1..] {
-                    stats.membership_probes += 1;
-                    if !index.contains_id(value, id)? {
-                        matches = false;
-                        break;
-                    }
-                }
-                if matches {
-                    result.push(id);
-                }
-                if limit > 0 && result.len() == limit {
-                    break;
-                }
-            }
-            if order.is_descending() {
-                result.reverse();
-            }
-            Ok(result)
-        })())
+        let id_query = match id_queries.len() {
+            0 => RangeQuery::Ge(0),
+            1 => self.convert_id_query(*id_queries.remove(0))?,
+            _ => self.convert_id_query(RangeQuery::And(id_queries))?,
+        };
+        Ok(Some((equalities, id_query)))
     }
 
-    pub(super) fn filter_by_id(
+    /// Intersects equality postings in id order. A shared ordered snapshot of
+    /// the shortest one avoids holding index locks while testing the others
+    /// (which may belong to the same index).
+    fn equality_page(
         &self,
-        mut query: RangeQuery<DocumentId>,
-        candidates: Option<&FxHashSet<DocumentId>>,
+        equalities: &[(&str, &Fv)],
+        id_query: &RangeQuery<DocumentId>,
+        limit: usize,
+        order: ScanOrder,
+        stats: &mut QueryStats,
+    ) -> Result<Vec<DocumentId>, DBError> {
+        let settled = self.settled_below();
+        let mut postings = Vec::with_capacity(equalities.len());
+        for (name, value) in equalities {
+            let index = self.filter_index(name)?;
+            let len = index.query_with(value, |ids| Some(ids.len())).unwrap_or(0);
+            postings.push((len, index, *value));
+        }
+        postings.sort_by_key(|(len, ..)| *len);
+        stats.index_keys += postings.len();
+        let (_, driver, value) = postings[0];
+        let others = &postings[1..];
+        let Some((lo, hi)) = id_envelope(id_query) else {
+            return Ok(Vec::new());
+        };
+        let ids = driver.ordered_ids(value)?.unwrap_or_default();
+        stats.ordered_snapshot_ids += ids.len();
+        let first = ids.partition_point(|id| *id < lo);
+        let last = ids.partition_point(|id| *id <= hi);
+        let posting = &ids[first..last];
+
+        // One posting and a plain interval: the page is a slice of it.
+        let interval = !matches!(
+            id_query,
+            RangeQuery::Include(_) | RangeQuery::And(_) | RangeQuery::Or(_) | RangeQuery::Not(_)
+        );
+        if others.is_empty() && interval && posting.last().is_none_or(|id| *id < settled) {
+            let page = order.slice(posting, limit);
+            stats.posting_ids += page.len();
+            return Ok(page.to_vec());
+        }
+
+        // A short Include can span the entire posting. Both lists are sorted
+        // and unique, so walk the smaller one in page order.
+        let (scan, probe_posting) = match id_query {
+            RangeQuery::Include(keys) if keys.len() < posting.len() => (keys.as_slice(), true),
+            _ => (posting, false),
+        };
+        let mut result = Vec::new();
+        let walk: Box<dyn Iterator<Item = &u64>> = if order.is_descending() {
+            Box::new(scan.iter().rev())
+        } else {
+            Box::new(scan.iter())
+        };
+        'walk: for &id in walk {
+            let matched = if probe_posting {
+                stats.membership_probes += 1;
+                posting.binary_search(&id).is_ok()
+            } else {
+                stats.posting_ids += 1;
+                matches_id_query(id_query, id)
+            };
+            if !matched || (id >= settled && !self.contains(id)) {
+                continue;
+            }
+            for (_, index, value) in others {
+                stats.membership_probes += 1;
+                if !index.contains_id(value, id)? {
+                    continue 'walk;
+                }
+            }
+            result.push(id);
+            if limit > 0 && result.len() == limit {
+                break;
+            }
+        }
+        if order.is_descending() {
+            result.reverse();
+        }
+        Ok(result)
+    }
+
+    /// Answers a normalized id query from the id set.
+    fn filter_by_id(
+        &self,
+        query: &RangeQuery<DocumentId>,
         limit: usize,
         order: ScanOrder,
     ) -> Vec<DocumentId> {
-        normalize_id_query(&mut query);
         let live = self.doc_ids.read();
-        let composite = matches!(
-            query,
-            RangeQuery::And(_) | RangeQuery::Or(_) | RangeQuery::Not(_)
-        );
-        // Test each candidate when that is cheaper than walking the id set,
-        // and always for composites, whose envelope may span every id.
-        if let Some(candidates) = candidates
-            && (composite || candidates.len() < live.len())
-        {
-            let mut result: Vec<_> = candidates
-                .iter()
-                .copied()
-                .filter(|id| live.contains(id) && matches_id_query(&query, *id))
-                .collect();
-            result.sort_unstable();
-            order.truncate(&mut result, limit);
-            return result;
+        if let RangeQuery::Include(ids) = query {
+            let ids = ids.iter().copied().filter(|id| live.contains(id));
+            return order.collect(ids, limit);
         }
-        // Walks run in the caller's `order` and stop after `limit` hits;
-        // the result is ascending either way.
-        if let RangeQuery::Include(ids) = &query {
-            // Sorted and deduplicated above, like the B-tree's Include: a
-            // repeated id must not appear twice or fill the limit early.
-            return Self::collect_ids(
-                ids.iter().copied().filter(|id| live.contains(id)),
-                candidates,
-                None,
-                limit,
-                order,
-            );
-        }
-        // An inverted `Between` has no envelope and matches nothing, as in
-        // anda_db_btree, instead of panicking in `BTreeSet::range`.
-        let Some((lo, hi)) = id_envelope(&query) else {
+        // An inverted `Between` has no envelope and matches nothing.
+        let Some((lo, hi)) = id_envelope(query) else {
             return Vec::new();
         };
-        Self::collect_ids(
-            live.range(lo..=hi)
-                .filter(|id| matches_id_query(&query, *id)),
-            candidates,
-            None,
-            limit,
-            order,
-        )
-    }
-
-    /// Walks the whole id set from the end `order` asks for and returns the
-    /// ids that are in `candidates` (when given) and not in `exclude`,
-    /// stopping after `limit` hits (`0` = unbounded). Ascending on return.
-    pub(super) fn walk_complement(
-        &self,
-        exclude: &FxHashSet<DocumentId>,
-        candidates: Option<&FxHashSet<DocumentId>>,
-        limit: usize,
-        order: ScanOrder,
-    ) -> Vec<DocumentId> {
-        let doc_ids = self.doc_ids.read();
-        if let Some(candidates) = candidates {
-            let mut result: Vec<_> = candidates
-                .iter()
-                .copied()
-                .filter(|id| doc_ids.contains(id) && !exclude.contains(id))
-                .collect();
-            result.sort_unstable();
-            order.truncate(&mut result, limit);
-            return result;
-        }
-        Self::collect_ids(
-            doc_ids.range(0..=u64::MAX),
-            candidates,
-            Some(exclude),
-            limit,
-            order,
-        )
-    }
-
-    /// Collects from `ids` — ascending, as the id set stores them — the ids
-    /// that pass the `candidates` / `exclude` filters, walking from the end
-    /// `order` asks for and stopping after `limit` hits (`0` = unbounded).
-    /// The result is always ascending: the direction decides *which* ids a
-    /// bounded walk keeps, never how they are ordered.
-    pub(super) fn collect_ids(
-        ids: impl DoubleEndedIterator<Item = DocumentId>,
-        candidates: Option<&FxHashSet<DocumentId>>,
-        exclude: Option<&FxHashSet<DocumentId>>,
-        limit: usize,
-        order: ScanOrder,
-    ) -> Vec<DocumentId> {
-        let keep = |id: &DocumentId| {
-            candidates.is_none_or(|s| s.contains(id)) && exclude.is_none_or(|s| !s.contains(id))
-        };
-        let take = if limit > 0 { limit } else { usize::MAX };
-        if order.is_descending() {
-            let mut result: Vec<DocumentId> = ids.rev().filter(keep).take(take).collect();
-            result.reverse();
-            result
-        } else {
-            ids.filter(keep).take(take).collect()
-        }
+        let ids = live.range(lo..=hi);
+        order.collect(ids.filter(|id| matches_id_query(query, *id)), limit)
     }
 }
 
@@ -1177,22 +1090,18 @@ fn only_id_fields(filter: &Filter) -> bool {
     }
 }
 
-fn id_filter_range(filter: Filter) -> RangeQuery<Fv> {
+fn id_filter_range(filter: &Filter) -> RangeQuery<Fv> {
+    let nested = |filters: &[Box<Filter>]| {
+        filters
+            .iter()
+            .map(|f| Box::new(id_filter_range(f)))
+            .collect()
+    };
     match filter {
-        Filter::Field((_, query)) => query,
-        Filter::And(filters) => RangeQuery::And(
-            filters
-                .into_iter()
-                .map(|f| Box::new(id_filter_range(*f)))
-                .collect(),
-        ),
-        Filter::Or(filters) => RangeQuery::Or(
-            filters
-                .into_iter()
-                .map(|f| Box::new(id_filter_range(*f)))
-                .collect(),
-        ),
-        Filter::Not(filter) => RangeQuery::Not(Box::new(id_filter_range(*filter))),
+        Filter::Field((_, query)) => query.clone(),
+        Filter::And(filters) => RangeQuery::And(nested(filters)),
+        Filter::Or(filters) => RangeQuery::Or(nested(filters)),
+        Filter::Not(filter) => RangeQuery::Not(Box::new(id_filter_range(filter))),
     }
 }
 

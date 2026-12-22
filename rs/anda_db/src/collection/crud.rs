@@ -80,28 +80,22 @@ impl Collection {
         // id forever; a cancelled add poisons the handle and the reopen
         // repair scan (bounded by the allocation watermark) recovers or
         // retires the id.
-        let id = loop {
-            let cur = self.max_document_id.load(Ordering::Acquire);
-            let next = cur.checked_add(1).ok_or_else(|| DBError::Generic {
-                name: self.name.clone(),
-                source: "document id counter exhausted (u64::MAX)".into(),
-            })?;
-            if self
-                .max_document_id
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break next;
-            }
-        };
+        let id = self.begin_add()?;
+        let result = self.commit_add(id, doc).await;
+        self.adding.lock().remove(&id);
+        result.map(|()| id)
+    }
+
+    /// Indexes and stores `doc` under the freshly allocated `id`.
+    async fn commit_add(&self, id: DocumentId, mut doc: Document) -> Result<(), DBError> {
         doc.set_id(id);
         let path = Self::doc_path(id);
         let data = self.storage.encode_document(&path, &doc)?;
 
-        // Adds write no per-mutation intent. The durable allocation watermark
+        // Adds write no mutation record. The durable allocation watermark
         // guarantees the reopen repair scan enumerates every id that may have
         // a document object, so a committed-but-unacknowledged add is found
-        // there instead of through a WAL record.
+        // there instead of through the mutation log.
         self.ensure_allocation_watermark(id).await?;
         let _keys = self.unique_key_lease(&[&doc]).await?;
 
@@ -148,7 +142,7 @@ impl Collection {
 
         if let Err(err) = self
             .storage
-            .put_bytes(&path, data, crate::storage::PutMode::Create)
+            .put_document(&path, data, crate::storage::PutMode::Create)
             .await
         {
             self.rollback_indexes(id, undo, now_ms);
@@ -188,7 +182,7 @@ impl Collection {
             meta.stats.insert_count += 1;
         });
 
-        Ok(id)
+        Ok(())
     }
 
     /// Adds a new document to the collection from a serializable value.
@@ -228,12 +222,12 @@ impl Collection {
     ///
     /// # Durability
     ///
-    /// When an indexed field changes, `update` durably records the document's
-    /// previous indexed values before updating the index and document. A successful
-    /// call means the document object itself is durable; the next `flush`
-    /// commits the corresponding index/ids generation and removes the intent.
-    /// If the process stops first, collection open replays the intent and
-    /// makes the stored document authoritative for every index.
+    /// When an indexed field changes, `update` durably records the document id
+    /// before updating the index and document, once per document between two
+    /// flushes. A successful call means the document object itself is durable;
+    /// the next `flush` commits the corresponding index/ids generation and
+    /// removes the record. If the process stops first, collection open makes
+    /// the stored document authoritative for every index.
     ///
     /// # Arguments
     /// * `id` - The ID of the document to update
@@ -344,11 +338,9 @@ impl Collection {
             .filter(|_| fields_keys.iter().any(|name| indexed(name)))
         {
             let keys = self.unique_key_lease(&[old_doc, &doc]).await?;
-            // Persist the old indexable values before changing either side of
-            // the document/index pair. The intent is cleared only by a
-            // successful full flush after both sides are durable.
-            self.record_mutation_intent(id, Some(old_doc), Some(&doc))
-                .await?;
+            // Durable before either side of the document/index pair changes,
+            // and retired only by a full flush after both sides are durable.
+            self.record_mutation(id).await?;
 
             // update the indexes
             let rt: Result<(), DBError> = (|| {
@@ -429,12 +421,12 @@ impl Collection {
         // persist the updated document with update version
         if let Err(err) = self
             .storage
-            .put_bytes(&path, data, crate::storage::PutMode::Update(ver.into()))
+            .put_document(&path, data, crate::storage::PutMode::Update(ver.into()))
             .await
         {
             self.rollback_indexes(id, undo, now_ms);
             // The PUT outcome is unknown: the new document may be durable
-            // while memory was just rolled back. The retained intent plus a
+            // while memory was just rolled back. The retained record plus a
             // reopen reconcile the divergence; this handle must not continue.
             self.poison("Collection::update");
             return Err(err);
@@ -457,11 +449,11 @@ impl Collection {
     /// 3. Removes the document ID from the bitmap
     ///
     /// Deleting the object before the bitmap update means a crash in between
-    /// leaves a dead id that the reopen intent replay retires, instead of an
-    /// orphaned object beyond the repair scan window.
-    /// A durable mutation intent containing the old indexed values is written
-    /// before phase 1. It is retired only after a full flush, so reopening
-    /// after a crash can finish removing stale B-Tree, BM25 and HNSW entries.
+    /// leaves a dead id that reopen recovery retires, instead of an orphaned
+    /// object beyond the repair scan window.
+    /// The document id is durably recorded before phase 1. The record is
+    /// retired only after a full flush, so reopening after a crash can finish
+    /// removing stale B-Tree, BM25 and HNSW entries.
     ///
     /// # Cost
     ///
@@ -568,20 +560,15 @@ impl Collection {
             None
         };
 
-        if let Some(doc) = &doc {
-            self.record_mutation_intent(id, Some(doc), None).await?;
-        }
+        self.record_mutation(id).await?;
         if undecodable || dead {
-            self.record_mutation_intent(id, None, None).await?;
             // Neither case has indexed values to remove by key: an
             // undecodable document cannot be turned into them, and a dead id
             // has no document at all. Sweep the postings by id instead —
             // dropping only the id-set entry would leave phantom matches that
             // `query_ids` keeps returning and a unique key that keeps
-            // rejecting new documents. No pre-image intent can be recorded
-            // for either (the image would not decode on replay, or does not
-            // exist) and a purge has no value-keyed rollback; a crash or
-            // delete failure below leaves the object (if any) present but
+            // rejecting new documents. A purge has no value-keyed rollback;
+            // a delete failure below leaves the object (if any) present but
             // unindexed, and re-running `remove` completes the deletion.
             self.purge_dead_ids_from_indexes(&BTreeSet::from([id]), now_ms);
         }
@@ -621,8 +608,14 @@ impl Collection {
         // Phase 2: delete the document object before the bitmap so that a
         // failure here keeps the document visible (and recoverable) rather
         // than producing an orphan beyond the auto-repair scan window.
-        if (doc.is_some() || undecodable)
-            && let Err(err) = self.storage.delete(&path).await
+        let deleted = if dead {
+            Ok(())
+        } else {
+            self.storage.delete(&path).await
+        };
+        // An object that is already gone is what a removal asks for.
+        if let Err(err) = deleted
+            && !matches!(err, DBError::NotFound { .. })
         {
             self.rollback_indexes(id, undo, now_ms);
             log::error!(
@@ -632,8 +625,8 @@ impl Collection {
                 "Failed to delete document from storage: {err:?}",
             );
             // The DELETE outcome is unknown: the object may be gone while the
-            // bitmap and indexes were just restored. The retained intent plus
-            // a reopen complete the removal; this handle must not continue.
+            // bitmap and indexes were just restored. The retained record plus
+            // a reopen reconcile them; this handle must not continue.
             self.poison("Collection::remove");
             return Err(err);
         }

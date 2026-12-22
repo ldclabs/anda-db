@@ -581,7 +581,10 @@ mod tests {
             .unwrap(),
         );
         let _nexus = nexus::Nexus::connect(db.clone(), &[], 8192).await.unwrap();
-        fault.push_rule(FaultRule::fail_once(FaultOp::Put, ""));
+        // Something the shutdown has to persist. Losing only the storage
+        // statistics it also writes is not a failure.
+        db.set_extension("pending".into(), 1u64.into());
+        fault.push_rule(FaultRule::fail_once(FaultOp::Put, "db_meta.cbor"));
         let result = shutdown_database(
             db,
             ExecutionManager::new(1),

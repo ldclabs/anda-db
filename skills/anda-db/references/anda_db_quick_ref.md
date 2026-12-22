@@ -87,7 +87,7 @@ let removed: Option<Document> = collection.remove(id).await?;
   update is an error. `Fv::Null` clears an optional value; it is not a
   general field-deletion operation. Missing documents produce `NotFound`.
   After normalization, an unchanged update returns the current document without
-  writing an intent/document, rebuilding indexes, or incrementing mutation stats.
+  writing anything, rebuilding indexes, or incrementing mutation stats.
   Encoded-size rejection happens before any index or durable mutation.
 - `remove` returns `None` for an absent id. It can also purge an indexed id
   whose stored object is missing/corrupt, returning `None` after cleanup.

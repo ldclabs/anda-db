@@ -1,6 +1,71 @@
 //! Collection recovery implementation.
 use super::*;
 
+impl MutationLog {
+    /// Lists the records a crash or failed checkpoint left behind.
+    pub(super) async fn load(storage: &Storage, collection: &str) -> Result<Self, DBError> {
+        let mut records = storage
+            .list_meta(Some(Collection::MUTATION_LOG_PREFIX), None)
+            .map(|meta| async move {
+                let meta = meta?;
+                let relative =
+                    meta.location
+                        .prefix_match(storage.base_path())
+                        .ok_or_else(|| DBError::Storage {
+                            name: collection.to_string(),
+                            source: "mutation record outside the collection prefix".into(),
+                        })?;
+                let path = relative.collect::<Path>().to_string();
+                let recorded = path
+                    .strip_prefix(Collection::MUTATION_LOG_PREFIX)
+                    .and_then(|name| name.strip_prefix("doc_")?.strip_suffix(".cbor"))
+                    .and_then(|id| id.parse().ok());
+                let id = match recorded {
+                    Some(id) => Some(id),
+                    None => Self::legacy_id(storage, collection, &path).await?,
+                };
+                Ok::<_, DBError>((path, id))
+            })
+            .buffer_unordered(8);
+        let mut log = Self::default();
+        while let Some(record) = records.next().await {
+            let (path, id) = record?;
+            log.paths.insert(path);
+            log.ids.extend(id);
+        }
+        Ok(log)
+    }
+
+    /// Reads the id out of a record written before 0.15, which was named by a
+    /// sequence number and also held copies of the document. An unreadable
+    /// record must not make the collection unopenable (nothing would ever
+    /// clear it): it is skipped and deleted by the next checkpoint. Storage
+    /// failures propagate, retrying the open is the right answer to those.
+    async fn legacy_id(
+        storage: &Storage,
+        collection: &str,
+        path: &str,
+    ) -> Result<Option<DocumentId>, DBError> {
+        #[derive(Deserialize)]
+        struct LegacyIntent {
+            document_id: DocumentId,
+        }
+        let reason = match storage.fetch::<LegacyIntent>(path).await {
+            Ok((intent, _)) if intent.document_id > 0 => return Ok(Some(intent.document_id)),
+            Ok(_) => "it names the reserved document id 0".to_string(),
+            Err(err @ DBError::Serialization { .. }) => format!("{err:?}"),
+            Err(err) => return Err(err),
+        };
+        log::warn!(
+            action = "MutationLog::load",
+            collection,
+            path;
+            "Skipping unusable mutation record: {reason}",
+        );
+        Ok(None)
+    }
+}
+
 impl Collection {
     /// Fetches the stored documents of `ids` in order, `io_concurrency` at a
     /// time, bypassing the read cache: recovery and backfill scans must not
@@ -22,43 +87,18 @@ impl Collection {
             .buffered(self.io_concurrency())
     }
 
-    pub(super) fn remove_document_from_indexes(&self, id: DocumentId, doc: &Document, now_ms: u64) {
-        for index in &self.btree_indexes {
-            if let Some(value) = self.index_hooks.btree_index_value(index, doc)
-                && value.as_ref() != &FieldValue::Null
-            {
-                index.remove(id, &value, now_ms);
-            }
-        }
-        for index in &self.bm25_indexes {
-            if let Some(text) = self.index_hooks.bm25_index_value(index, doc) {
-                // BM25::remove is intentionally idempotent for replay: even
-                // after doc_tokens was removed by an earlier historical
-                // value, it still purges postings derived from `text`.
-                index.remove(id, &text, now_ms);
-            }
-        }
-        for index in &self.hnsw_indexes {
-            index.remove(id, now_ms);
-        }
-    }
-
     /// Makes every index describe `doc` exactly as it is stored now.
     ///
     /// The value-keyed postings derived from `doc` are removed first and then
     /// re-inserted, so the call is idempotent for a document that already
     /// reached some or all index objects (a crash between an index flush and
-    /// the storage checkpoint, or a replayed intent whose final state was
-    /// partially flushed) and never reports its own surviving posting as a
+    /// the checkpoint) and never reports its own surviving posting as a
     /// duplicate. Index failures stop recovery and are reported rather than
     /// hiding the conflict. A genuine conflict must be surfaced to the caller
     /// instead of silently certifying an incompletely indexed document.
     ///
     /// Each index's value is derived from `doc` **once** and drives both the
-    /// removal and the insert. Going through
-    /// [`Self::remove_document_from_indexes`] first would re-run every hook
-    /// and re-tokenize every BM25 text a second time, which doubles the cost
-    /// of a recovery scan over a large collection.
+    /// removal and the insert.
     pub(super) fn reindex_document(
         &self,
         id: DocumentId,
@@ -88,259 +128,53 @@ impl Collection {
         Ok(())
     }
 
-    /// Writes an add/update/remove intent before either the in-memory indexes
-    /// or the durable document object are changed.
-    pub(super) async fn record_mutation_intent(
-        &self,
-        id: DocumentId,
-        previous: Option<&Document>,
-        proposed: Option<&Document>,
-    ) -> Result<(), DBError> {
-        loop {
-            let sequence = self.next_mutation_sequence.fetch_add(1, Ordering::AcqRel);
-            let intent = MutationIntentRef {
-                sequence,
-                document_id: id,
-                previous,
-                proposed,
-                purge_by_id: previous.is_none() && proposed.is_none(),
-            };
-            let path = Self::mutation_intent_path(sequence);
-            match self.storage.create_intent(&path, &intent).await {
-                Ok(_) => {
-                    self.pending_mutations.lock().insert(sequence);
-                    return Ok(());
-                }
-                // A retained intent from an earlier process may use the same
-                // wall-clock-derived sequence. Advance until a free path is
-                // found instead of overwriting recovery evidence.
-                Err(DBError::AlreadyExists { .. }) => continue,
-                Err(err) => return Err(err),
-            }
+    /// Records durably that document `id` is about to change, unless a record
+    /// since the last checkpoint already covers it. The caller holds the
+    /// document's lock and changes neither the indexes nor the document
+    /// object before this returns.
+    pub(super) async fn record_mutation(&self, id: DocumentId) -> Result<(), DBError> {
+        if self.mutations.lock().ids.contains(&id) {
+            return Ok(());
         }
-    }
-
-    /// Loads the subset of durable mutation intents that is safe to use for
-    /// both schema-history recovery and mutation replay.
-    ///
-    /// A single unusable intent must never make the collection unopenable:
-    /// nothing clears it, so every reopen would fail identically, with no
-    /// operator escape hatch. Undecodable records, reserved document ids and
-    /// path/sequence mismatches are logged and returned as stale paths for the
-    /// next flush to retire.
-    pub(super) async fn load_mutation_intents(
-        &self,
-    ) -> Result<(BTreeMap<u64, MutationIntent>, BTreeSet<String>), DBError> {
-        let mut stream = self
-            .storage
-            .list_meta(Some(Self::MUTATION_INTENT_PREFIX), None)
-            .map(|meta| async move {
-                let meta = meta?;
-                let relative = meta
-                    .location
-                    .prefix_match(self.storage.base_path())
-                    .ok_or_else(|| DBError::Storage {
-                        name: self.name.clone(),
-                        source: "mutation intent outside collection prefix".into(),
-                    })?;
-                let path = relative.collect::<Path>().to_string();
-                let result = self.storage.fetch::<MutationIntent>(&path).await;
-                Ok::<_, DBError>((path, result))
-            })
-            .buffered(self.io_concurrency());
-        let mut intents = BTreeMap::<u64, MutationIntent>::new();
-        let mut stale_paths = BTreeSet::new();
-        while let Some(item) = stream.next().await {
-            let (path, result) = item?;
-            let intent = match result {
-                Ok((intent, _)) => intent,
-                // An intent object that no longer decodes carries no usable
-                // recovery information. Storage-level failures still
-                // propagate: those are transient and retrying the open is the
-                // right answer.
-                Err(err @ DBError::Serialization { .. }) => {
-                    log::warn!(
-                        action = "Collection::load_mutation_intents",
-                        collection = self.name;
-                        "Skipping undecodable mutation intent: {err:?}",
-                    );
-                    stale_paths.insert(path);
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            if intent.document_id == 0 {
-                log::warn!(
-                    action = "Collection::load_mutation_intents",
-                    collection = self.name,
-                    sequence = intent.sequence;
-                    "Skipping mutation intent with the reserved document id 0",
-                );
-                stale_paths.insert(path);
-                continue;
-            }
-            let expected_path = Self::mutation_intent_path(intent.sequence);
-            if path != expected_path {
-                log::warn!(
-                    action = "Collection::load_mutation_intents",
-                    collection = self.name,
-                    sequence = intent.sequence,
-                    path;
-                    "Skipping mutation intent whose path does not match its sequence",
-                );
-                stale_paths.insert(path);
-                continue;
-            }
-            intents.insert(intent.sequence, intent);
-        }
-        Ok((intents, stale_paths))
-    }
-
-    /// Replays intents left by a crash or failed flush. Historical values are
-    /// removed first; the document currently present in storage is then the
-    /// sole source of truth for both the bitmap and every derived index.
-    /// Unusable records found by [`Self::load_mutation_intents`] are retired
-    /// by the next flush.
-    pub(super) async fn replay_mutation_intents(&self) -> Result<usize, DBError> {
-        let (intents, stale_paths) = self.load_mutation_intents().await?;
-        *self.stale_mutation_intents.lock() = stale_paths;
-        if intents.is_empty() {
-            return Ok(0);
-        }
-
-        if let Some(last) = intents.last_key_value().map(|(sequence, _)| *sequence) {
-            self.next_mutation_sequence
-                .fetch_max(last.saturating_add(1), Ordering::AcqRel);
-        }
-        *self.pending_mutations.lock() = intents.keys().copied().collect();
-
-        self.reconcile_mutation_intents(&intents).await?;
-        Ok(intents.len())
-    }
-
-    pub(super) async fn reconcile_mutation_intents(
-        &self,
-        intents: &BTreeMap<u64, MutationIntent>,
-    ) -> Result<(), DBError> {
-        let now_ms = unix_ms();
-        let mut affected_ids = BTreeSet::new();
-        let mut unindexable_image_ids = BTreeSet::new();
-        for intent in intents.values() {
-            affected_ids.insert(intent.document_id);
-            if intent.purge_by_id {
-                unindexable_image_ids.insert(intent.document_id);
-            }
-            for candidate in [&intent.previous, &intent.proposed].into_iter().flatten() {
-                // A recorded pre/post image that no longer satisfies the
-                // current schema (e.g. after an upgrade) cannot be turned back
-                // into indexed values. Skip it rather than failing the open
-                // forever: the stored document below stays authoritative, and
-                // postings only the undecodable image could name are removed
-                // by the id sweep below before the document is re-indexed.
-                match Document::try_from_doc(self.schema(), candidate.clone()) {
-                    Ok(document) => {
-                        self.remove_document_from_indexes(intent.document_id, &document, now_ms)
-                    }
-                    Err(err) => {
-                        unindexable_image_ids.insert(intent.document_id);
-                        log::warn!(
-                            action = "Collection::reconcile_mutation_intents",
-                            collection = self.name,
-                            doc_id = intent.document_id,
-                            sequence = intent.sequence;
-                            "Skipping mutation intent image that does not match the schema: {err:?}",
-                        );
-                    }
-                }
-            }
-        }
-
-        // Index removal is value-keyed, so a posting under a key derived from
-        // an undecodable image would survive every later remove/re-add and
-        // become a permanent phantom (a unique B-tree key then rejects new
-        // documents with that value forever). Sweep those ids out of every
-        // index first; the re-index below restores the postings the current
-        // document actually owns.
-        if !unindexable_image_ids.is_empty() {
-            self.purge_dead_ids_from_indexes(&unindexable_image_ids, now_ms);
-        }
-
-        // Prefetch reads only. Apply recovered documents in id order, after
-        // all historical postings have been removed, just as the serial path.
-        let mut current_documents = self.fetch_documents(affected_ids);
-        while let Some((id, current)) = current_documents.next().await {
-            match current {
-                Ok(current) => {
-                    // Same tolerance as `repair_document`: a stored document
-                    // that does not match the schema is skipped (leaving the
-                    // bitmap untouched) instead of bricking every open.
-                    let current = match Document::try_from_doc(self.schema(), current) {
-                        Ok(current) => current,
-                        Err(err) => {
-                            self.max_document_id.fetch_max(id, Ordering::AcqRel);
-                            log::warn!(
-                                action = "Collection::reconcile_mutation_intents",
-                                collection = self.name,
-                                doc_id = id;
-                                "Skipping document that does not match the schema: {err:?}",
-                            );
-                            continue;
-                        }
-                    };
-                    // The final state may already have reached some index
-                    // objects during a partial flush; `reindex_document`
-                    // removes it before the insert so unique indexes cannot
-                    // reject their own surviving posting.
-                    self.reindex_document(id, &current, now_ms)?;
-                    self.max_document_id.fetch_max(id, Ordering::AcqRel);
-                    self.register_doc_id(id);
-                }
-                Err(DBError::NotFound { .. }) => {
-                    // Complete a crashed remove. HNSW can be purged by id even
-                    // when no historical vector could be decoded.
-                    for index in &self.hnsw_indexes {
-                        index.remove(id, now_ms);
-                    }
-                    self.unregister_doc_id(id);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        self.update_metadata(|meta| meta.stats.version += 1);
+        let path = Self::mutation_record_path(id);
+        // A failed write may still have stored the record: have the next
+        // checkpoint delete it either way.
+        self.mutations.lock().paths.insert(path.clone());
+        self.storage.put(&path, &id, None).await?;
+        self.mutations.lock().ids.insert(id);
         Ok(())
     }
 
-    pub(super) async fn clear_mutation_intents(&self) -> Result<(), DBError> {
-        let sequences: Vec<_> = self.pending_mutations.lock().iter().copied().collect();
-        let stale: Vec<_> = self.stale_mutation_intents.lock().iter().cloned().collect();
-        let paths = sequences
-            .into_iter()
-            .map(|seq| (Self::mutation_intent_path(seq), Some(seq)))
-            .chain(stale.into_iter().map(|path| (path, None)));
+    /// Deletes the records covered by the checkpoint that just completed. The
+    /// caller holds the exclusive operation gate.
+    ///
+    /// A record that cannot be deleted is harmless: replaying it re-reads the
+    /// stored document. It is retried by the next checkpoint, and because the
+    /// failed request may have succeeded after all, its document counts as
+    /// unrecorded from here on.
+    pub(super) async fn retire_mutation_log(&self) {
+        let paths = {
+            let mut log = self.mutations.lock();
+            log.ids.clear();
+            std::mem::take(&mut log.paths)
+        };
         let mut deletes = futures::stream::iter(paths)
-            .map(|(path, seq)| async move {
+            .map(|path| async move {
                 match self.storage.delete(&path).await {
-                    Ok(()) | Err(DBError::NotFound { .. }) => {
-                        if let Some(seq) = seq {
-                            self.pending_mutations.lock().remove(&seq);
-                        } else {
-                            self.stale_mutation_intents.lock().remove(&path);
-                        }
-                        Ok(())
+                    Ok(()) | Err(DBError::NotFound { .. }) => {}
+                    Err(err) => {
+                        log::warn!(
+                            action = "Collection::retire_mutation_log",
+                            collection = self.name,
+                            path;
+                            "Failed to delete a mutation record, retrying later: {err:?}",
+                        );
+                        self.mutations.lock().paths.insert(path);
                     }
-                    Err(err) => Err(err),
                 }
             })
             .buffer_unordered(self.io_concurrency());
-        // Drain every admitted delete before returning a failure.
-        let mut error = None;
-        while let Some(result) = deletes.next().await {
-            if let Err(err) = result {
-                error.get_or_insert(err);
-            }
-        }
-        error.map_or(Ok(()), Err)
+        while deletes.next().await.is_some() {}
     }
 
     /// Reconciles the in-memory state with the document objects actually
@@ -351,8 +185,8 @@ impl Collection {
     /// - bitmap ids without a backing object are dropped.
     ///
     /// This is an explicit **maintenance API**: unlike the bounded
-    /// crash-recovery scan that runs on open ([`Self::auto_repair_indexes`],
-    /// which probes only the checkpoint-to-allocation-watermark window), it
+    /// crash recovery that runs on open ([`Self::recover`], which probes only
+    /// the checkpoint-to-allocation-watermark window), it
     /// lists the entire `data/` prefix — O(number of documents) in listing
     /// cost. An exclusive operation lease drains writers before the scan.
     /// Use it from an admin task when document counts look inconsistent.
@@ -426,6 +260,9 @@ impl Collection {
         let dropped = dead_ids.len();
         self.heal_missing_docs(&dead_ids, now_ms);
 
+        if recovered > 0 {
+            self.update_metadata(|meta| meta.stats.version += 1);
+        }
         if recovered > 0 || dropped > 0 {
             log::warn!(
                 action = "Collection::reconcile_storage",
@@ -439,35 +276,48 @@ impl Collection {
         Ok((recovered, dropped))
     }
 
-    /// Crash-recovery scan run on open, after mutation-intent replay.
+    /// Crash recovery, run once before a reopened handle serves its first
+    /// operation. The document objects in storage are authoritative; two sets
+    /// of them may disagree with the persisted indexes and id bitmap:
     ///
-    /// Every id that may have a document object lies in
-    /// `checkpoint+1 ..= max(max_document_id, allocation watermark)`: an add
-    /// publishes the durable watermark before its document object can exist
-    /// (see [`Self::ensure_allocation_watermark`]). The scan probes that
-    /// exact window — holes (failed or cancelled adds, removed documents)
-    /// read as one cheap NotFound each — so no consecutive-miss heuristics
-    /// are needed and no committed document can be skipped. The window is
-    /// bounded by the mutations since the last successful flush plus one
-    /// watermark stride.
-    pub(super) async fn auto_repair_indexes(&self) -> Result<usize, DBError> {
-        let check_point = self.storage.stats().check_point;
+    /// - documents recorded in the [`MutationLog`]. Their ids are purged from
+    ///   every index first, because nothing tells which values they were
+    ///   indexed under.
+    /// - documents added after the last checkpoint. Every id that may have an
+    ///   object lies in `checkpoint+1 ..= max(max_document_id, allocation
+    ///   watermark)`: an add publishes the durable watermark before its
+    ///   document object can exist (see
+    ///   [`Self::ensure_allocation_watermark`]). Holes in that window (failed
+    ///   or cancelled adds, removed documents) read as one cheap NotFound
+    ///   each.
+    pub(super) async fn recover(&self) -> Result<(), DBError> {
+        let recorded: BTreeSet<DocumentId> = self.mutations.lock().ids.iter().copied().collect();
+        let now_ms = unix_ms();
+        let mut changed = !recorded.is_empty();
+        if changed {
+            self.purge_dead_ids_from_indexes(&recorded, now_ms);
+        }
+
+        let check_point = self.metadata.read().stats.check_point;
         let scan_max = self
             .max_document_id
             .load(Ordering::Acquire)
             .max(self.durable_alloc_watermark.load(Ordering::Acquire));
-
-        let now_ms = unix_ms();
-        let mut fixed = 0;
-        let mut documents = self.fetch_documents(
-            check_point
-                .checked_add(1)
-                .into_iter()
-                .flat_map(move |start| start..=scan_max),
-        );
+        let window = check_point
+            .checked_add(1)
+            .into_iter()
+            .flat_map(move |start| start..=scan_max);
+        let in_window = move |id: &DocumentId| *id > check_point && *id <= scan_max;
+        let recorded = recorded.into_iter().filter(move |id| !in_window(id));
+        let mut documents = self.fetch_documents(recorded.chain(window));
         while let Some((id, result)) = documents.next().await {
             match result {
-                Err(DBError::NotFound { .. }) => {}
+                Ok(doc) => {
+                    self.repair_document(id, doc, now_ms)?;
+                    changed = true;
+                }
+                // Completes a removal the crash interrupted.
+                Err(DBError::NotFound { .. }) => changed |= self.unregister_doc_id(id),
                 Err(err @ DBError::Serialization { .. }) => {
                     self.max_document_id.fetch_max(id, Ordering::AcqRel);
                     self.recovery_issues.write().insert(id, err.to_string());
@@ -479,22 +329,16 @@ impl Collection {
                 // A transient failure cannot be certified as recovered by a
                 // later checkpoint. Abort, leaving all durable recovery data.
                 Err(err) => return Err(err),
-                Ok(doc) => {
-                    if self.repair_document(id, doc, now_ms)? {
-                        fixed += 1;
-                    }
-                }
             }
         }
 
-        if fixed > 0 {
+        if changed {
             // Make the recovery observable to the version watermark so the
-            // flush that follows in the open path persists the repaired
-            // bitmap instead of taking the no-change fast path.
+            // flush that follows in the open path persists it and advances
+            // the checkpoint.
             self.update_metadata(|meta| meta.stats.version += 1);
         }
-
-        Ok(fixed)
+        Ok(())
     }
 
     /// Registers a document found in storage into the in-memory id set and
@@ -532,15 +376,7 @@ impl Collection {
         };
 
         self.reindex_document(id, &doc, now_ms)?;
-        let is_new = self.register_doc_id(id);
-
-        if is_new {
-            self.update_metadata(|meta| {
-                meta.stats.version += 1;
-            });
-        }
-
-        Ok(is_new)
+        Ok(self.register_doc_id(id))
     }
 
     pub(super) async fn try_upgrade_schema(
@@ -578,23 +414,14 @@ impl Collection {
 
         let mut old_schema = self.schema.clone();
         if !old_schema.has_upgrade_history() {
-            // Recover before changing the schema, and before replay/pruning
-            // can erase retired indexes or nested keys. Include unregistered
-            // documents as well as both images of every durable intent.
-            // A failed scan leaves the collection metadata untouched.
+            // Recover before changing the schema, and before pruning can
+            // erase retired indexes or nested keys. Include unregistered
+            // documents. A failed scan leaves the collection metadata
+            // untouched.
             let mut recovery = old_schema.history_recovery();
             let mut documents = self.storage.list::<DocumentOwned>(Some("data/"), None);
             while let Some(document) = documents.next().await {
                 recovery.observe(&document?.0)?;
-            }
-            let (intents, _) = self.load_mutation_intents().await?;
-            for intent in intents.values() {
-                for image in [intent.previous.as_ref(), intent.proposed.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    recovery.observe(image)?;
-                }
             }
             old_schema = Arc::new(recovery.finish());
         }

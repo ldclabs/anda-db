@@ -4,11 +4,11 @@ use cbor2::to_canonical_vec;
 use ic_auth_types::ByteBufB64;
 use parking_lot::RwLock;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeSet, fmt::Debug, hash::Hash, str::FromStr, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, fmt::Debug, hash::Hash, str::FromStr, sync::Arc};
 
 pub use anda_db_btree::{BTreeConfig, BTreeMetadata, BTreeStats, RangeQuery};
 
-use super::from_virtual_field_name;
+use super::{IndexFlush, from_virtual_field_name};
 use crate::{
     error::DBError,
     schema::{BoxError, DocumentId, Fe, Ft, Fv, as_wildcard_map},
@@ -17,6 +17,10 @@ use crate::{
 };
 
 /// Collection-level typed B-tree index wrapper.
+///
+/// Collection-owned indexes are handed out by reference for reading; only the
+/// collection may change them, because every change must go through its
+/// operation gate and mutation log.
 ///
 /// AndaDB supports B-tree indexes over scalar `u64`, `i64`, text, and byte
 /// values. Array and map fields are indexed by their elements or map keys when
@@ -81,25 +85,6 @@ impl Debug for BTree {
     }
 }
 
-impl PartialEq for &BTree {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (BTree::I64(a), BTree::I64(b)) => a.name == b.name,
-            (BTree::U64(a), BTree::U64(b)) => a.name == b.name,
-            (BTree::String(a), BTree::String(b)) => a.name == b.name,
-            (BTree::Bytes(a), BTree::Bytes(b)) => a.name == b.name,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for &BTree {}
-impl Hash for &BTree {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        with_inner!(self, |btree| btree.name.hash(state))
-    }
-}
-
 /// Resolves the key type a B-tree index uses for a declared field type:
 /// at most one `Option` layer is unwrapped, then at most one homogeneous
 /// container layer — an `Array` of a single element type (indexed by its
@@ -148,23 +133,62 @@ where
     /// reconciled in place — the error propagates, the collection poisons
     /// its handle and recovery happens on reopen.
     metadata_version: Arc<RwLock<ObjectVersion>>,
-    flush_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A native key type of the lower-level index.
+trait IndexKey: Clone {
+    /// The one conversion from field values to keys. An integer is accepted
+    /// in either signedness when it fits: generic CBOR reads a non-negative
+    /// `I64` back as `U64`, and treating the two as different keys would leak
+    /// the old posting on the next update.
+    fn from_value(value: &Fv) -> Result<Cow<'_, Self>, BoxError>;
+}
+
+impl IndexKey for u64 {
+    fn from_value(value: &Fv) -> Result<Cow<'_, Self>, BoxError> {
+        value.try_into().map(Cow::Owned)
+    }
+}
+
+impl IndexKey for i64 {
+    fn from_value(value: &Fv) -> Result<Cow<'_, Self>, BoxError> {
+        value.try_into().map(Cow::Owned)
+    }
+}
+
+impl IndexKey for String {
+    fn from_value(value: &Fv) -> Result<Cow<'_, Self>, BoxError> {
+        value.try_into().map(Cow::Borrowed)
+    }
+}
+
+impl IndexKey for Vec<u8> {
+    fn from_value(value: &Fv) -> Result<Cow<'_, Self>, BoxError> {
+        value.try_into().map(Cow::Borrowed)
+    }
+}
+
+/// The values a collection is indexed under: the elements of an array or the
+/// keys of a map. `None` for scalars, which are indexed as they are.
+fn elements(value: &Fv) -> Option<Cow<'_, [Fv]>> {
+    match value {
+        Fv::Array(values) => Some(Cow::Borrowed(values)),
+        Fv::Map(values) => Some(values.keys().cloned().map(Fv::from).collect()),
+        _ => None,
+    }
 }
 
 impl BTree {
-    /// Lock identities use exactly the native key conversion used by insert,
-    /// including non-negative I64/U64 aliases, arrays and wildcard map keys.
+    /// Lock identities use exactly the native key conversion used by insert.
     pub(crate) fn lock_stripes(&self, value: &Fv, stripes: usize) -> Result<Vec<usize>, DBError> {
         use std::hash::Hasher;
-        let values = match value {
-            Fv::Null => return Ok(Vec::new()),
-            Fv::Array(values) => values.clone(),
-            Fv::Map(values) => values.keys().cloned().map(Fv::from).collect(),
-            scalar => vec![scalar.clone()],
-        };
+        if value == &Fv::Null {
+            return Ok(Vec::new());
+        }
+        let values = elements(value).unwrap_or(Cow::Borrowed(std::slice::from_ref(value)));
         with_typed_inner!(self, |btree, Key| {
             Ok(self
-                .convert_array_values::<Key, _>(values)?
+                .keys_of::<Key>(&values)?
                 .into_iter()
                 .map(|value| {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -223,7 +247,7 @@ impl BTree {
     }
 
     /// Creates a new persisted single-field B-tree index.
-    pub async fn new(field: Fe, storage: Storage, now_ms: u64) -> Result<Self, DBError> {
+    pub(crate) async fn new(field: Fe, storage: Storage, now_ms: u64) -> Result<Self, DBError> {
         let config = BTreeConfig {
             bucket_overload_size: storage.bucket_overload_size(),
             allow_duplicates: !field.unique(),
@@ -243,7 +267,7 @@ impl BTree {
     ///
     /// Multi-field indexes store a deterministic byte key composed from each
     /// configured field value.
-    pub async fn with_virtual_field(
+    pub(crate) async fn with_virtual_field(
         fields: Vec<String>,
         storage: Storage,
         now_ms: u64,
@@ -275,7 +299,11 @@ impl BTree {
     /// `bootstrap` must still load it — refusing here would make the
     /// collection unopenable, and removing the index requires an open
     /// collection.
-    pub async fn bootstrap(name: String, ft: &Ft, storage: Storage) -> Result<Self, DBError> {
+    pub(crate) async fn bootstrap(
+        name: String,
+        ft: &Ft,
+        storage: Storage,
+    ) -> Result<Self, DBError> {
         let mut key_type = key_type_of(ft);
         if let Ft::Map(v) = &key_type
             && v.len() == 1
@@ -364,28 +392,34 @@ impl BTree {
         with_inner!(self, |btree| btree.index.metadata())
     }
 
-    fn convert_array_values<FV, I>(&self, field_values: I) -> Result<Vec<FV>, DBError>
+    fn key_error(&self, source: BoxError) -> DBError {
+        DBError::Index {
+            name: self.name().to_string(),
+            source,
+        }
+    }
+
+    fn key_of<'a, K: IndexKey>(&self, value: &'a Fv) -> Result<Cow<'a, K>, DBError> {
+        K::from_value(value).map_err(|source| self.key_error(source))
+    }
+
+    fn keys_of<K: IndexKey>(&self, values: &[Fv]) -> Result<Vec<K>, DBError> {
+        let keys = values.iter().map(|value| self.key_of::<K>(value));
+        keys.map(|key| key.map(Cow::into_owned)).collect()
+    }
+
+    fn typed_query<K>(&self, query: RangeQuery<Fv>) -> Result<RangeQuery<K>, DBError>
     where
-        I: IntoIterator<Item = Fv>,
-        FV: TryFrom<Fv, Error = BoxError>,
+        K: Ord + TryFrom<Fv, Error = BoxError>,
     {
-        let name = self.name().to_string();
-        field_values
-            .into_iter()
-            .map(|val| {
-                FV::try_from(val).map_err(|source| DBError::Index {
-                    name: name.clone(),
-                    source,
-                })
-            })
-            .collect()
+        RangeQuery::try_convert_from(query).map_err(|source| self.key_error(source))
     }
 
     /// Inserts an indexed value for `doc_id`.
     ///
     /// `Null` values are ignored. Array values are expanded into multiple keys,
     /// and map values index their keys.
-    pub fn insert(
+    pub(crate) fn insert(
         &self,
         doc_id: DocumentId,
         field_value: &Fv,
@@ -394,208 +428,72 @@ impl BTree {
         if field_value == &Fv::Null {
             return Ok(false);
         }
-
-        if let Fv::Array(vals) = field_value {
-            return self
-                .insert_array(doc_id, vals.clone(), now_ms)
-                .map(|n| n > 0);
-        } else if let Fv::Map(vals) = field_value {
-            return self
-                .insert_array(
-                    doc_id,
-                    vals.keys().map(|k| Fv::from(k.clone())).collect(),
-                    now_ms,
-                )
-                .map(|n| n > 0);
-        }
-
-        match (&self, field_value) {
-            (BTree::I64(btree), Fv::I64(val)) => btree
-                .index
-                .insert(doc_id, *val, now_ms)
-                .map_err(DBError::from),
-            // Defense in depth: a non-negative I64 field value is observed
-            // as U64 when read back through generic CBOR (documents are
-            // normalized at materialization, but hooks or older data may
-            // still surface the read-back shape). Silently mismatching here
-            // would corrupt the index (see the same arm in `remove`).
-            (BTree::I64(btree), Fv::U64(val)) if *val <= i64::MAX as u64 => btree
-                .index
-                .insert(doc_id, *val as i64, now_ms)
-                .map_err(DBError::from),
-            (BTree::U64(btree), Fv::U64(val)) => btree
-                .index
-                .insert(doc_id, *val, now_ms)
-                .map_err(DBError::from),
-            (BTree::String(btree), Fv::Text(val)) => btree
-                .index
-                .insert(doc_id, val.clone(), now_ms)
-                .map_err(DBError::from),
-            (BTree::Bytes(btree), Fv::Bytes(val)) => btree
-                .index
-                .insert(doc_id, val.clone(), now_ms)
-                .map_err(DBError::from),
-            (_, v) => Err(DBError::Index {
-                name: self.name().to_string(),
-                source: format!("{:?}: field value type mismatch: {:?}", self, v).into(),
-            }),
-        }
-    }
-
-    fn insert_array(
-        &self,
-        doc_id: DocumentId,
-        field_values: Vec<Fv>,
-        now_ms: u64,
-    ) -> Result<usize, DBError> {
         with_typed_inner!(self, |btree, Key| {
-            let values = self.convert_array_values::<Key, _>(field_values)?;
-            btree
-                .index
-                .insert_array(doc_id, values, now_ms)
-                .map_err(DBError::from)
+            if let Some(values) = elements(field_value) {
+                let keys = self.keys_of::<Key>(&values)?;
+                return Ok(btree.index.insert_array(doc_id, keys, now_ms)? > 0);
+            }
+            let key = self.key_of::<Key>(field_value)?.into_owned();
+            Ok(btree.index.insert(doc_id, key, now_ms)?)
         })
     }
 
-    /// Removes an indexed value for `doc_id`.
-    pub fn remove(&self, doc_id: DocumentId, field_value: &Fv, now_ms: u64) -> bool {
+    /// Removes an indexed value for `doc_id`. A value that cannot be a key of
+    /// this index was never inserted.
+    pub(crate) fn remove(&self, doc_id: DocumentId, field_value: &Fv, now_ms: u64) -> bool {
         if field_value == &Fv::Null {
             return false;
         }
-
-        if let Fv::Array(vals) = field_value {
-            return self
-                .remove_array(doc_id, vals.clone(), now_ms)
-                .map(|n| n > 0)
-                .unwrap_or_default();
-        } else if let Fv::Map(vals) = field_value {
-            return self
-                .remove_array(
-                    doc_id,
-                    vals.keys().map(|k| Fv::from(k.clone())).collect(),
-                    now_ms,
-                )
-                .map(|n| n > 0)
-                .unwrap_or_default();
-        }
-
-        match (&self, field_value) {
-            (BTree::I64(btree), Fv::I64(val)) => btree.index.remove(doc_id, *val, now_ms),
-            // Tolerate the U64 read-back shape of a non-negative I64 value:
-            // falling through to the `_ => false` arm would silently leak
-            // the index entry (phantom matches after update/remove).
-            (BTree::I64(btree), Fv::U64(val)) if *val <= i64::MAX as u64 => {
-                btree.index.remove(doc_id, *val as i64, now_ms)
+        with_typed_inner!(self, |btree, Key| {
+            if let Some(values) = elements(field_value) {
+                return self
+                    .keys_of::<Key>(&values)
+                    .is_ok_and(|keys| btree.index.remove_array(doc_id, keys, now_ms) > 0);
             }
-            (BTree::U64(btree), Fv::U64(val)) => btree.index.remove(doc_id, *val, now_ms),
-            (BTree::String(btree), Fv::Text(val)) => {
-                btree.index.remove(doc_id, val.clone(), now_ms)
-            }
-            (BTree::Bytes(btree), Fv::Bytes(val)) => {
-                btree.index.remove(doc_id, val.clone(), now_ms)
-            }
-            _ => false,
-        }
+            self.key_of::<Key>(field_value)
+                .is_ok_and(|key| btree.index.remove(doc_id, key.into_owned(), now_ms))
+        })
     }
 
     /// Updates the indexed value for `doc_id`.
     ///
     /// Returns `true` if the index changed.
-    pub fn update(
+    pub(crate) fn update(
         &self,
         doc_id: DocumentId,
         old_value: &Fv,
         new_value: &Fv,
         now_ms: u64,
     ) -> Result<bool, DBError> {
-        if self.values_equal(old_value, new_value) {
+        if old_value == new_value {
             return Ok(false);
         }
-
         if old_value == &Fv::Null {
             return self.insert(doc_id, new_value, now_ms);
         }
-
         if new_value == &Fv::Null {
             return Ok(self.remove(doc_id, old_value, now_ms));
         }
-
-        if let Fv::Array(new_value) = new_value
-            && let Fv::Array(old_value) = old_value
-        {
-            return self
-                .batch_update(doc_id, old_value, new_value, now_ms)
-                .map(|(r, i)| i > 0 || r > 0);
-        } else if let Fv::Map(new_value) = new_value
-            && let Fv::Map(old_value) = old_value
-        {
-            return self
-                .batch_update(
-                    doc_id,
-                    &old_value
-                        .keys()
-                        .map(|k| Fv::from(k.clone()))
-                        .collect::<Vec<_>>(),
-                    &new_value
-                        .keys()
-                        .map(|k| Fv::from(k.clone()))
-                        .collect::<Vec<_>>(),
-                    now_ms,
-                )
-                .map(|(r, i)| i > 0 || r > 0);
-        }
-
-        let rt1 = self.insert(doc_id, new_value, now_ms)?;
-        let rt2 = self.remove(doc_id, old_value, now_ms);
-        Ok(rt1 || rt2)
-    }
-
-    /// Compares values after applying the scalar key canonicalization used by
-    /// this index. In particular, generic CBOR read-back represents a
-    /// non-negative I64 as U64, even though both variants address the same
-    /// underlying `i64` posting.
-    fn values_equal(&self, left: &Fv, right: &Fv) -> bool {
-        if left == right {
-            return true;
-        }
-
-        matches!(
-            (self, left, right),
-            (BTree::I64(_), Fv::I64(i), Fv::U64(u))
-                | (BTree::I64(_), Fv::U64(u), Fv::I64(i))
-                if *i >= 0 && *i as u64 == *u
-        )
-    }
-
-    fn remove_array(
-        &self,
-        doc_id: DocumentId,
-        field_values: Vec<Fv>,
-        now_ms: u64,
-    ) -> Result<usize, DBError> {
         with_typed_inner!(self, |btree, Key| {
-            let values = self.convert_array_values::<Key, _>(field_values)?;
-            Ok(btree.index.remove_array(doc_id, values, now_ms))
-        })
-    }
-
-    /// Applies an array-style batch update and returns `(removed, inserted)`.
-    pub fn batch_update(
-        &self,
-        doc_id: DocumentId,
-        old_field_values: &[Fv],
-        new_field_values: &[Fv],
-        now_ms: u64,
-    ) -> Result<(usize, usize), DBError> {
-        with_typed_inner!(self, |btree, Key| {
-            let old_field_values =
-                self.convert_array_values::<Key, _>(old_field_values.iter().cloned())?;
-            let new_field_values =
-                self.convert_array_values::<Key, _>(new_field_values.iter().cloned())?;
-            Ok(btree
-                .index
-                .batch_update(doc_id, old_field_values, new_field_values, now_ms)?)
-        })
+            match (elements(old_value), elements(new_value)) {
+                (Some(old), Some(new)) => {
+                    let (old, new) = (self.keys_of::<Key>(&old)?, self.keys_of::<Key>(&new)?);
+                    let (removed, inserted) = btree.index.batch_update(doc_id, old, new, now_ms)?;
+                    return Ok(removed > 0 || inserted > 0);
+                }
+                // Two values may still be the same key, see `IndexKey`.
+                (None, None) => {
+                    if let Ok(old) = Key::from_value(old_value)
+                        && old == self.key_of::<Key>(new_value)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        });
+        let inserted = self.insert(doc_id, new_value, now_ms)?;
+        Ok(self.remove(doc_id, old_value, now_ms) || inserted)
     }
 
     /// Intersects a candidate set through posting membership, without scanning
@@ -606,11 +504,7 @@ impl BTree {
         candidates: &rustc_hash::FxHashSet<u64>,
     ) -> Result<(Vec<u64>, usize), DBError> {
         with_typed_inner!(self, |btree, Key| {
-            let query =
-                RangeQuery::<Key>::try_convert_from(query).map_err(|source| DBError::Index {
-                    name: self.name().into(),
-                    source,
-                })?;
+            let query = self.typed_query::<Key>(query)?;
             btree
                 .index
                 .intersect_ids(query, candidates)
@@ -625,11 +519,7 @@ impl BTree {
         cap: usize,
     ) -> Result<usize, DBError> {
         with_typed_inner!(self, |btree, Key| {
-            let query =
-                RangeQuery::<Key>::try_convert_from(query).map_err(|source| DBError::Index {
-                    name: self.name().into(),
-                    source,
-                })?;
+            let query = self.typed_query::<Key>(query)?;
             btree
                 .index
                 .estimate_cardinality(query, cap)
@@ -641,43 +531,16 @@ impl BTree {
     /// that is safe to use outside locks.
     pub fn ordered_ids(&self, value: &Fv) -> Result<Option<Arc<Vec<u64>>>, DBError> {
         with_typed_inner!(self, |btree, Key| {
-            let RangeQuery::Eq(key) = RangeQuery::<Key>::try_convert_from(RangeQuery::Eq(
-                value.clone(),
-            ))
-            .map_err(|source| DBError::Index {
-                name: self.name().into(),
-                source,
-            })?
-            else {
-                unreachable!()
-            };
-            Ok(btree.index.ordered_ids(&key))
+            let key = self.key_of::<Key>(value)?;
+            Ok(btree.index.ordered_ids(key.as_ref()))
         })
     }
 
     /// Tests one equality posting's membership without copying it.
     pub fn contains_id(&self, value: &Fv, id: u64) -> Result<bool, DBError> {
-        match (self, value) {
-            (BTree::U64(tree), Fv::U64(key)) => return Ok(tree.index.contains_id(key, &id)),
-            (BTree::I64(tree), Fv::I64(key)) => return Ok(tree.index.contains_id(key, &id)),
-            (BTree::String(tree), Fv::Text(key)) => return Ok(tree.index.contains_id(key, &id)),
-            (BTree::Bytes(tree), Fv::Bytes(key)) => return Ok(tree.index.contains_id(key, &id)),
-            _ => {}
-        }
-        // Preserve the accepted numeric aliases and errors through the common
-        // conversion path; ordinary text/byte membership allocates nothing.
         with_typed_inner!(self, |btree, Key| {
-            let RangeQuery::Eq(key) = RangeQuery::<Key>::try_convert_from(RangeQuery::Eq(
-                value.clone(),
-            ))
-            .map_err(|source| DBError::Index {
-                name: self.name().into(),
-                source,
-            })?
-            else {
-                unreachable!()
-            };
-            Ok(btree.index.contains_id(&key, &id))
+            let key = self.key_of::<Key>(value)?;
+            Ok(btree.index.contains_id(key.as_ref(), &id))
         })
     }
 
@@ -686,19 +549,11 @@ impl BTree {
     where
         F: FnOnce(&Vec<DocumentId>) -> Option<R>,
     {
-        match (self, field_value) {
-            (BTree::I64(btree), Fv::I64(val)) => btree.index.query_with(val, f),
-            // Tolerate the U64 read-back shape of a non-negative I64 value,
-            // mirroring `insert` / `remove` (range queries already tolerate
-            // it through `TryFrom<Fv> for i64`).
-            (BTree::I64(btree), Fv::U64(val)) if *val <= i64::MAX as u64 => {
-                btree.index.query_with(&(*val as i64), f)
-            }
-            (BTree::U64(btree), Fv::U64(val)) => btree.index.query_with(val, f),
-            (BTree::String(btree), Fv::Text(val)) => btree.index.query_with(val, f),
-            (BTree::Bytes(btree), Fv::Bytes(val)) => btree.index.query_with(val, f),
-            _ => None,
-        }
+        with_typed_inner!(self, |btree, Key| {
+            btree
+                .index
+                .query_with(Key::from_value(field_value).ok()?.as_ref(), f)
+        })
     }
 
     /// Runs a range query and feeds each matching id list to `f`.
@@ -727,12 +582,8 @@ impl BTree {
     where
         F: FnMut(&[DocumentId]) -> bool,
     {
-        let type_error = |source: BoxError| DBError::Index {
-            name: self.name().to_string(),
-            source,
-        };
         with_typed_inner!(self, |btree, Key| {
-            let q = RangeQuery::<Key>::try_convert_from(query).map_err(type_error)?;
+            let q = self.typed_query::<Key>(query)?;
             let cb = |_: &Key, pks: &Vec<DocumentId>| (f(pks), Vec::<()>::new());
             if descending {
                 btree.index.range_query_rev_with(q, cb);
@@ -766,7 +617,7 @@ impl BTree {
 
     /// Removes every posting of `ids` without knowing their keys, in one
     /// sweep over the key space. Returns the number of removed postings.
-    pub fn purge_ids(&self, ids: &BTreeSet<DocumentId>, now_ms: u64) -> usize {
+    pub(crate) fn purge_ids(&self, ids: &BTreeSet<DocumentId>, now_ms: u64) -> usize {
         with_inner!(self, |btree| btree.index.purge_ids(ids, now_ms))
     }
 
@@ -792,32 +643,28 @@ impl BTree {
     /// ordering: the repacked layout becomes visible atomically with the
     /// manifest commit of the following flush, which also retires every
     /// pre-compaction bucket object best-effort.
-    pub async fn compact_index(&self) -> Result<(), DBError> {
+    pub(crate) async fn compact_index(&self) -> Result<(), DBError> {
         with_inner!(self, |btree| btree.compact().await)
     }
 
-    /// Persists dirty metadata and buckets.
-    ///
-    /// Returns `true` when any object was written.
-    pub async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
+    #[cfg(test)]
+    pub(crate) async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
+        let flush = self.flush_objects(now_ms).await?;
+        Ok(with_inner!(self, |btree| flush
+            .finish(&btree.storage, &btree.name)
+            .await))
+    }
+
+    /// Persists dirty metadata and buckets, leaving the obsolete objects to
+    /// the caller. Like every method that changes an index, it must not
+    /// overlap another flush or compaction of this index.
+    pub(crate) async fn flush_objects(&self, now_ms: u64) -> Result<IndexFlush, DBError> {
         with_inner!(self, |btree| btree.flush(now_ms).await)
     }
 
     /// Returns whether metadata or buckets have in-memory changes to flush.
-    pub fn has_pending_flush(&self) -> bool {
+    pub(crate) fn has_pending_flush(&self) -> bool {
         with_inner!(self, |btree| btree.has_pending_flush())
-    }
-
-    pub(crate) async fn drop_data(&self) {
-        let rt = with_inner!(self, |btree| btree.drop_data().await);
-
-        if let Err(err) = rt {
-            log::warn!(
-                action = "BTree::drop_data",
-                index = self.name();
-                "Failed to drop BTree index data: {err:?}",
-            );
-        }
     }
 }
 
@@ -853,13 +700,7 @@ where
             index,
             storage,
             metadata_version: Arc::new(RwLock::new(ver)),
-            flush_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
-    }
-
-    async fn drop_data(&self) -> Result<(), DBError> {
-        // Delete the metadata and all bucket objects under the index directory.
-        self.storage.drop_prefix(&BTree::dir_path(&self.name)).await
     }
 
     async fn bootstrap(name: String, storage: Storage) -> Result<Self, DBError> {
@@ -885,22 +726,14 @@ where
             index,
             storage,
             metadata_version: Arc::new(RwLock::new(ver)),
-            flush_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
     /// Delegates the complete persistence transaction to the low-level index,
     /// which writes every dirty bucket to a fresh generation-suffixed object
     /// and then commits the manifest-bearing metadata with a single
-    /// conditional PUT. Objects the new manifest no longer references are
-    /// deleted best-effort afterwards.
-    async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
-        let _flush_guard = self.flush_gate.clone().lock_owned().await;
-        self.flush_inner(now_ms).await
-    }
-
-    /// The sole production persistence path. Callers must hold `flush_gate`.
-    async fn flush_inner(&self, now_ms: u64) -> Result<bool, DBError> {
+    /// conditional PUT.
+    async fn flush(&self, now_ms: u64) -> Result<IndexFlush, DBError> {
         let metadata_path = BTree::metadata_path(&self.name);
         let metadata_storage = self.storage.clone();
         let metadata_version = self.metadata_version.clone();
@@ -939,26 +772,18 @@ where
             )
             .await?;
 
-        // Best-effort retirement of bucket objects the committed manifest no
-        // longer references. A failed deletion only leaks storage space and
-        // never affects loads: the manifest is the loader's single source of
-        // truth.
-        super::persistence::retire_objects(
-            &self.storage,
-            &self.name,
-            outcome
+        Ok(IndexFlush {
+            saved: outcome.saved,
+            obsolete: outcome
                 .obsolete
                 .into_iter()
-                .map(|object| BTree::bucket_path(&self.name, object)),
-        )
-        .await;
-
-        Ok(outcome.saved)
+                .map(|object| BTree::bucket_path(&self.name, object))
+                .collect(),
+        })
     }
 
     /// See [`BTree::compact_index`] for the persistence rationale.
     async fn compact(&self) -> Result<(), DBError> {
-        let _flush_guard = self.flush_gate.clone().lock_owned().await;
         let outcome = self.index.compact_buckets_with_outcome();
         if !outcome.changed && !self.has_pending_flush() {
             return Ok(());
@@ -976,7 +801,8 @@ where
         // Delegate to the same coordinated persistence path used by normal
         // production flushes; it commits the manifest and deletes the
         // replaced objects.
-        self.flush_inner(unix_ms()).await?;
+        let flush = self.flush(unix_ms()).await?;
+        flush.finish(&self.storage, &self.name).await;
 
         Ok(())
     }
@@ -1091,12 +917,6 @@ mod tests {
         assert_eq!(format!("{u64_tree:?}"), "BTreeIndex<U64>(u64_field)");
         assert_eq!(format!("{text_tree:?}"), "BTreeIndex<String>(text_field)");
         assert_eq!(format!("{bytes_tree:?}"), "BTreeIndex<Bytes>(bytes_field)");
-
-        assert_eq!(&i64_tree, &i64_tree);
-        assert_eq!(&u64_tree, &u64_tree);
-        assert_eq!(&text_tree, &text_tree);
-        assert_eq!(&bytes_tree, &bytes_tree);
-        assert_ne!(&i64_tree, &u64_tree);
 
         assert!(i64_tree.insert(1, &Fv::I64(-7), now).unwrap());
         assert!(u64_tree.insert(1, &Fv::U64(7), now).unwrap());
@@ -1254,15 +1074,13 @@ mod tests {
         );
         assert!(
             bytes_tree
-                .batch_update(
+                .update(
                     1,
-                    &[Fv::Bytes(vec![1]), Fv::Bytes(vec![2])],
-                    &[Fv::Bytes(vec![3])],
+                    &Fv::Array(vec![Fv::Bytes(vec![1]), Fv::Bytes(vec![2])]),
+                    &Fv::Array(vec![Fv::Bytes(vec![3])]),
                     now + 1,
                 )
                 .unwrap()
-                .0
-                > 0
         );
 
         assert!(i64_tree.remove(1, &Fv::Array(vec![Fv::I64(3)]), now + 2));
@@ -1275,13 +1093,18 @@ mod tests {
         );
         assert!(
             bytes_tree
-                .batch_update(2, &[Fv::Bytes(vec![1])], &[Fv::Text("bad".into())], now,)
+                .update(
+                    2,
+                    &Fv::Array(vec![Fv::Bytes(vec![1])]),
+                    &Fv::Array(vec![Fv::Text("bad".into())]),
+                    now,
+                )
                 .is_err()
         );
     }
 
     #[tokio::test]
-    async fn all_variants_expose_metadata_queries_flush_and_drop() {
+    async fn all_variants_expose_metadata_queries_and_flush() {
         let storage = Storage::connect(
             "btree_all_variants".to_string(),
             Arc::new(InMemory::new()),
@@ -1306,12 +1129,6 @@ mod tests {
         let bytes_tree = BTree::new(field("bytes_all", Ft::Bytes), storage.clone(), now)
             .await
             .unwrap();
-
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&&i64_tree, &mut hasher);
-        std::hash::Hash::hash(&&u64_tree, &mut hasher);
-        std::hash::Hash::hash(&&text_tree, &mut hasher);
-        std::hash::Hash::hash(&&bytes_tree, &mut hasher);
 
         assert!(i64_tree.allow_duplicates());
         assert!(u64_tree.allow_duplicates());
@@ -1359,11 +1176,15 @@ mod tests {
             &Fv::Map(BTreeMap::from([(vec![8_u8].into(), Fv::U64(1))])),
             now,
         ));
-        assert_eq!(
+        assert!(
             u64_tree
-                .batch_update(40, &[Fv::U64(1)], &[Fv::U64(2), Fv::U64(3)], now)
-                .unwrap(),
-            (0, 2)
+                .update(
+                    40,
+                    &Fv::Array(vec![Fv::U64(1)]),
+                    &Fv::Array(vec![Fv::U64(2), Fv::U64(3)]),
+                    now
+                )
+                .unwrap()
         );
 
         assert!(!i64_tree.insert(99, &Fv::Null, now).unwrap());
@@ -1497,10 +1318,6 @@ mod tests {
         u64_tree.compact_index().await.unwrap();
         text_tree.compact_index().await.unwrap();
         bytes_tree.compact_index().await.unwrap();
-        i64_tree.drop_data().await;
-        u64_tree.drop_data().await;
-        text_tree.drop_data().await;
-        bytes_tree.drop_data().await;
     }
 
     /// Regression (#1/#9): a non-negative I64 field value is observed as U64
@@ -1713,7 +1530,7 @@ mod tests {
         );
 
         // Reopening loads the durable "apple" generation; the unflushed
-        // banana insert is recovered by the collection's WAL replay, not by
+        // banana insert is recovered by the collection's repair scan, not by
         // this wrapper.
         let reloaded = BTree::bootstrap("conflict_tree".to_string(), &Ft::Text, storage)
             .await

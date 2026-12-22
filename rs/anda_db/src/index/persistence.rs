@@ -47,9 +47,30 @@ pub(super) async fn commit_metadata(
     Ok(())
 }
 
-pub(super) async fn retire_objects(
+/// What flushing an index did.
+#[derive(Default)]
+pub(crate) struct IndexFlush {
+    /// Whether any object was written.
+    pub(crate) saved: bool,
+    /// Objects the committed metadata no longer references, for
+    /// [`retire_objects`]. A failed deletion only leaks storage space and
+    /// never affects loads: the metadata is the loader's single source of
+    /// truth.
+    pub(crate) obsolete: Vec<String>,
+}
+
+impl IndexFlush {
+    /// Deletes the obsolete objects and reports whether anything was saved.
+    pub(super) async fn finish(self, storage: &Storage, index: &str) -> bool {
+        retire_objects(storage, index, self.obsolete).await;
+        self.saved
+    }
+}
+
+/// Deletes objects of `owner` that nothing references, best-effort.
+pub(crate) async fn retire_objects(
     storage: &Storage,
-    index: &str,
+    owner: &str,
     paths: impl IntoIterator<Item = String>,
 ) {
     let mut retiring = futures::stream::iter(paths)
@@ -57,10 +78,10 @@ pub(super) async fn retire_objects(
             match storage.delete(&path).await {
                 Ok(()) | Err(DBError::NotFound { .. }) => {}
                 Err(err) => {
-                    log::warn!("Index {index:?}: failed to retire obsolete object {path}: {err}")
+                    log::warn!("{owner:?}: failed to retire obsolete object {path}: {err}")
                 }
             }
         })
-        .buffer_unordered(8);
+        .buffer_unordered(16);
     while retiring.next().await.is_some() {}
 }

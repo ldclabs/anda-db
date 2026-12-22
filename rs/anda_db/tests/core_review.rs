@@ -3,10 +3,10 @@ use anda_db::{
     collection::{Collection, CollectionConfig},
     database::{AndaDB, DBConfig},
     error::{CollectionState, DBError},
-    index::{BM25, HnswConfig, IndexHooks, default_tokenizer},
+    index::{BM25, HnswConfig, IndexHooks},
     query::{Filter, Query, RangeQuery, Search},
     schema::{Document, Fe, Ft, Fv, Schema, vector_from_f32},
-    storage::{Storage, StorageConfig},
+    storage::StorageConfig,
     unix_ms,
 };
 use anda_object_store::{FaultGate, FaultKind, FaultOp, FaultRule, FaultStore};
@@ -115,33 +115,6 @@ async fn popular_postings_can_exceed_the_document_limit_and_reopen() {
             }
         }
     }
-}
-
-#[tokio::test]
-async fn default_bm25_capacity_handles_one_hundred_thousand_common_texts() {
-    let storage = Storage::connect(
-        "default_capacity".into(),
-        Arc::new(InMemory::new()),
-        StorageConfig::default(),
-    )
-    .await
-    .unwrap();
-    let index = BM25::new(vec!["body".into()], default_tokenizer(), storage.clone(), 1)
-        .await
-        .unwrap();
-    for id in 1..=100_000 {
-        index.insert(id, "memory knowledge database", 2).unwrap();
-    }
-    index.flush(3).await.unwrap();
-    let index = BM25::bootstrap("body".into(), default_tokenizer(), storage)
-        .await
-        .unwrap();
-    assert_eq!(index.stats().num_elements, 100_000);
-    assert_eq!(index.search("knowledge", 10, None).len(), 10);
-    index
-        .insert(100_001, "memory knowledge database", 4)
-        .unwrap();
-    index.flush(5).await.unwrap();
 }
 
 #[tokio::test]

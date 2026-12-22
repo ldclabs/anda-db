@@ -29,6 +29,20 @@ struct TestDoc {
     pub vector: Vector,
 }
 
+/// The update/remove record written before 0.15. Its images are ignored now.
+#[derive(Serialize)]
+struct LegacyIntent {
+    sequence: u64,
+    document_id: DocumentId,
+    previous: Option<DocumentOwned>,
+    proposed: Option<DocumentOwned>,
+    purge_by_id: bool,
+}
+
+fn legacy_intent_path(sequence: u64) -> String {
+    format!("mutation_intents/{sequence:020}.cbor")
+}
+
 // 创建测试数据库和集合的辅助函数
 async fn setup_test_db() -> Result<AndaDB, DBError> {
     let object_store = Arc::new(InMemory::new());
@@ -62,7 +76,7 @@ fn simple_upgrade_schema(version: u64, add_fresh: bool) -> Schema {
 }
 
 #[tokio::test]
-async fn schema_upgrade_recovers_unregistered_documents_and_intent_images() -> Result<(), DBError> {
+async fn schema_upgrade_recovers_unregistered_documents() -> Result<(), DBError> {
     let make_schema = |version, resurrect: bool| -> Schema {
         let mut fields = BTreeMap::from([(FieldKey::from("keep"), Ft::Bool)]);
         if resurrect {
@@ -113,25 +127,8 @@ async fn schema_upgrade_recovers_unregistered_documents_and_intent_images() -> R
         collection.ids().is_empty(),
         "scan must include unregistered objects"
     );
-    let mut previous = raw.clone();
-    previous
-        .fields
-        .insert(12, Fv::Text("intent-only retired field".into()));
-    collection
-        .storage
-        .create(
-            &Collection::mutation_intent_path(1),
-            &MutationIntent {
-                purge_by_id: false,
-                sequence: 1,
-                document_id: 1,
-                previous: Some(previous),
-                proposed: Some(raw.clone()),
-            },
-        )
-        .await?;
     collection.try_upgrade_schema(make_schema(2, false)).await?;
-    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 13);
+    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 10);
     let loaded = Document::try_from_doc(collection.schema(), raw)?;
     assert!(loaded.get_field("fresh").is_none());
     let snapshot = serde_json::to_value(collection.metadata()).unwrap();
@@ -172,40 +169,7 @@ async fn schema_upgrade_recovers_unregistered_documents_and_intent_images() -> R
 }
 
 #[tokio::test]
-async fn schema_upgrade_ignores_undecodable_mutation_intents() -> Result<(), DBError> {
-    let mut wire = serde_json::to_value(simple_upgrade_schema(1, false)).unwrap();
-    wire.as_object_mut().unwrap().remove("next_idx");
-    wire.as_object_mut().unwrap().remove("history");
-    let legacy: Schema = serde_json::from_value(wire).unwrap();
-    let db = setup_test_db().await?;
-    let mut collection = Collection::create(
-        db.clone(),
-        legacy,
-        CollectionConfig {
-            name: "undecodable_intent_history".into(),
-            ..Default::default()
-        },
-    )
-    .await?;
-    collection
-        .storage
-        .put_bytes(
-            &Collection::mutation_intent_path(1),
-            Bytes::from_static(b"not a mutation intent"),
-            PutMode::Overwrite,
-        )
-        .await?;
-
-    collection
-        .try_upgrade_schema(simple_upgrade_schema(2, true))
-        .await?;
-    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 2);
-    db.close().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn schema_upgrade_ignores_reserved_and_misplaced_mutation_intents() -> Result<(), DBError> {
+async fn schema_upgrade_ignores_legacy_mutation_intents() -> Result<(), DBError> {
     let mut wire = serde_json::to_value(simple_upgrade_schema(1, false)).unwrap();
     wire.as_object_mut().unwrap().remove("next_idx");
     wire.as_object_mut().unwrap().remove("history");
@@ -229,8 +193,8 @@ async fn schema_upgrade_ignores_reserved_and_misplaced_mutation_intents() -> Res
     collection
         .storage
         .create(
-            &Collection::mutation_intent_path(2),
-            &MutationIntent {
+            &legacy_intent_path(2),
+            &LegacyIntent {
                 purge_by_id: false,
                 sequence: 2,
                 document_id: 0,
@@ -242,8 +206,8 @@ async fn schema_upgrade_ignores_reserved_and_misplaced_mutation_intents() -> Res
     collection
         .storage
         .create(
-            &Collection::mutation_intent_path(3),
-            &MutationIntent {
+            &legacy_intent_path(3),
+            &LegacyIntent {
                 purge_by_id: false,
                 sequence: 4,
                 document_id: 1,
@@ -1854,7 +1818,7 @@ async fn test_flush_persists_dirty_indexes_even_when_collection_metadata_unchang
         assert!(collection.flush(same_ms).await?);
 
         // Mutate index-only state directly: remove the mapping from btree index.
-        let index = collection.find_btree_index(&["name"])?;
+        let index = collection.get_btree_index(&["name"])?;
         assert!(index.remove(id, &Fv::Text("Alice".to_string()), unix_ms()));
 
         // Collection metadata version is unchanged, but index is dirty and must still flush.
@@ -1897,7 +1861,7 @@ async fn test_flush_persists_dirty_indexes_even_when_collection_metadata_unchang
 }
 
 #[tokio::test]
-async fn test_filter_by_field_result_ordering() -> Result<(), DBError> {
+async fn test_filter_result_ordering() -> Result<(), DBError> {
     let db = setup_test_db().await?;
     let collection = create_test_collection(&db, async |_| Ok(())).await?;
 
@@ -1908,15 +1872,16 @@ async fn test_filter_by_field_result_ordering() -> Result<(), DBError> {
 
     // candidates 为空：两个方向的结果都按 id 正序返回
     let filter_all = Filter::Field((Schema::ID_KEY.to_string(), RangeQuery::Gt(Fv::U64(0))));
-    let ids = collection.filter_by_field(filter_all.clone(), &[], 0, ScanOrder::Ascending)?;
+    let mut stats = QueryStats::default();
+    let ids = collection.filter_ids(&filter_all, 0, ScanOrder::Ascending, &mut stats)?;
     assert_eq!(ids, vec![1, 2, 3]);
-    let ids = collection.filter_by_field(filter_all, &[], 0, ScanOrder::Descending)?;
+    let ids = collection.filter_ids(&filter_all, 0, ScanOrder::Descending, &mut stats)?;
     assert_eq!(ids, vec![1, 2, 3]);
 
     // candidates 非空：结果顺序应遵循 candidates 顺序（相关性），
     // 与请求的 id 方向无关
     let filter_subset = Filter::Field((Schema::ID_KEY.to_string(), RangeQuery::Ge(Fv::U64(2))));
-    let ids = collection.filter_by_field(filter_subset, &[3, 1, 2], 0, ScanOrder::Ascending)?;
+    let ids = collection.filter_candidates(&filter_subset, &[3, 1, 2])?;
     assert_eq!(ids, vec![3, 2]);
 
     db.close().await?;
@@ -3089,9 +3054,11 @@ async fn test_open_repair_scan_skips_unreadable_and_mismatched_documents() -> Re
 
     // Reopening must not fail on the corrupt or mismatched objects
     // (previously a schema mismatch bricked the whole collection open),
-    // and the valid orphan behind them must still be recovered.
-    drop(collection);
-    let db = reconnect_test_db(db).await?;
+    // and the valid orphan behind them must still be recovered. A clean
+    // shutdown leaves no orphans, so this one crashes.
+    let object_store = db.object_store();
+    drop((collection, db));
+    let db = connect_test_db(object_store).await?;
     let collection = db
         .open_collection("test_collection".to_string(), async |_| Ok(()))
         .await?;
@@ -3165,7 +3132,7 @@ async fn test_concurrent_flushes_bind_checkpoint_to_serialized_ids_generation()
     assert!(first_flush.await.expect("first flush panicked")?);
     assert_eq!(adding.await.expect("add task panicked")?, 2);
     assert!(second_flush.await.expect("second flush panicked")?);
-    assert!(collection.storage.stats().check_point >= 2);
+    assert!(collection.storage_stats().check_point >= 2);
 
     drop(collection);
     drop(db);
@@ -3233,12 +3200,12 @@ async fn test_failed_ids_phase_poisons_handle_and_reopen_converges() -> Result<(
         .open_collection("test_collection".to_string(), async |_| Ok(()))
         .await?;
     assert_eq!(collection.ids(), vec![1, 2]);
-    assert!(collection.pending_mutations.lock().is_empty());
+    assert!(collection.mutations.lock().paths.is_empty());
     let mut intents = collection
         .storage
-        .list_meta(Some(Collection::MUTATION_INTENT_PREFIX), None);
+        .list_meta(Some(Collection::MUTATION_LOG_PREFIX), None);
     assert!(intents.next().await.is_none(), "WAL retired after reopen");
-    assert!(collection.storage.stats().check_point >= 2);
+    assert!(collection.storage_stats().check_point >= 2);
 
     drop(collection);
     db.close().await?;
@@ -3315,9 +3282,9 @@ async fn test_cancelled_metadata_put_poisons_handle_and_reopen_converges() -> Re
     collection.flush(unix_ms()).await?;
     let mut intents = collection
         .storage
-        .list_meta(Some(Collection::MUTATION_INTENT_PREFIX), None);
+        .list_meta(Some(Collection::MUTATION_LOG_PREFIX), None);
     assert!(intents.next().await.is_none(), "WAL retired after reopen");
-    assert!(collection.storage.stats().check_point >= id);
+    assert!(collection.storage_stats().check_point >= id);
 
     drop(collection);
     db.close().await?;
@@ -3328,8 +3295,8 @@ async fn test_cancelled_metadata_put_poisons_handle_and_reopen_converges() -> Re
     assert_eq!(collection.ids(), vec![id]);
     let reopened: TestDoc = collection.get_as(id).await?;
     assert_eq!(reopened.name, "one");
-    assert!(collection.storage.stats().check_point >= id);
-    assert!(collection.pending_mutations.lock().is_empty());
+    assert!(collection.storage_stats().check_point >= id);
+    assert!(collection.mutations.lock().paths.is_empty());
     db.close().await?;
     Ok(())
 }
@@ -3401,8 +3368,8 @@ async fn test_cancelled_unclaimed_metadata_put_poisons_handle() -> Result<(), DB
         .add_from(&create_test_doc(0, "after", 21, vec!["after"]))
         .await?;
     assert!(collection.flush(unix_ms()).await?);
-    assert!(collection.pending_mutations.lock().is_empty());
-    assert!(collection.storage.stats().check_point >= id);
+    assert!(collection.mutations.lock().paths.is_empty());
+    assert!(collection.storage_stats().check_point >= id);
 
     drop(collection);
     db.close().await?;
@@ -3417,7 +3384,7 @@ async fn test_cancelled_unclaimed_metadata_put_poisons_handle() -> Result<(), DB
     );
     let reopened: TestDoc = collection.get_as(id).await?;
     assert_eq!(reopened.name, "after");
-    assert!(collection.storage.stats().check_point >= id);
+    assert!(collection.storage_stats().check_point >= id);
     db.close().await?;
     Ok(())
 }
@@ -3816,7 +3783,7 @@ async fn test_flush_drains_in_flight_add_before_checkpoint() -> Result<(), DBErr
     let id2 = blocked.await.expect("add task panicked")?;
     assert_eq!(id2, 2);
     assert!(flushing.await.expect("flush task panicked")?);
-    assert!(collection.storage.stats().check_point >= 3);
+    assert!(collection.storage_stats().check_point >= 3);
     drop(collection);
     drop(db);
 
@@ -3907,7 +3874,7 @@ async fn test_mutation_intents_replay_update_and_remove_after_crash() -> Result<
             ]),
         )
         .await?;
-    assert!(!collection.pending_mutations.lock().is_empty());
+    assert!(!collection.mutations.lock().paths.is_empty());
     drop(collection);
     drop(db);
 
@@ -3954,12 +3921,12 @@ async fn test_mutation_intents_replay_update_and_remove_after_crash() -> Result<
     let hnsw = collection.get_hnsw_index("vector")?;
     assert_eq!(hnsw.try_search(&[0.0; 10], 1)?[0].0, second_id);
     assert_eq!(hnsw.try_search(&[20.0; 10], 1)?[0].0, first_id);
-    assert!(collection.pending_mutations.lock().is_empty());
+    assert!(collection.mutations.lock().paths.is_empty());
 
     // Exercise the other terminal state: a remove whose object delete is
     // durable while the derived indexes are not yet flushed.
     collection.remove(first_id).await?;
-    assert!(!collection.pending_mutations.lock().is_empty());
+    assert!(!collection.mutations.lock().paths.is_empty());
     drop(collection);
     drop(db);
 
@@ -3986,7 +3953,7 @@ async fn test_mutation_intents_replay_update_and_remove_after_crash() -> Result<
             .iter()
             .any(|(id, _)| *id == first_id)
     );
-    assert!(collection.pending_mutations.lock().is_empty());
+    assert!(collection.mutations.lock().paths.is_empty());
 
     db.close().await?;
     Ok(())
@@ -4315,7 +4282,7 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
     collection
         .storage
         .put_bytes(
-            &Collection::mutation_intent_path(1),
+            &legacy_intent_path(1),
             Bytes::from_static(b"not a mutation intent"),
             PutMode::Overwrite,
         )
@@ -4338,7 +4305,7 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
         Document::try_from_doc(collection.schema(), previous.clone()).is_err(),
         "the pre-image must be undecodable for this test to mean anything"
     );
-    let intent = MutationIntent {
+    let intent = LegacyIntent {
         purge_by_id: false,
         sequence: 2,
         document_id: id,
@@ -4347,11 +4314,11 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
     };
     collection
         .storage
-        .create(&Collection::mutation_intent_path(2), &intent)
+        .create(&legacy_intent_path(2), &intent)
         .await?;
 
     // (c) A decodable intent that targets the reserved document id.
-    let reserved = MutationIntent {
+    let reserved = LegacyIntent {
         purge_by_id: false,
         sequence: 3,
         document_id: 0,
@@ -4360,7 +4327,7 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
     };
     collection
         .storage
-        .create(&Collection::mutation_intent_path(3), &reserved)
+        .create(&legacy_intent_path(3), &reserved)
         .await?;
 
     // (d) A phantom posting a partial flush left behind under a key only
@@ -4380,7 +4347,7 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
         .open_collection("test_collection".to_string(), async |_| Ok(()))
         .await?;
     assert!(
-        collection.stale_mutation_intents.lock().is_empty(),
+        collection.mutations.lock().paths.is_empty(),
         "the successful open checkpoint must retire unusable records"
     );
     assert_eq!(collection.len(), 1);
@@ -4408,7 +4375,7 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
     );
 
     db.close().await?;
-    assert!(collection.stale_mutation_intents.lock().is_empty());
+    assert!(collection.mutations.lock().paths.is_empty());
     let mut objects = object_store.list(None);
     while let Some(meta) = objects.next().await {
         let meta = meta.map_err(DBError::from)?;
@@ -4416,7 +4383,7 @@ async fn test_open_tolerates_unusable_mutation_intents() -> Result<(), DBError> 
             !meta
                 .location
                 .as_ref()
-                .contains(Collection::MUTATION_INTENT_PREFIX),
+                .contains(Collection::MUTATION_LOG_PREFIX),
             "stale mutation intent survived a successful checkpoint: {}",
             meta.location
         );
@@ -4571,38 +4538,6 @@ async fn test_query_all_ids_dedups_array_postings() -> Result<(), DBError> {
 
     db.close().await?;
     Ok(())
-}
-
-/// Intents are written from borrowed documents and read back as
-/// `MutationIntent`; both forms must produce identical bytes.
-#[test]
-fn test_mutation_intent_ref_encodes_like_the_owned_intent() {
-    let doc = Document::try_from(
-        Arc::new(TestDoc::schema().unwrap()),
-        &create_test_doc(7, "a", 1, vec!["x"]),
-    )
-    .unwrap();
-    for (previous, proposed) in [(Some(&doc), Some(&doc)), (Some(&doc), None), (None, None)] {
-        let purge_by_id = previous.is_none() && proposed.is_none();
-        let owned = MutationIntent {
-            sequence: 3,
-            document_id: 7,
-            previous: previous.map(|d| d.clone().into()),
-            proposed: proposed.map(|d| d.clone().into()),
-            purge_by_id,
-        };
-        let borrowed = MutationIntentRef {
-            sequence: 3,
-            document_id: 7,
-            previous,
-            proposed,
-            purge_by_id,
-        };
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        cbor2::to_writer(&owned, &mut a).unwrap();
-        cbor2::to_writer(&borrowed, &mut b).unwrap();
-        assert_eq!(a, b);
-    }
 }
 
 /// Legacy data a later validation tightening rejects must stay
@@ -5212,6 +5147,251 @@ async fn nested_multi_index_pages_remain_ordered_after_deletion() -> Result<(), 
         .is_empty()
     );
     c.flush(unix_ms()).await?;
+    db.close().await?;
+    Ok(())
+}
+
+/// Every filter shape, page size and direction must agree with testing each
+/// live document on its own, whichever plan answers it.
+#[tokio::test]
+async fn filters_agree_with_a_scan_of_the_documents() -> Result<(), DBError> {
+    type Row = (u64, String, Vec<String>);
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (self.0 >> 33) % n
+        }
+        fn range(&mut self, max: u64) -> RangeQuery<Fv> {
+            let (a, b) = (self.below(max), self.below(max));
+            match self.below(6) {
+                0 | 1 => RangeQuery::Eq(Fv::U64(a)),
+                2 => RangeQuery::Ge(Fv::U64(a)),
+                3 => RangeQuery::Lt(Fv::U64(a)),
+                4 => RangeQuery::Between(Fv::U64(a), Fv::U64(b)),
+                _ => RangeQuery::Include(vec![Fv::U64(b), Fv::U64(a), Fv::U64(b)]),
+            }
+        }
+        fn filter(&mut self, depth: u64) -> Filter {
+            let nested = |random: &mut Self| {
+                (0..1 + random.below(3))
+                    .map(|_| Box::new(random.filter(depth - 1)))
+                    .collect()
+            };
+            match self.below(if depth == 0 { 4 } else { 9 }) {
+                0 => Filter::Field(("_id".into(), self.range(3000))),
+                1 => Filter::Field(("age".into(), self.range(24))),
+                2 => {
+                    let name = format!("n{}", self.below(4));
+                    Filter::Field(("name".into(), RangeQuery::Eq(Fv::Text(name))))
+                }
+                3 => {
+                    let tag = format!("t{}", self.below(6));
+                    Filter::Field(("tags".into(), RangeQuery::Le(Fv::Text(tag))))
+                }
+                4..=6 => Filter::And(nested(self)),
+                7 => Filter::Or(nested(self)),
+                _ => Filter::Not(Box::new(self.filter(depth - 1))),
+            }
+        }
+    }
+    fn key(value: &Fv) -> (u64, &str) {
+        match value {
+            Fv::U64(value) => (*value, ""),
+            Fv::Text(value) => (0, value),
+            _ => unreachable!(),
+        }
+    }
+    fn in_range(query: &RangeQuery<Fv>, value: (u64, &str)) -> bool {
+        match query {
+            RangeQuery::Eq(bound) => value == key(bound),
+            RangeQuery::Ge(bound) => value >= key(bound),
+            RangeQuery::Lt(bound) => value < key(bound),
+            RangeQuery::Le(bound) => value <= key(bound),
+            RangeQuery::Between(lo, hi) => key(lo) <= value && value <= key(hi),
+            RangeQuery::Include(keys) => keys.iter().any(|k| key(k) == value),
+            _ => unreachable!(),
+        }
+    }
+    fn matches(filter: &Filter, id: u64, row: &Row) -> bool {
+        match filter {
+            Filter::Field((name, query)) => match name.as_str() {
+                "_id" => in_range(query, (id, "")),
+                "age" => in_range(query, (row.0, "")),
+                "name" => in_range(query, (0, &row.1)),
+                _ => row.2.iter().any(|tag| in_range(query, (0, tag))),
+            },
+            Filter::And(filters) => filters.iter().all(|f| matches(f, id, row)),
+            Filter::Or(filters) => filters.iter().any(|f| matches(f, id, row)),
+            Filter::Not(filter) => !matches(filter, id, row),
+        }
+    }
+
+    let db = setup_test_db().await?;
+    let c = create_test_collection(&db, async |c| {
+        c.create_btree_index_nx(&["age"]).await?;
+        c.create_btree_index_nx(&["name"]).await?;
+        c.create_btree_index_nx(&["tags"]).await
+    })
+    .await?;
+    let mut random = Random(7);
+    let mut rows: BTreeMap<u64, Row> = BTreeMap::new();
+    for _ in 0..3000 {
+        // Skewed on purpose: long and short postings take different plans.
+        let age = random.below(24).min(random.below(24));
+        let name = format!("n{}", random.below(4) / 2 * 2);
+        let tags: Vec<String> = (0..random.below(4))
+            .map(|_| format!("t{}", random.below(6)))
+            .collect();
+        let row = create_test_doc(
+            0,
+            &name,
+            age as u32,
+            tags.iter().map(String::as_str).collect(),
+        );
+        rows.insert(c.add_from(&row).await?, (age, name, tags));
+    }
+    for _ in 0..300 {
+        let id = 1 + random.below(3000);
+        if random.below(2) == 0 {
+            c.remove(id).await?;
+            rows.remove(&id);
+        } else if let Some(row) = rows.get_mut(&id) {
+            row.0 = random.below(24);
+            c.update(id, BTreeMap::from([("age".into(), Fv::U64(row.0))]))
+                .await?;
+        }
+    }
+
+    for round in 0..600 {
+        let filter = random.filter(round % 4);
+        let expected: Vec<u64> = rows
+            .iter()
+            .filter(|(id, row)| matches(&filter, **id, row))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(
+            c.query_all_ids(filter.clone()).await?,
+            expected,
+            "{filter:?}"
+        );
+        let limit = 1 + random.below(40) as usize;
+        let page = c.query_ids(filter.clone(), Some(limit)).await?;
+        let cut = limit.min(expected.len());
+        assert_eq!(page, expected[..cut], "first {limit} of {filter:?}");
+        let page = c.query_last_ids(filter.clone(), Some(limit)).await?;
+        let cut = expected.len() - cut;
+        assert_eq!(page, expected[cut..], "last {limit} of {filter:?}");
+        // Relevance order, dead ids and both sides of the probing threshold.
+        let candidates: Vec<u64> = (0..[5, 400, 2500][round as usize % 3])
+            .map(|i| 1 + (i * 1187 + round) % 3100)
+            .collect();
+        let kept: Vec<u64> = candidates
+            .iter()
+            .copied()
+            .filter(|id| expected.binary_search(id).is_ok())
+            .collect();
+        let live: Vec<u64> = candidates
+            .into_iter()
+            .filter(|id| rows.contains_key(id))
+            .collect();
+        assert_eq!(c.filter_candidate_ids(filter.clone(), &live).await?, kept);
+    }
+    db.close().await?;
+    Ok(())
+}
+
+/// An add indexes its document before writing it. Queries used to return such
+/// an id while `get` still reported it as missing.
+#[tokio::test]
+async fn queries_leave_out_documents_that_are_still_being_written() -> Result<(), DBError> {
+    let (store, faults) = FaultStore::wrap(InMemory::new());
+    let db = connect_test_db(Arc::new(store)).await?;
+    let c = create_test_collection(&db, async |c| {
+        c.create_btree_index_nx(&["age"]).await?;
+        c.create_btree_index_nx(&["name"]).await?;
+        c.create_bm25_index_nx(&["name"]).await?;
+        c.create_hnsw_index_nx(
+            "vector",
+            HnswConfig {
+                dimension: 10,
+                ..Default::default()
+            },
+        )
+        .await
+    })
+    .await?;
+    let first = c.add_from(&create_test_doc(0, "word", 30, vec![])).await?;
+    let gate = FaultGate::new();
+    faults.push_rule(FaultRule {
+        op: FaultOp::Put,
+        path_contains: Some("data/2.cbor".into()),
+        skip: 0,
+        times: 1,
+        kind: FaultKind::PauseBefore(gate.clone()),
+    });
+    let paused = tokio::spawn({
+        let c = c.clone();
+        async move { c.add_from(&create_test_doc(0, "word", 30, vec![])).await }
+    });
+    gate.wait_entered().await;
+    // A later add may finish while the earlier one is still being written.
+    let third = c.add_from(&create_test_doc(0, "word", 30, vec![])).await?;
+
+    let age = |query| Filter::Field(("age".to_string(), query));
+    let name = || Filter::Field(("name".into(), RangeQuery::Eq(Fv::Text("word".into()))));
+    let filters = [
+        age(RangeQuery::Eq(Fv::U64(30))),
+        age(RangeQuery::Ge(Fv::U64(1))),
+        Filter::And(vec![
+            Box::new(name()),
+            Box::new(age(RangeQuery::Eq(Fv::U64(30)))),
+        ]),
+        Filter::And(vec![
+            Box::new(name()),
+            Box::new(age(RangeQuery::Ge(Fv::U64(1)))),
+        ]),
+        Filter::Or(vec![
+            Box::new(name()),
+            Box::new(age(RangeQuery::Eq(Fv::U64(1)))),
+        ]),
+        Filter::Not(Box::new(age(RangeQuery::Eq(Fv::U64(1))))),
+    ];
+    let searches = [
+        Search {
+            text: Some("word".into()),
+            ..Default::default()
+        },
+        Search {
+            vector: Some(vec![0.1; 10]),
+            ..Default::default()
+        },
+    ];
+    let check = async |expected: &[u64]| -> Result<(), DBError> {
+        for filter in &filters {
+            assert_eq!(c.query_all_ids(filter.clone()).await?, expected);
+            assert_eq!(c.query_ids(filter.clone(), Some(9)).await?, expected);
+            assert_eq!(c.query_last_ids(filter.clone(), Some(1)).await?, [third]);
+        }
+        for search in &searches {
+            for filter in [None, Some(name())] {
+                let mut ids = c
+                    .search_ids(Query {
+                        search: Some(search.clone()),
+                        filter,
+                        limit: None,
+                    })
+                    .await?;
+                ids.sort_unstable();
+                assert_eq!(ids, expected);
+            }
+        }
+        Ok(())
+    };
+    check(&[first, third]).await?;
+    gate.release();
+    let second = paused.await.unwrap()?;
+    check(&[first, second, third]).await?;
     db.close().await?;
     Ok(())
 }

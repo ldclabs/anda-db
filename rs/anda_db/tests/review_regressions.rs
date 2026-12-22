@@ -1,4 +1,4 @@
-//! Regression coverage for the 2026-09-06 and 2026-09-24 core reviews.
+//! Regression coverage for the 2026-09-06, 2026-09-24 and 2026-12-22 core reviews.
 use anda_db::{
     collection::{Collection, CollectionConfig},
     database::{AndaDB, DBConfig},
@@ -6,14 +6,14 @@ use anda_db::{
     index::{HnswConfig, jieba_tokenizer, virtual_searchable_text},
     query::{Filter, Query, RangeQuery, Search},
     schema::{AndaDBSchema, Document, Fv, Vector, vector_from_f32},
-    storage::{Storage, StorageConfig},
+    storage::StorageConfig,
     unix_ms,
 };
-use anda_object_store::{FaultGate, FaultKind, FaultOp, FaultRule, FaultStore};
+use anda_object_store::{FaultGate, FaultHandle, FaultKind, FaultOp, FaultRule, FaultStore};
+use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize, AndaDBSchema)]
 struct Doc {
@@ -311,8 +311,11 @@ async fn regression_open_callback_add_runs_before_allocator_recovery() {
 #[tokio::test]
 async fn regression_dead_id_removal_has_no_replay_record() {
     let store = Arc::new(InMemory::new());
+    // Without a cache the handle has to notice that the object is gone.
+    let mut uncached = cfg();
+    uncached.storage.cache_max_capacity = 0;
     {
-        let db = AndaDB::connect(store.clone(), cfg()).await.unwrap();
+        let db = AndaDB::connect(store.clone(), uncached).await.unwrap();
         let c = db
             .open_or_create_collection(Doc::schema().unwrap(), cc(), async |c| {
                 c.create_btree_index(&["key"]).await
@@ -363,114 +366,6 @@ async fn regression_unknown_extension_commit_does_not_poison() {
     same.save_extension("y".into(), Fv::Bool(true))
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn regression_stream_writer_reader_rejects_compressible_roundtrip() {
-    let storage = Storage::connect(
-        "stream_review".into(),
-        Arc::new(InMemory::new()),
-        StorageConfig {
-            compress_level: 3,
-            max_small_object_size: 1024,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let mut writer = storage.stream_writer("data");
-    writer.write_all(&vec![b'x'; 64 * 1024]).await.unwrap();
-    writer.shutdown().await.unwrap();
-    let mut reader = storage.stream_reader("data").await.unwrap();
-    let mut output = Vec::new();
-    reader.read_to_end(&mut output).await.unwrap();
-    assert_eq!(output, vec![b'x'; 64 * 1024]);
-}
-
-/// Compaction changes the layout but no document, and must still be persisted
-/// by the call itself. Repeating it must write nothing.
-#[tokio::test]
-async fn regression_bm25_compaction_persists_its_layout() {
-    use anda_db::index::{BM25, default_tokenizer};
-    let storage = Storage::connect(
-        "compact_review".into(),
-        Arc::new(InMemory::new()),
-        StorageConfig {
-            compress_level: 0,
-            bucket_overload_size: 64,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let index = BM25::new(vec!["body".into()], default_tokenizer(), storage.clone(), 1)
-        .await
-        .unwrap();
-    let text = |id: u64| char::from(b'a' + id as u8).to_string().repeat(20);
-    for id in 0..6 {
-        index.insert(id, &text(id), 2).unwrap();
-    }
-    index.flush(3).await.unwrap();
-    assert_eq!(index.metadata().buckets.len(), 3);
-    // One document less in the first two buckets, in separate flushes: neither
-    // flush may touch the other bucket, but together they fit into one.
-    for id in [0, 2] {
-        assert!(index.remove(id, &text(id), 4));
-        index.flush(5 + id).await.unwrap();
-    }
-    assert_eq!(index.metadata().buckets.len(), 3);
-    index.compact_index().await.unwrap();
-    assert_eq!(index.metadata().buckets.len(), 2);
-    assert!(
-        !index.has_pending_flush(),
-        "compaction must persist its changed layout"
-    );
-    let durable = BM25::bootstrap("body".into(), default_tokenizer(), storage)
-        .await
-        .unwrap();
-    assert_eq!(
-        durable.metadata().stats.version,
-        index.metadata().stats.version
-    );
-    for id in 0..6 {
-        let hits = durable.search(&text(id), 10, None);
-        assert_eq!(hits.len(), usize::from(id != 0 && id != 2));
-    }
-    let stats = index.metadata();
-    index.compact_index().await.unwrap();
-    assert_eq!(stats.stats.version, index.metadata().stats.version);
-}
-
-#[tokio::test]
-async fn regression_stream_reader_small_chunk_does_not_sniff_zstd() {
-    let storage = Storage::connect(
-        "tiny_chunk".into(),
-        Arc::new(InMemory::new()),
-        StorageConfig {
-            compress_level: 3,
-            object_chunk_size: 1,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let payload = vec![b'x'; 1024];
-    storage
-        .put_bytes(
-            "data",
-            payload.clone().into(),
-            anda_db::storage::PutMode::Overwrite,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        storage.fetch_bytes("data").await.unwrap().0.as_ref(),
-        payload.as_slice()
-    );
-    let mut reader = storage.stream_reader("data").await.unwrap();
-    let mut output = Vec::new();
-    reader.read_to_end(&mut output).await.unwrap();
-    assert_eq!(output, payload);
 }
 
 #[tokio::test]
@@ -767,85 +662,6 @@ async fn selective_search_finds_matches_beyond_the_global_candidate_window() {
         .await
         .unwrap(),
         vec![120]
-    );
-}
-
-#[tokio::test]
-async fn stream_budgets_are_explicit_and_symmetric() {
-    let store = Arc::new(InMemory::new());
-    let storage = Storage::connect(
-        "limits".into(),
-        store.clone(),
-        StorageConfig {
-            object_chunk_size: 2,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    for compressed in [false, true] {
-        let storage = if compressed {
-            storage.clone()
-        } else {
-            Storage::connect(
-                "plain_limits".into(),
-                store.clone(),
-                StorageConfig {
-                    compress_level: 0,
-                    object_chunk_size: 2,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap()
-        };
-        let mut writer = storage.stream_writer_with_limit("data", 1024);
-        writer.write_all(&vec![b'x'; 1024]).await.unwrap();
-        writer.shutdown().await.unwrap();
-        let mut reader = storage
-            .stream_reader_with_limit("data", 1024)
-            .await
-            .unwrap();
-        let mut out = Vec::new();
-        reader.read_to_end(&mut out).await.unwrap();
-        assert_eq!(out.len(), 1024);
-        let mut reader = storage
-            .stream_reader_with_limit("data", 1023)
-            .await
-            .unwrap();
-        assert!(reader.read_to_end(&mut Vec::new()).await.is_err());
-        storage
-            .put_bytes(
-                "too_large",
-                b"original".to_vec().into(),
-                anda_db::storage::PutMode::Overwrite,
-            )
-            .await
-            .unwrap();
-        let mut writer = storage.stream_writer_with_limit("too_large", 4);
-        writer.write_all(b"abc").await.unwrap();
-        assert!(writer.write_all(b"de").await.is_err());
-        assert!(
-            writer.shutdown().await.is_err(),
-            "shutdown after a limit failure must not publish the accepted prefix"
-        );
-        drop(writer);
-        assert_eq!(
-            storage.fetch_bytes("too_large").await.unwrap().0.as_ref(),
-            b"original"
-        );
-    }
-    assert!(
-        Storage::connect(
-            "zero".into(),
-            store,
-            StorageConfig {
-                object_chunk_size: 0,
-                ..Default::default()
-            }
-        )
-        .await
-        .is_err()
     );
 }
 
@@ -1198,4 +1014,288 @@ async fn concurrent_duplicate_remove_skips_the_dead_id_path() {
         .count();
     assert_eq!(intents, 1);
     assert!(!c.is_poisoned());
+}
+
+async fn indexed(db: &AndaDB) -> Result<Arc<Collection>, DBError> {
+    db.open_or_create_collection(Doc::schema()?, cc(), async |c| {
+        c.create_btree_index_nx(&["key"]).await?;
+        c.create_bm25_index_nx(&["body"]).await
+    })
+    .await
+}
+
+/// A crash while a collection was being created left objects that no database
+/// metadata referenced, and every later open failed with `AlreadyExists`.
+#[tokio::test]
+async fn interrupted_creation_does_not_block_the_name() {
+    let mut interrupted = 0;
+    for crash_point in 0.. {
+        let backend = Arc::new(InMemory::new());
+        let (store, faults) = FaultStore::wrap(backend.clone());
+        let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+        faults.crash_after_mutations(crash_point);
+        let created = indexed(&db).await.is_ok();
+        drop(db);
+
+        let db = AndaDB::connect(backend.clone(), cfg()).await.unwrap();
+        let c = indexed(&db)
+            .await
+            .unwrap_or_else(|err| panic!("crash point {crash_point}: {err:?}"));
+        c.add_from(&doc("k", "body")).await.unwrap();
+        db.close().await.unwrap();
+        assert!(db.metadata().pending_collections.is_empty());
+        if created {
+            break;
+        }
+        interrupted += 1;
+    }
+    assert!(interrupted > 5, "{interrupted}");
+}
+
+/// A crash while a collection was being deleted either blocked its name or
+/// let the next collection of that name find the deleted documents again.
+#[tokio::test]
+async fn interrupted_deletion_does_not_block_the_name_or_resurrect_documents() {
+    let mut interrupted = 0;
+    for crash_point in 0.. {
+        let backend = Arc::new(InMemory::new());
+        let (store, faults) = FaultStore::wrap(backend.clone());
+        let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+        let c = indexed(&db).await.unwrap();
+        for i in 0..8 {
+            c.add_from(&doc(&format!("old{i}"), "body")).await.unwrap();
+        }
+        db.flush().await.unwrap();
+        faults.crash_after_mutations(crash_point);
+        let deleted = db.delete_collection("docs").await.is_ok();
+        let unregistered = !db.contains_collection("docs");
+        drop((c, db));
+
+        let db = AndaDB::connect(backend.clone(), cfg()).await.unwrap();
+        let c = indexed(&db)
+            .await
+            .unwrap_or_else(|err| panic!("crash point {crash_point}: {err:?}"));
+        // The unregistering write is the point of no return.
+        let expected = if crash_point == 0 {
+            assert!(unregistered);
+            8
+        } else {
+            0
+        };
+        assert_eq!(c.len(), expected, "crash point {crash_point}");
+        c.add_from(&doc("new", "body")).await.unwrap();
+        assert_eq!(c.reconcile_storage().await.unwrap(), (0, 0));
+        assert_eq!(c.len(), expected + 1);
+        db.close().await.unwrap();
+        if deleted {
+            break;
+        }
+        interrupted += 1;
+    }
+    assert!(interrupted > 10, "{interrupted}");
+}
+
+/// Objects under a name that was never marked as pending may be a collection
+/// whose registration was lost. Creation must refuse, not clear them.
+#[tokio::test]
+async fn unregistered_collections_are_never_cleared_implicitly() {
+    let store = Arc::new(InMemory::new());
+    let db = AndaDB::connect(store.clone(), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    c.add_from(&doc("kept", "body")).await.unwrap();
+    db.close().await.unwrap();
+    store
+        .delete(&Path::from("reviewdb/db_meta.cbor"))
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        let db = AndaDB::connect(store.clone(), cfg()).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                indexed(&db).await,
+                Err(DBError::AlreadyExists { .. })
+            ));
+        }
+        db.close().await.unwrap();
+        assert!(
+            store
+                .head(&Path::from("reviewdb/docs/data/1.cbor"))
+                .await
+                .is_ok()
+        );
+    }
+
+    let db = AndaDB::connect(store.clone(), cfg()).await.unwrap();
+    db.delete_collection("docs").await.unwrap();
+    assert!(indexed(&db).await.unwrap().is_empty());
+    db.close().await.unwrap();
+}
+
+/// A written document used to leave the cache, so reading it back and every
+/// update of the same document started with a fetch.
+#[tokio::test]
+async fn written_documents_are_read_back_without_a_fetch() {
+    let backend = Arc::new(InMemory::new());
+    let db = AndaDB::connect(backend.clone(), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    let id = c.add_from(&doc("k", "v0")).await.unwrap();
+    let fetched = c.storage_stats().total_fetch_count;
+    assert_eq!(c.get_as::<Doc>(id).await.unwrap().body, "v0");
+    for body in ["v1", "v2"] {
+        c.update(id, BTreeMap::from([("body".into(), Fv::Text(body.into()))]))
+            .await
+            .unwrap();
+        assert_eq!(c.get_as::<Doc>(id).await.unwrap().body, body);
+    }
+    assert_eq!(c.storage_stats().total_fetch_count, fetched);
+    c.remove(id).await.unwrap();
+    assert!(c.get(id).await.is_err());
+    db.close().await.unwrap();
+
+    // The cache never outlives what is stored.
+    let db = AndaDB::connect(backend, cfg()).await.unwrap();
+    assert!(indexed(&db).await.unwrap().is_empty());
+}
+
+fn record_puts(faults: &FaultHandle) -> usize {
+    faults
+        .mutation_log()
+        .iter()
+        .filter(|(op, path)| *op == FaultOp::Put && path.contains("mutation_intents/"))
+        .count()
+}
+
+/// Recovery only needs to know which documents changed, so repeated changes
+/// of one document share one record until a flush retires it.
+#[tokio::test]
+async fn a_document_is_recorded_once_between_two_flushes() {
+    let backend = Arc::new(InMemory::new());
+    let (store, faults) = FaultStore::wrap(backend.clone());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    let a = c.add_from(&doc("a0", "alpha")).await.unwrap();
+    let b = c.add_from(&doc("b0", "beta")).await.unwrap();
+    c.flush(unix_ms()).await.unwrap();
+    assert_eq!(record_puts(&faults), 0);
+
+    let set_key = async |c: &Collection, id, key: &str| {
+        c.update(id, BTreeMap::from([("key".into(), Fv::Text(key.into()))]))
+            .await
+            .unwrap();
+    };
+    for key in ["a1", "a2", "a3"] {
+        set_key(&c, a, key).await;
+    }
+    assert_eq!(record_puts(&faults), 1);
+    c.flush(unix_ms()).await.unwrap();
+    // The flush retired the record, so the next change needs a new one.
+    for key in ["a4", "a5"] {
+        set_key(&c, a, key).await;
+    }
+    c.remove(b).await.unwrap();
+    assert_eq!(record_puts(&faults), 3);
+    drop((c, db));
+
+    // Crash: the indexes on disk still describe a3 and b0.
+    let db = AndaDB::connect(backend.clone(), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    for stale in ["a0", "a1", "a2", "a3", "a4", "b0"] {
+        assert!(c.query_all_ids(eq(stale)).await.unwrap().is_empty());
+        c.add_from(&doc(stale, "free again")).await.unwrap();
+    }
+    assert_eq!(c.query_all_ids(eq("a5")).await.unwrap(), [a]);
+    assert!(!c.contains(b));
+    db.close().await.unwrap();
+    let left: Vec<_> = backend.list(None).try_collect().await.unwrap();
+    assert!(
+        !left
+            .iter()
+            .any(|o| o.location.as_ref().contains("mutation_intents/")),
+    );
+}
+
+/// A record whose deletion failed may be gone all the same. Its document
+/// must be recorded again before it changes.
+#[tokio::test]
+async fn a_failed_retirement_does_not_leave_later_changes_unrecorded() {
+    let backend = Arc::new(InMemory::new());
+    let (store, faults) = FaultStore::wrap(backend.clone());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    let id = c.add_from(&doc("k0", "body")).await.unwrap();
+    let set_key = async |key: &str| {
+        c.update(id, BTreeMap::from([("key".into(), Fv::Text(key.into()))]))
+            .await
+            .unwrap();
+    };
+    set_key("k1").await;
+    faults.push_rule(FaultRule {
+        op: FaultOp::Delete,
+        path_contains: Some("mutation_intents/".into()),
+        skip: 0,
+        times: 1,
+        kind: FaultKind::ErrorAfter,
+    });
+    assert!(c.flush(unix_ms()).await.unwrap());
+    set_key("k2").await;
+    assert_eq!(record_puts(&faults), 2);
+    drop((c, db));
+
+    let db = AndaDB::connect(backend, cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    assert!(c.query_all_ids(eq("k1")).await.unwrap().is_empty());
+    assert_eq!(c.query_all_ids(eq("k2")).await.unwrap(), [id]);
+    db.close().await.unwrap();
+}
+
+/// A flush commits with the collection metadata, after everything the
+/// checkpoint in it covers. Statistics wait for the shutdown.
+#[tokio::test]
+async fn flushes_and_reopens_touch_only_what_they_need() {
+    let backend = Arc::new(InMemory::new());
+    let (store, faults) = FaultStore::wrap(backend.clone());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    for i in 0..3 {
+        c.add_from(&doc(&format!("k{i}"), "body")).await.unwrap();
+    }
+    c.flush(unix_ms()).await.unwrap();
+    c.update(1, BTreeMap::from([("key".into(), Fv::Text("new".into()))]))
+        .await
+        .unwrap();
+    c.add_from(&doc("k3", "body")).await.unwrap();
+
+    faults.reset();
+    assert!(c.flush(unix_ms()).await.unwrap());
+    let log = faults.mutation_log();
+    let puts: Vec<&str> = log
+        .iter()
+        .filter(|(op, _)| *op == FaultOp::Put)
+        .map(|(_, path)| path.strip_prefix("reviewdb/docs/").unwrap())
+        .collect();
+    assert_eq!(puts.last(), Some(&"meta.cbor"));
+    assert_eq!(puts.iter().filter(|path| **path == "ids.cbor").count(), 1);
+    assert!(!puts.contains(&"storage_meta.cbor"), "{puts:?}");
+    assert_eq!(c.stats().check_point, 4);
+    assert_eq!(c.storage_stats().check_point, 4);
+    db.close().await.unwrap();
+    drop((c, db));
+
+    // Reserved but unused ids were given back: nothing is probed.
+    let (store, faults) = FaultStore::wrap(backend);
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    assert_eq!(c.len(), 4);
+    assert_eq!(c.storage_stats().check_point, 4);
+    let probed = faults
+        .event_log()
+        .iter()
+        .filter(|event| format!("{event:?}").contains("docs/data/"))
+        .count();
+    assert_eq!(probed, 0);
+    db.flush().await.unwrap();
+    db.close().await.unwrap();
+    assert_eq!(faults.mutation_count(), 0, "{:?}", faults.mutation_log());
+    drop((c, db));
 }

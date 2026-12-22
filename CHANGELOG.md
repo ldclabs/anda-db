@@ -115,8 +115,47 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
     `RecoveryReport`, `HnswNode`, `get_node_with`, `LayerGen`,
     `SearchWorkspace`, `HnswIndex::new` (use `try_new`) and
     `HnswError::NotFound`. `get_vector` replaces `get_vector_with`.
-- `anda_db`: `Hnsw::search` and `HnswIndexView::search`, which returned nothing
-  on an error, are gone; use `try_search`.
+- `anda_db`: `Hnsw::search`, which returned nothing on an error, is gone; use
+  `try_search`.
+- `anda_db`: a crash while a collection is created or deleted no longer blocks
+  its name. Most interruptions used to make every later open fail with
+  `AlreadyExists`, and one let the next collection of that name find deleted
+  documents again. Unfinished names are recorded in
+  `DBMetadata::pending_collections` and cleared by the next creation. Objects of
+  any other unregistered collection are still never deleted implicitly.
+- `anda_db`: queries and searches leave out documents whose `add` has not
+  finished. They used to return an id that `get` reported as missing.
+- `anda_db`: fewer requests and round trips. Measured with 20 ms per request,
+  1,000 documents, three B-tree indexes and one BM25 index:
+  - open after a clean shutdown: 54 to 14 reads, 287 to 136 ms
+  - flush after one add: 131 to 66 ms; after a change of an unindexed field:
+    43 to 22 ms
+  - read a document that was just written: 21 to 0 ms, because written documents
+    enter the cache
+  - update a document again: 44 to 22 ms for an unindexed field, 66 to 21 ms for
+    an indexed one
+  - the first `add` after a clean shutdown takes one more request, 24 to 44 ms,
+    because `close` gives back reserved document ids
+- `anda_db`: **an older release must not open a store this one was not shut down
+  cleanly on.** The record of an updated or removed document holds only its id,
+  is named after it, and is written once per document between two flushes. The
+  checkpoint moved into the collection metadata (`CollectionStats::check_point`).
+  Records of older releases are still understood.
+- `anda_db`: storage statistics are saved by `close` and no longer by every
+  flush. `AndaDB::flush_metadata` lost its argument.
+- `anda_db`: combined filters are evaluated on bitmaps. For 60,000 documents and
+  all matching ids: two equalities 500 to 265 µs, an equality and half of a range
+  1,409 to 800 µs, an equality and a `Not` 1,308 to 388 µs, an `Or` of two
+  equalities 1,367 to 296 µs. An equality with a range of 600 ids takes about
+  10 µs more, 33 to 42 µs. Pages of equality filters are unchanged.
+- `anda_db`: a smaller API. `Collection::get_btree_index`, `get_bm25_index` and
+  `get_hnsw_index` return `&BTree`, `&BM25` and `&Hnsw`, whose methods that change
+  an index are private now; `BTreeIndexView`, `BM25IndexView` and `HnswIndexView`
+  are gone. So are the unused streaming functions of `Storage` (`stream_reader`,
+  `stream_writer`, their `_with_limit` variants, `to_writer`, `SingleWriter`,
+  `DEFAULT_STREAM_LIMIT`) and the `async-compression` dependency. What
+  `stream_writer` stored stays readable with `fetch_bytes`.
+  `StorageConfig::object_chunk_size` has no effect any more.
 - `anda_db`, `anda_db_schema`: collection reads decode a field declared as
   `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
   a value per component first. With the packed form, decoding and validating

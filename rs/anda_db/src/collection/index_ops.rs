@@ -1,6 +1,82 @@
 //! Collection index ops implementation.
 use super::*;
 
+/// What creating, finding and removing an index needs to know about its kind.
+pub(super) trait CollectionIndex: Sized + Send + Sync {
+    const KIND: &'static str;
+
+    fn name(&self) -> &str;
+    fn dir_path(name: &str) -> String;
+    /// The indexes of this kind the collection metadata registers.
+    fn registered(meta: &mut CollectionMetadata) -> &mut BTreeMap<String, FieldEntry>;
+    fn loaded(collection: &Collection) -> &Vec<Self>;
+    fn loaded_mut(collection: &mut Collection) -> &mut Vec<Self>;
+    /// Indexes the value `hooks` derive from `doc`, if any.
+    fn insert_document(
+        &self,
+        hooks: &dyn IndexHooks,
+        id: DocumentId,
+        doc: &Document,
+        now_ms: u64,
+    ) -> Result<(), DBError>;
+}
+
+macro_rules! impl_collection_index {
+    ($ty:ty, $kind:literal, $indexes:ident, |$index:ident, $hooks:ident, $id:ident, $doc:ident, $now:ident| $insert:block) => {
+        impl CollectionIndex for $ty {
+            const KIND: &'static str = $kind;
+
+            fn name(&self) -> &str {
+                <$ty>::name(self)
+            }
+            fn dir_path(name: &str) -> String {
+                <$ty>::dir_path(name)
+            }
+            fn registered(meta: &mut CollectionMetadata) -> &mut BTreeMap<String, FieldEntry> {
+                &mut meta.$indexes
+            }
+            fn loaded(collection: &Collection) -> &Vec<Self> {
+                &collection.$indexes
+            }
+            fn loaded_mut(collection: &mut Collection) -> &mut Vec<Self> {
+                &mut collection.$indexes
+            }
+            fn insert_document(
+                &self,
+                $hooks: &dyn IndexHooks,
+                $id: DocumentId,
+                $doc: &Document,
+                $now: u64,
+            ) -> Result<(), DBError> {
+                let $index = self;
+                $insert
+                Ok(())
+            }
+        }
+    };
+}
+
+impl_collection_index!(
+    BTree,
+    "BTree",
+    btree_indexes,
+    |index, hooks, id, doc, now| {
+        if let Some(value) = hooks.btree_index_value(index, doc) {
+            index.insert(id, &value, now)?;
+        }
+    }
+);
+impl_collection_index!(BM25, "BM25", bm25_indexes, |index, hooks, id, doc, now| {
+    if let Some(text) = hooks.bm25_index_value(index, doc) {
+        index.insert(id, &text, now)?;
+    }
+});
+impl_collection_index!(Hnsw, "HNSW", hnsw_indexes, |index, hooks, id, doc, now| {
+    if let Some(vector) = hooks.hnsw_index_value(index, doc) {
+        index.insert(id, vector.into_owned(), now)?;
+    }
+});
+
 impl Collection {
     /// Loads all indexes from storage.
     ///
@@ -63,61 +139,118 @@ impl Collection {
         Ok(())
     }
 
-    pub(super) async fn backfill_btree_index(
-        &self,
-        index: &BTree,
+    /// Checks the request for a new index over `fields` and returns its name.
+    async fn prepare_index<I: CollectionIndex>(&self, fields: &[&str]) -> Result<String, DBError> {
+        self.ensure_recovered().await?;
+        self.ensure_mutable()?;
+        let name = self.index_name::<I>(fields)?;
+        if I::registered(&mut self.metadata.write()).contains_key(&name) {
+            return Err(DBError::AlreadyExists {
+                name,
+                path: self.name.clone(),
+                source: format!("{} index already exists", I::KIND).into(),
+                _id: 0,
+            });
+        }
+        for field in fields {
+            self.schema.get_field_or_err(field)?;
+        }
+        Ok(name)
+    }
+
+    fn index_name<I: CollectionIndex>(&self, fields: &[&str]) -> Result<String, DBError> {
+        if fields.is_empty() {
+            return Err(DBError::Schema {
+                name: self.name.clone(),
+                source: format!("{} index requires at least one field", I::KIND).into(),
+            });
+        }
+        Ok(virtual_field_name(fields))
+    }
+
+    /// Fills a new index with the existing documents and registers it. The
+    /// next flush makes the registration durable, after the index itself.
+    async fn publish_index<I: CollectionIndex>(
+        &mut self,
+        index: I,
+        entry: FieldEntry,
         now_ms: u64,
     ) -> Result<(), DBError> {
-        if self.is_empty() {
-            return Ok(());
+        if !self.is_empty() {
+            let hooks = &*self.index_hooks;
+            let filled = self
+                .for_each_existing_document(|id, doc| {
+                    index.insert_document(hooks, id, &doc, now_ms)
+                })
+                .await;
+            if let Err(err) = filled {
+                self.drop_index_objects(&I::dir_path(index.name())).await;
+                return Err(err);
+            }
+        }
+        self.update_metadata(|meta| {
+            I::registered(meta).insert(index.name().to_string(), entry);
+            meta.stats.version += 1;
+        });
+        I::loaded_mut(self).push(index);
+        Ok(())
+    }
+
+    /// Unregisters an index and deletes its objects. Returns whether it
+    /// existed.
+    ///
+    /// The order matters for crash safety: metadata must stop referencing the
+    /// index before its objects disappear, otherwise reopening the collection
+    /// would fail to load the index. Objects left behind by a failed deletion
+    /// are harmless and will be overwritten if the index is re-created.
+    ///
+    /// Like every other durable-write path, this holds an `operation_gate`
+    /// lease (required by [`Self::store_metadata_unclaimed`], which relies on
+    /// it to be serialized against flush) and arms a [`CancelGuard`].
+    async fn remove_index<I: CollectionIndex>(&mut self, name: &str) -> Result<bool, DBError> {
+        self.ensure_recovered().await?;
+        self.ensure_mutable()?;
+        let indexes = I::loaded_mut(self);
+        let loaded = indexes.len();
+        indexes.retain(|index| index.name() != name);
+        let unloaded = indexes.len() < loaded;
+        let unregistered = self.update_metadata(|meta| {
+            let removed = I::registered(meta).remove(name).is_some();
+            meta.stats.version += u64::from(removed);
+            removed
+        });
+        if !unloaded && !unregistered {
+            return Ok(false);
         }
 
-        self.for_each_existing_document(|id, doc| {
-            if let Some(fv) = self.index_hooks.btree_index_value(index, &doc) {
-                if fv.as_ref() == &FieldValue::Null {
-                    return Ok(());
-                }
-                index.insert(id, &fv, now_ms)?;
-            }
-            Ok(())
+        let _operation_lease = self.mutation_lease().await?;
+        self.guarded("Collection::remove_index", async {
+            self.store_metadata_unclaimed().await?;
+            self.drop_index_objects(&I::dir_path(name)).await;
+            Ok(true)
         })
         .await
     }
 
-    pub(super) async fn backfill_bm25_index(
-        &self,
-        index: &BM25,
-        now_ms: u64,
-    ) -> Result<(), DBError> {
-        if self.is_empty() {
-            return Ok(());
+    async fn drop_index_objects(&self, dir_path: &str) {
+        if let Err(err) = self.storage.drop_prefix(dir_path).await {
+            log::warn!(
+                action = "Collection::drop_index_objects",
+                collection = self.name,
+                index_dir = dir_path;
+                "Failed to drop index data: {err:?}",
+            );
         }
-
-        self.for_each_existing_document(|id, doc| {
-            if let Some(text) = self.index_hooks.bm25_index_value(index, &doc) {
-                index.insert(id, &text, now_ms)?;
-            }
-            Ok(())
-        })
-        .await
     }
 
-    pub(super) async fn backfill_hnsw_index(
-        &self,
-        index: &Hnsw,
-        now_ms: u64,
-    ) -> Result<(), DBError> {
-        if self.is_empty() {
-            return Ok(());
-        }
-
-        self.for_each_existing_document(|id, doc| {
-            if let Some(vector) = self.index_hooks.hnsw_index_value(index, &doc) {
-                index.insert(id, vector.into_owned(), now_ms)?;
-            }
-            Ok(())
-        })
-        .await
+    fn find_index<I: CollectionIndex>(&self, name: String) -> Result<&I, DBError> {
+        I::loaded(self)
+            .iter()
+            .find(|index| index.name() == name)
+            .ok_or_else(|| DBError::Index {
+                name,
+                source: format!("{} index not found", I::KIND).into(),
+            })
     }
 
     /// Tokenizes the given text using the collection's tokenizer.
@@ -147,28 +280,11 @@ impl Collection {
         fields: &[&str],
     ) -> impl Future<Output = Result<(), DBError>> + Send {
         Box::pin(async move {
-            self.ensure_recovered().await?;
-            self.ensure_mutable()?;
-            if fields.is_empty() {
-                return Err(DBError::Schema {
-                    name: self.name.clone(),
-                    source: "BTree index requires at least one field".into(),
-                });
-            }
-
-            let now_ms = unix_ms();
-            let name = virtual_field_name(fields);
-
             // The primary key is served directly from the always-present id
-            // bitmap: `filter_by_field_with` dispatches `_id` to `filter_by_id`
-            // before consulting the B-tree registry, so an index registered under
-            // this exact name could never answer a query — it would only be
-            // backfilled, persisted and flushed forever. Rejecting it here is
-            // preferable to routing `_id` through the registry, which would make
-            // `_id` filters fail on every collection that has no such index (all
-            // of them today) and would keep a second, redundant copy of the id
-            // set in sync for no gain.
-            if name == Schema::ID_KEY {
+            // set, so an index registered under this exact name could never
+            // answer a query. It would only be backfilled, persisted and
+            // flushed forever.
+            if fields == [Schema::ID_KEY] {
                 return Err(DBError::Schema {
                     name: self.name.clone(),
                     source: format!(
@@ -179,57 +295,26 @@ impl Collection {
                 });
             }
 
-            {
-                if self.metadata.read().btree_indexes.contains_key(&name) {
-                    return Err(DBError::AlreadyExists {
-                        name: name.to_string(),
-                        path: self.name.clone(),
-                        source: "BTree index already exists".into(),
-                        _id: 0,
-                    });
+            let now_ms = unix_ms();
+            let name = self.prepare_index::<BTree>(fields).await?;
+            let storage = self.storage.clone();
+            let (index, entry) = match fields {
+                [field] => {
+                    let entry = self.schema.get_field_or_err(field)?.clone();
+                    (BTree::new(entry.clone(), storage, now_ms).await?, entry)
                 }
-            }
-
-            if fields.len() == 1 {
-                let field = self.schema.get_field_or_err(fields[0])?;
-
-                let index = BTree::new(field.clone(), self.storage.clone(), now_ms).await?;
-                if let Err(err) = self.backfill_btree_index(&index, now_ms).await {
-                    index.drop_data().await;
-                    return Err(err);
+                _ => {
+                    let entry = FieldEntry::new("_virtual_field_".to_string(), FieldType::Bytes)?
+                        .with_unique()
+                        .with_description(name);
+                    let fields = fields.iter().map(|s| s.to_string()).collect();
+                    let index = BTree::with_virtual_field(fields, storage, now_ms).await?;
+                    (index, entry)
                 }
-                if field.unique() {
-                    self.btree_indexes.insert(0, index);
-                } else {
-                    self.btree_indexes.push(index);
-                }
-                let mut meta = self.metadata.write();
-                meta.btree_indexes.insert(name.to_string(), field.clone());
-                meta.stats.version += 1;
-            } else {
-                for field in fields {
-                    self.schema.get_field_or_err(field)?;
-                }
-                let field = FieldEntry::new("_virtual_field_".to_string(), FieldType::Bytes)?
-                    .with_unique()
-                    .with_description(name.clone());
-                let index = BTree::with_virtual_field(
-                    fields.iter().map(|s| s.to_string()).collect(),
-                    self.storage.clone(),
-                    now_ms,
-                )
-                .await?;
-
-                if let Err(err) = self.backfill_btree_index(&index, now_ms).await {
-                    index.drop_data().await;
-                    return Err(err);
-                }
-                self.btree_indexes.insert(0, index);
-                let mut meta = self.metadata.write();
-                meta.btree_indexes.insert(name, field);
-                meta.stats.version += 1;
-            }
-
+            };
+            self.publish_index(index, entry, now_ms).await?;
+            // See `load_indexes`.
+            self.btree_indexes.sort_by_key(BTree::allow_duplicates);
             Ok(())
         })
     }
@@ -248,7 +333,7 @@ impl Collection {
     /// Ok(()) if successful, or an error if creation fails
     pub async fn create_btree_index_nx(&mut self, fields: &[&str]) -> Result<(), DBError> {
         self.ensure_mutable()?;
-        if self.find_btree_index(fields).is_ok() {
+        if self.get_btree_index(fields).is_ok() {
             return Ok(());
         }
         self.create_btree_index(fields).await
@@ -266,33 +351,8 @@ impl Collection {
         fields: &[&str],
     ) -> impl Future<Output = Result<(), DBError>> + Send {
         Box::pin(async move {
-            self.ensure_recovered().await?;
-            self.ensure_mutable()?;
-            if fields.is_empty() {
-                return Err(DBError::Schema {
-                    name: self.name.clone(),
-                    source: "BM25 index requires at least one field".into(),
-                });
-            }
-
             let now_ms = unix_ms();
-            let name = virtual_field_name(fields);
-
-            {
-                if self.metadata.read().bm25_indexes.contains_key(&name) {
-                    return Err(DBError::AlreadyExists {
-                        name: name.clone(),
-                        path: self.name.clone(),
-                        source: "BM25 index already exists".into(),
-                        _id: 0,
-                    });
-                }
-            }
-
-            for field in fields {
-                self.schema.get_field_or_err(field)?;
-            }
-
+            let name = self.prepare_index::<BM25>(fields).await?;
             let index = BM25::new(
                 fields.iter().map(|s| s.to_string()).collect(),
                 self.tokenizer.clone(),
@@ -300,22 +360,9 @@ impl Collection {
                 now_ms,
             )
             .await?;
-
-            if let Err(err) = self.backfill_bm25_index(&index, now_ms).await {
-                index.drop_data().await;
-                return Err(err);
-            }
-
-            {
-                let mut meta = self.metadata.write();
-                meta.stats.version += 1;
-                let field = FieldEntry::new("_virtual_field_".to_string(), FieldType::Text)?
-                    .with_description(name.clone());
-                meta.bm25_indexes.insert(name, field);
-            }
-
-            self.bm25_indexes.push(index);
-            Ok(())
+            let entry = FieldEntry::new("_virtual_field_".to_string(), FieldType::Text)?
+                .with_description(name);
+            self.publish_index(index, entry, now_ms).await
         })
     }
 
@@ -360,28 +407,11 @@ impl Collection {
         config: HnswConfig,
     ) -> impl Future<Output = Result<(), DBError>> + Send {
         Box::pin(async move {
-            self.ensure_recovered().await?;
-            self.ensure_mutable()?;
             validate_field_name(field)?;
-
-            let name = field.to_string();
             let now_ms = unix_ms();
-
-            {
-                if self.metadata.read().hnsw_indexes.contains_key(&name) {
-                    return Err(DBError::AlreadyExists {
-                        name: name.clone(),
-                        path: self.name.clone(),
-                        source: "HNSW index already exists".into(),
-                        _id: 0,
-                    });
-                }
-            }
-
-            // A missing field is a `Schema` error, as for the B-tree and BM25
-            // constructors, so callers can classify all three the same way.
-            let field = self.schema.get_field_or_err(field)?;
-            let value_type = match field.r#type() {
+            self.prepare_index::<Hnsw>(&[field]).await?;
+            let entry = self.schema.get_field_or_err(field)?.clone();
+            let value_type = match entry.r#type() {
                 FieldType::Option(inner) => inner.as_ref(),
                 value_type => value_type,
             };
@@ -393,20 +423,8 @@ impl Collection {
                 });
             }
 
-            let index = Hnsw::new(field, config, self.storage.clone(), now_ms).await?;
-            if let Err(err) = self.backfill_hnsw_index(&index, now_ms).await {
-                index.drop_data().await;
-                return Err(err);
-            }
-
-            {
-                let mut meta = self.metadata.write();
-                meta.stats.version += 1;
-                meta.hnsw_indexes.insert(name, field.clone());
-            }
-
-            self.hnsw_indexes.push(index);
-            Ok(())
+            let index = Hnsw::new(&entry, config, self.storage.clone(), now_ms).await?;
+            self.publish_index(index, entry, now_ms).await
         })
     }
 
@@ -480,67 +498,9 @@ impl Collection {
         fields: &[&str],
     ) -> impl Future<Output = Result<bool, DBError>> + Send {
         Box::pin(async move {
-            self.ensure_recovered().await?;
-            self.ensure_mutable()?;
-            if fields.is_empty() {
-                return Err(DBError::Schema {
-                    name: self.name.clone(),
-                    source: "BTree index requires at least one field".into(),
-                });
-            }
-
-            let name = virtual_field_name(fields);
-            let removed_index = self
-                .btree_indexes
-                .iter()
-                .position(|index| index.name() == name)
-                .map(|position| self.btree_indexes.remove(position))
-                .is_some();
-
-            let removed_metadata = {
-                let mut meta = self.metadata.write();
-                let removed = meta.btree_indexes.remove(&name).is_some();
-                if removed {
-                    meta.stats.version += 1;
-                }
-                removed
-            };
-
-            let removed = removed_index || removed_metadata;
-            if removed {
-                self.cleanup_removed_index(&BTree::dir_path(&name)).await?;
-            }
-
-            Ok(removed)
+            let name = self.index_name::<BTree>(fields)?;
+            self.remove_index::<BTree>(&name).await
         })
-    }
-
-    /// Persists the metadata change of a removed index, then best-effort deletes
-    /// its storage files.
-    ///
-    /// The order matters for crash safety: metadata must stop referencing the
-    /// index before its files disappear, otherwise reopening the collection
-    /// would fail to bootstrap the index. Leftover files from a failed deletion
-    /// are harmless and will be overwritten if the index is re-created.
-    ///
-    /// Like every other durable-write path, this holds an `operation_gate`
-    /// lease (required by [`Self::store_metadata_unclaimed`], which relies on
-    /// it to be serialized against flush) and arms a [`CancelGuard`].
-    pub(super) async fn cleanup_removed_index(&self, dir_path: &str) -> Result<(), DBError> {
-        let _operation_lease = self.mutation_lease().await?;
-        self.guarded("Collection::cleanup_removed_index", async {
-            self.store_metadata_unclaimed().await?;
-            if let Err(err) = self.storage.drop_prefix(dir_path).await {
-                log::warn!(
-                    action = "Collection::cleanup_removed_index",
-                    collection = self.name,
-                    index_dir = dir_path;
-                    "Failed to drop index data: {err:?}",
-                );
-            }
-            Ok(())
-        })
-        .await
     }
 
     /// Removes a BM25 full-text index and its persisted files.
@@ -552,38 +512,8 @@ impl Collection {
         fields: &[&str],
     ) -> impl Future<Output = Result<bool, DBError>> + Send {
         Box::pin(async move {
-            self.ensure_recovered().await?;
-            self.ensure_mutable()?;
-            if fields.is_empty() {
-                return Err(DBError::Schema {
-                    name: self.name.clone(),
-                    source: "BM25 index requires at least one field".into(),
-                });
-            }
-
-            let name = virtual_field_name(fields);
-            let removed_index = self
-                .bm25_indexes
-                .iter()
-                .position(|index| index.name() == name)
-                .map(|position| self.bm25_indexes.remove(position))
-                .is_some();
-
-            let removed_metadata = {
-                let mut meta = self.metadata.write();
-                let removed = meta.bm25_indexes.remove(&name).is_some();
-                if removed {
-                    meta.stats.version += 1;
-                }
-                removed
-            };
-
-            let removed = removed_index || removed_metadata;
-            if removed {
-                self.cleanup_removed_index(&BM25::dir_path(&name)).await?;
-            }
-
-            Ok(removed)
+            let name = self.index_name::<BM25>(fields)?;
+            self.remove_index::<BM25>(&name).await
         })
     }
 
@@ -596,39 +526,8 @@ impl Collection {
         field: &str,
     ) -> impl Future<Output = Result<bool, DBError>> + Send {
         Box::pin(async move {
-            self.ensure_recovered().await?;
-            self.ensure_mutable()?;
-            if field.is_empty() {
-                return Err(DBError::Schema {
-                    name: self.name.clone(),
-                    source: "HNSW index requires a non-empty field name".into(),
-                });
-            }
-
             validate_field_name(field)?;
-
-            let removed_index = self
-                .hnsw_indexes
-                .iter()
-                .position(|index| index.field_name() == field)
-                .map(|position| self.hnsw_indexes.remove(position))
-                .is_some();
-
-            let removed_metadata = {
-                let mut meta = self.metadata.write();
-                let removed = meta.hnsw_indexes.remove(field).is_some();
-                if removed {
-                    meta.stats.version += 1;
-                }
-                removed
-            };
-
-            let removed = removed_index || removed_metadata;
-            if removed {
-                self.cleanup_removed_index(&Hnsw::dir_path(field)).await?;
-            }
-
-            Ok(removed)
+            self.remove_index::<Hnsw>(field).await
         })
     }
 
@@ -636,59 +535,21 @@ impl Collection {
     ///
     /// Multi-field indexes are addressed by the same virtual field name used
     /// during index creation.
-    pub fn get_btree_index(&self, fields: &[&str]) -> Result<BTreeIndexView<'_>, DBError> {
-        self.find_btree_index(fields)
-            .map(|inner| BTreeIndexView { inner })
-    }
-
-    pub(super) fn find_btree_index(&self, fields: &[&str]) -> Result<&BTree, DBError> {
-        let name = virtual_field_name(fields);
-        if let Some(index) = self.btree_indexes.iter().find(|i| i.name() == name) {
-            return Ok(index);
-        }
-
-        Err(DBError::Index {
-            name,
-            source: "BTree index not found".into(),
-        })
+    pub fn get_btree_index(&self, fields: &[&str]) -> Result<&BTree, DBError> {
+        self.find_index(virtual_field_name(fields))
     }
 
     /// Returns the BM25 full-text index over `fields`.
     ///
     /// Multi-field indexes are addressed by the same virtual field name used
     /// during index creation.
-    pub fn get_bm25_index(&self, fields: &[&str]) -> Result<BM25IndexView<'_>, DBError> {
-        self.find_bm25_index(fields)
-            .map(|inner| BM25IndexView { inner })
-    }
-
-    pub(super) fn find_bm25_index(&self, fields: &[&str]) -> Result<&BM25, DBError> {
-        let name = virtual_field_name(fields);
-        if let Some(index) = self.bm25_indexes.iter().find(|i| i.name() == name) {
-            return Ok(index);
-        }
-
-        Err(DBError::Index {
-            name,
-            source: "BM25 index not found".into(),
-        })
+    pub fn get_bm25_index(&self, fields: &[&str]) -> Result<&BM25, DBError> {
+        self.find_index(virtual_field_name(fields))
     }
 
     /// Returns the HNSW vector index for `field`.
-    pub fn get_hnsw_index(&self, field: &str) -> Result<HnswIndexView<'_>, DBError> {
-        self.find_hnsw_index(field)
-            .map(|inner| HnswIndexView { inner })
-    }
-
-    pub(super) fn find_hnsw_index(&self, field: &str) -> Result<&Hnsw, DBError> {
-        if let Some(index) = self.hnsw_indexes.iter().find(|i| i.field_name() == field) {
-            return Ok(index);
-        }
-
-        Err(DBError::Index {
-            name: field.to_string(),
-            source: "HNSW index not found".into(),
-        })
+    pub fn get_hnsw_index(&self, field: &str) -> Result<&Hnsw, DBError> {
+        self.find_index(field.to_string())
     }
 
     /// Compacts the specified BM25 index to optimize storage and performance.
@@ -707,7 +568,7 @@ impl Collection {
             self.ensure_recovered().await?;
             let _operation_guard = self.operation_gate.clone().write_owned().await;
             self.ensure_mutable()?;
-            let index = self.find_bm25_index(fields)?;
+            let index = self.get_bm25_index(fields)?;
             let result = self
                 .guarded("Collection::compact_bm25_index", index.compact_index())
                 .await;
@@ -730,7 +591,7 @@ impl Collection {
             self.ensure_recovered().await?;
             let _operation_guard = self.operation_gate.clone().write_owned().await;
             self.ensure_mutable()?;
-            let index = self.find_btree_index(fields)?;
+            let index = self.get_btree_index(fields)?;
             let result = self
                 .guarded("Collection::compact_btree_index", index.compact_index())
                 .await;

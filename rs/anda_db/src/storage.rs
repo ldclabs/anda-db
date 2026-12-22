@@ -1,15 +1,9 @@
-use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
 use bytes::Bytes;
 use cbor2::{from_slice, to_writer};
-use futures::{
-    StreamExt, TryStreamExt,
-    future::{BoxFuture, FutureExt},
-    stream::BoxStream,
-};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use moka::future::Cache;
 use object_store::{
     GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt, PutOptions, PutResult, UpdateVersion,
-    buffered::{BufReader, BufWriter},
     path::Path,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -17,12 +11,10 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     io,
-    pin::Pin,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    task::{Context, Poll},
 };
 
 pub use object_store::PutMode;
@@ -34,10 +26,6 @@ use crate::error::DBError;
 /// A fixed-size table avoids an unbounded per-path generation map. Hash
 /// collisions only cause an extra cache miss; they cannot serve stale data.
 const CACHE_WRITE_SEQ_STRIPES: usize = 4096;
-
-/// Default plaintext budget shared by the streaming reader and writer.
-/// Call the `*_with_limit` variants to use a different explicit budget.
-pub const DEFAULT_STREAM_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// B-Tree postings and the collection id bitmap grow with the corpus,
 /// independently of the admission limit for one document. Keep their encoded
@@ -103,6 +91,8 @@ struct InnerStorage {
     stats: StorageStatsAtomic,
     /// Serializes metadata snapshots and their durable publication.
     metadata_save_lock: tokio::sync::Mutex<()>,
+    /// [`Storage::change_count`] when the stats were loaded or last saved.
+    saved_change_count: AtomicU64,
     /// Storage metadata (configuration and non-atomic stats).
     metadata: StorageMetadata,
     /// Optional cache for frequently accessed small objects.
@@ -156,6 +146,7 @@ async fn run_codec<T: Send + 'static>(
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StorageConfig {
     /// Maximum cache capacity as an **entry count**. 0 disables the cache.
+    /// Documents enter the cache when they are read and when they are written.
     ///
     /// This is the historical semantics of the field and what existing
     /// persisted configurations rely on. It is ignored when
@@ -174,8 +165,7 @@ pub struct StorageConfig {
     /// Zstd compression level. 0 disables compression, 1-22 represent compression levels.
     /// Default is 3. 22 indicates the highest compression ratio.
     pub compress_level: i32,
-    /// Chunk size for buffered reading/writing, streaming operations and encryption.
-    /// Cannot changed after initialization.
+    /// No longer used. Kept because it is part of the persisted configuration.
     pub object_chunk_size: usize,
     /// Maximum size (in bytes) for objects considered "small" enough for single `put` operations and caching.
     /// Document admission uses this pre-compression limit. Internal index objects
@@ -193,7 +183,7 @@ impl Default for StorageConfig {
             cache_max_capacity: 10000,          // Default cache capacity (entries)
             cache_max_bytes: None,              // Entry-count semantics by default
             compress_level: 3,                  // Default compression level
-            object_chunk_size: 256 * 1024,      // Default chunk size (256 KiB)
+            object_chunk_size: 256 * 1024,      // Unused
             max_small_object_size: 2000 * 1024, // Default max small object size (2 MiB)
             bucket_overload_size: 1024 * 1024,  // Default bucket overload size (1 MiB)
         }
@@ -265,6 +255,11 @@ pub struct StorageStats {
 }
 
 impl StorageStats {
+    /// Number of write and delete requests.
+    fn change_count(&self) -> u64 {
+        self.total_put_count.wrapping_add(self.total_delete_count)
+    }
+
     /// Accumulates counters from `other` into `self`.
     ///
     /// Summable counters (counts, bytes) are added.
@@ -529,8 +524,24 @@ impl Storage {
             .stats
             .version
             .store(next_version, Ordering::Release);
+        self.inner
+            .saved_change_count
+            .store(self.stats().change_count(), Ordering::Release);
 
         Ok(())
+    }
+
+    /// Like [`Self::store_metadata`], unless nothing was written or deleted
+    /// since the stats were loaded or last saved.
+    pub(crate) async fn store_changed_metadata(
+        &self,
+        check_point: u64,
+        now_ms: u64,
+    ) -> Result<(), DBError> {
+        if self.stats().change_count() == self.inner.saved_change_count.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.store_metadata(check_point, now_ms).await
     }
 
     /// Creates a new `Storage` instance. Internal use only.
@@ -541,12 +552,6 @@ impl Storage {
         with_cache: bool,
         shared_cache: Option<SharedCache>,
     ) -> Result<Storage, DBError> {
-        if metadata.config.object_chunk_size == 0 {
-            return Err(DBError::Storage {
-                name: metadata.path.clone(),
-                source: "object_chunk_size must be greater than zero".into(),
-            });
-        }
         let (cache, cache_write_seqs) = if !with_cache {
             (
                 None,
@@ -590,6 +595,7 @@ impl Storage {
                 base_path: Path::from(metadata.path.as_str()),
                 stats: (&metadata.stats).into(),
                 metadata_save_lock: tokio::sync::Mutex::new(()),
+                saved_change_count: AtomicU64::new(metadata.stats.change_count()),
                 metadata,
                 cache,
                 cache_write_seqs,
@@ -823,143 +829,34 @@ impl Storage {
         let (bytes, version) = self.inner_fetch(path).await?;
         let doc = self.decoded(decode(&bytes))?;
 
-        if let Some(cache) = &self.inner.cache
-            && bytes.len() <= self.inner.metadata.config.max_small_object_size
-            // Skip caching when a write to this path (or its hash stripe)
-            // raced with this fetch.
-            && self.inner.cache_write_seq(path) == cache_write_seq
-        {
-            // Cache the document if it is small enough
-            cache
-                .insert(
-                    path.clone(),
-                    Arc::new(CachedObject {
-                        bytes,
-                        version: version.clone(),
-                        write_seq: cache_write_seq,
-                        owner: Arc::downgrade(&self.inner),
-                    }),
-                )
+        // Skip caching when a write to this path (or its hash stripe) raced
+        // with this fetch.
+        if self.inner.cache_write_seq(path) == cache_write_seq {
+            self.cache_object(path, bytes, version.clone(), cache_write_seq)
                 .await;
         }
 
         Ok((doc, version))
     }
 
-    /// Creates an asynchronous reader (`AsyncRead`) for streaming a document's content.
-    ///
-    /// Decompression is decided by the object's **content**, exactly like the
-    /// buffered path ([`Storage::fetch_bytes`] / `try_decompress`): objects
-    /// that start with the zstd magic are decompressed, everything else is
-    /// streamed through untouched. Keying it off `compress_level` instead was
-    /// wrong in both directions — `try_compress` stores the *original* bytes
-    /// whenever compression did not shrink them, so a compressing storage
-    /// legitimately holds uncompressed objects.
-    ///
-    /// # Arguments
-    ///
-    /// * `doc_path` - The relative path of the document.
-    ///
-    /// # Errors
-    ///
-    /// Returns `DBError` if fetching the object metadata fails. The returned
-    /// reader fails if the plaintext exceeds [`DEFAULT_STREAM_LIMIT`]. Use
-    /// [`Self::stream_reader_with_limit`] for another explicit budget.
-    pub async fn stream_reader(
+    /// Caches an object's plaintext if it is small enough.
+    async fn cache_object(
         &self,
-        doc_path: &str,
-    ) -> Result<Pin<Box<dyn tokio::io::AsyncRead + Send>>, DBError> {
-        self.stream_reader_with_limit(doc_path, DEFAULT_STREAM_LIMIT)
-            .await
-    }
-
-    /// Streams an object subject to an explicit plaintext byte budget. The
-    /// budget applies equally to compressed and uncompressed objects.
-    pub async fn stream_reader_with_limit(
-        &self,
-        doc_path: &str,
-        max_bytes: u64,
-    ) -> Result<Pin<Box<dyn tokio::io::AsyncRead + Send>>, DBError> {
-        let path = self.full_path(doc_path);
-        let meta = self
-            .inner
-            .object_store
-            .head(&path)
-            .await
-            .map_err(DBError::from)?;
-        let mut reader = BufReader::with_capacity(
-            self.inner.object_store.clone(),
-            &meta,
-            self.inner.metadata.config.object_chunk_size.max(4),
-        );
-
-        // Reliably peek up to 4 bytes for the zstd magic: a single `fill_buf`
-        // call may legitimately return 1..=3 bytes before EOF on fragmented
-        // backends. In the common case (`>= 4` bytes or EOF) no extra wrapper
-        // is allocated.
-        let head = tokio::io::AsyncBufReadExt::fill_buf(&mut reader)
-            .await
-            .map_err(|err| DBError::Storage {
-                name: path.to_string(),
-                source: err.into(),
-            })?;
-        if head.len() >= 4 || head.is_empty() {
-            let compressed = zstd_compressed(head);
-            if compressed {
-                let mut decoder = ZstdDecoder::new(reader);
-                decoder.multiple_members(true);
-                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                    Box::pin(decoder),
-                    max_bytes,
-                    path.to_string(),
-                ));
-                Ok(r)
-            } else {
-                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                    Box::pin(reader),
-                    max_bytes,
-                    path.to_string(),
-                ));
-                Ok(r)
-            }
-        } else {
-            let mut prefix = [0u8; 4];
-            let mut filled = head.len();
-            prefix[..filled].copy_from_slice(head);
-            tokio::io::AsyncBufReadExt::consume(&mut reader, filled);
-            while filled < 4 {
-                let n = tokio::io::AsyncReadExt::read(&mut reader, &mut prefix[filled..])
-                    .await
-                    .map_err(|err| DBError::Storage {
-                        name: path.to_string(),
-                        source: err.into(),
-                    })?;
-                if n == 0 {
-                    break;
-                }
-                filled += n;
-            }
-            let compressed = zstd_compressed(&prefix[..filled]);
-            let chained =
-                tokio::io::AsyncReadExt::chain(io::Cursor::new(prefix[..filled].to_vec()), reader);
-            if compressed {
-                let buffered = tokio::io::BufReader::new(chained);
-                let mut decoder = ZstdDecoder::new(buffered);
-                decoder.multiple_members(true);
-                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                    Box::pin(decoder),
-                    max_bytes,
-                    path.to_string(),
-                ));
-                Ok(r)
-            } else {
-                let r: Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(BoundedReader::new(
-                    Box::pin(chained),
-                    max_bytes,
-                    path.to_string(),
-                ));
-                Ok(r)
-            }
+        path: &Path,
+        bytes: Bytes,
+        version: ObjectVersion,
+        write_seq: u64,
+    ) {
+        if let Some(cache) = &self.inner.cache
+            && bytes.len() <= self.inner.metadata.config.max_small_object_size
+        {
+            let object = CachedObject {
+                bytes,
+                version,
+                write_seq,
+                owner: Arc::downgrade(&self.inner),
+            };
+            cache.insert(path.clone(), Arc::new(object)).await;
         }
     }
 
@@ -984,7 +881,7 @@ impl Storage {
         self.put_bytes(doc_path, data, PutMode::Create).await
     }
 
-    /// Preflight a document before changing its indexes or writing its intent.
+    /// Preflight a document before changing its indexes or recording the change.
     /// The returned bytes are also the final PUT payload, avoiding a second
     /// serialization pass after the mutation has begun.
     pub(crate) fn encode_document<T: Serialize>(
@@ -999,40 +896,14 @@ impl Storage {
             || self.full_path(doc_path).to_string(),
             || self.inner.base_path.to_string(),
         )?;
-        Ok(data.into())
-    }
-
-    /// An intent may contain two individually valid documents plus its
-    /// envelope. Keep that internal budget separate from public document PUTs.
-    pub(crate) async fn create_intent<T: Serialize>(
-        &self,
-        doc_path: &str,
-        intent: &T,
-    ) -> Result<ObjectVersion, DBError> {
-        let limit = self
-            .inner
-            .metadata
-            .config
-            .max_small_object_size
-            .saturating_mul(2)
-            .saturating_add(1024);
-        let full_path = self.full_path(doc_path);
-        let buf = encode_cbor_bounded(
-            intent,
-            limit,
-            || full_path.to_string(),
-            || self.inner.base_path.to_string(),
-        )?;
-        self.inner
-            .put_with_limit(full_path, buf.into(), PutMode::Create, limit)
-            .await
+        // The bytes may stay in the read cache: drop the spare capacity.
+        Ok(data.into_boxed_slice().into())
     }
 
     /// Puts (creates or overwrites/updates) a document in the object store.
     ///
     /// Serializes the document using `cbor2` and compresses it if enabled.
     /// This method is suitable only for objects smaller than `max_small_object_size`.
-    /// Use `stream_writer` for larger objects.
     ///
     /// # Arguments
     ///
@@ -1065,7 +936,6 @@ impl Storage {
     ///
     /// Compresses the data if enabled.
     /// This method is suitable only for data smaller than `max_small_object_size`.
-    /// Use `stream_writer` for larger data.
     ///
     /// # Round-trip caveat
     ///
@@ -1096,6 +966,29 @@ impl Storage {
         self.inner.put(path, data, mode).await
     }
 
+    /// Stores an encoded document and keeps it in the read cache, so reading
+    /// or updating it next needs no fetch.
+    ///
+    /// The caller must be the only writer of `doc_path` until this returns;
+    /// two overlapping writers could otherwise leave the older bytes cached.
+    pub(crate) async fn put_document(
+        &self,
+        doc_path: &str,
+        data: Bytes,
+        mode: PutMode,
+    ) -> Result<ObjectVersion, DBError> {
+        let path = self.full_path(doc_path);
+        let version = self.inner.put(path.clone(), data.clone(), mode).await?;
+        // A backend that does not report the new version must be asked for it
+        // before the next conditional update.
+        if version.e_tag.is_some() || version.version.is_some() {
+            let write_seq = self.inner.cache_write_seq(&path);
+            self.cache_object(&path, data, version.clone(), write_seq)
+                .await;
+        }
+        Ok(version)
+    }
+
     pub(crate) async fn put_internal_bytes(
         &self,
         doc_path: &str,
@@ -1110,85 +1003,6 @@ impl Storage {
                 self.internal_object_limit(),
             )
             .await
-    }
-
-    /// Creates an asynchronous writer (`AsyncWrite`) for writing small objects (< `max_small_object_size`).
-    ///
-    /// Data is buffered in memory and written in a single `put` operation on `poll_flush` or `poll_close`.
-    /// Use `stream_writer` for large objects.
-    ///
-    /// # Arguments
-    ///
-    /// * `doc_path` - The relative path of the object.
-    /// * `mode` - The `PutMode` (Create, Overwrite, Update).
-    pub fn to_writer(&self, doc_path: &str, mode: PutMode) -> SingleWriter {
-        let path = self.full_path(doc_path);
-        SingleWriter {
-            inner: self.inner.clone(),
-            path,
-            buf: Vec::new(),
-            mode,
-            flushing: None,
-            last_version: None,
-        }
-    }
-
-    /// Creates an asynchronous writer (`AsyncWrite`) for streaming large objects.
-    ///
-    /// Data is written in chunks using the underlying object store's multipart upload or equivalent.
-    /// Handles compression automatically if enabled. Plaintext is limited to
-    /// [`DEFAULT_STREAM_LIMIT`]; use [`Self::stream_writer_with_limit`] to opt
-    /// into another budget and read it with the matching reader budget.
-    ///
-    /// The object becomes visible when the writer is shut down; that is also
-    /// when the write is accounted in [`StorageStats`] and the path is
-    /// invalidated in the read cache, exactly like `InnerStorage::put`. A
-    /// writer that is dropped without `shutdown` never publishes an object,
-    /// so it needs no invalidation.
-    ///
-    /// # Arguments
-    ///
-    /// * `doc_path` - The relative path of the object.
-    pub fn stream_writer(&self, doc_path: &str) -> Pin<Box<dyn tokio::io::AsyncWrite + Send>> {
-        self.stream_writer_with_limit(doc_path, DEFAULT_STREAM_LIMIT)
-    }
-
-    /// Creates a streaming writer with the same explicit plaintext budget
-    /// accepted by [`Self::stream_reader_with_limit`]. Oversized writes fail
-    /// before shutdown can publish the object.
-    pub fn stream_writer_with_limit(
-        &self,
-        doc_path: &str,
-        max_bytes: u64,
-    ) -> Pin<Box<dyn tokio::io::AsyncWrite + Send>> {
-        let path = self.full_path(doc_path);
-        let writer = BufWriter::with_capacity(
-            self.inner.object_store.clone(),
-            path.clone(),
-            self.inner.metadata.config.object_chunk_size,
-        );
-
-        let level = async_compression::Level::Precise(self.inner.metadata.config.compress_level);
-        // Coerce both branches to the same `Send` trait-object type so the writer
-        // can be held across await points and moved into spawned tasks, mirroring
-        // `stream_reader`.
-        let inner: Pin<Box<dyn tokio::io::AsyncWrite + Send>> =
-            if self.inner.metadata.config.compress_level > 0 {
-                Box::pin(ZstdEncoder::with_quality(writer, level))
-            } else {
-                Box::pin(writer)
-            };
-
-        Box::pin(StreamWriter {
-            storage: self.inner.clone(),
-            path,
-            inner,
-            written: 0,
-            limit: max_bytes,
-            completing: None,
-            completed: false,
-            failed: false,
-        })
     }
 
     /// Deletes a document from the object store and removes it from the cache if present.
@@ -1435,313 +1249,6 @@ impl InnerStorage {
         self.stats
             .total_put_bytes
             .fetch_add(bytes, Ordering::Relaxed);
-    }
-}
-
-/// Streaming writer returned by [`Storage::stream_writer`].
-///
-/// It wraps the (optionally compressing) object-store writer purely to run the
-/// same post-write bookkeeping as [`InnerStorage::put`] once the object is
-/// actually published. Without it a `stream_writer` overwrite left the read
-/// cache holding the previous value: `get` kept returning stale data until an
-/// unrelated write happened to land in the same generation stripe.
-struct StreamWriter {
-    storage: Arc<InnerStorage>,
-    path: Path,
-    inner: Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
-    /// Bytes handed to this writer (pre-compression), mirroring the
-    /// `original_len` accounting of `InnerStorage::put`.
-    written: u64,
-    limit: u64,
-    /// In-flight bookkeeping future, polled to completion by `poll_shutdown`.
-    completing: Option<BoxFuture<'static, ()>>,
-    completed: bool,
-    /// Once any write/flush fails, the multipart upload must never be
-    /// committed by a later `shutdown` call. The inner writer is eventually
-    /// dropped without publishing its buffered or multipart state.
-    failed: bool,
-}
-
-impl StreamWriter {
-    fn failed_error(&self) -> io::Error {
-        io::Error::other(format!(
-            "stream for {} previously failed and cannot be published",
-            self.path
-        ))
-    }
-}
-
-impl tokio::io::AsyncWrite for StreamWriter {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        if this.failed {
-            return Poll::Ready(Err(this.failed_error()));
-        }
-        if this.completed || this.completing.is_some() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "stream is shutting down",
-            )));
-        }
-        if buf.len() as u64 > this.limit.saturating_sub(this.written) {
-            this.failed = true;
-            return Poll::Ready(Err(io::Error::other(format!(
-                "stream for {} exceeds plaintext byte budget of {} bytes",
-                this.path, this.limit
-            ))));
-        }
-        match this.inner.as_mut().poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                this.written += n as u64;
-                Poll::Ready(Ok(n))
-            }
-            Poll::Ready(Err(err)) => {
-                this.failed = true;
-                Poll::Ready(Err(err))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.failed {
-            return Poll::Ready(Err(this.failed_error()));
-        }
-        match this.inner.as_mut().poll_flush(cx) {
-            Poll::Ready(Err(err)) => {
-                this.failed = true;
-                Poll::Ready(Err(err))
-            }
-            other => other,
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.failed {
-            return Poll::Ready(Err(this.failed_error()));
-        }
-        if this.completed {
-            return Poll::Ready(Ok(()));
-        }
-
-        if this.completing.is_none() {
-            // The object is published by the inner shutdown; only then may the
-            // cache be invalidated, or a concurrent reader could re-cache the
-            // pre-write bytes after the invalidation.
-            match this.inner.as_mut().poll_shutdown(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(err)) => {
-                    this.failed = true;
-                    return Poll::Ready(Err(err));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-
-            let storage = this.storage.clone();
-            let path = this.path.clone();
-            let written = this.written;
-            this.completing = Some(Box::pin(async move {
-                storage.published_write(&path, written).await;
-            }));
-        }
-
-        let fut = this
-            .completing
-            .as_mut()
-            .expect("completion future is set above");
-        match fut.poll_unpin(cx) {
-            Poll::Ready(()) => {
-                this.completing = None;
-                this.completed = true;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-/// Caps how many plaintext bytes a stream may produce, regardless of whether
-/// its input is compressed. The streaming writer uses the same explicit limit.
-struct BoundedReader {
-    inner: Pin<Box<dyn tokio::io::AsyncRead + Send>>,
-    remaining: u64,
-    limit: u64,
-    path: String,
-}
-
-impl BoundedReader {
-    fn new(inner: Pin<Box<dyn tokio::io::AsyncRead + Send>>, limit: u64, path: String) -> Self {
-        Self {
-            inner,
-            remaining: limit,
-            limit,
-            path,
-        }
-    }
-}
-
-impl tokio::io::AsyncRead for BoundedReader {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-
-        if this.remaining == 0 {
-            // The budget is spent. Probe for one more byte to tell "the stream
-            // ends exactly at the bound" (EOF, a normal read) from "the stream
-            // keeps expanding" (over the bound, an error). The probe byte is
-            // discarded, which is safe because that case never returns data.
-            let mut probe = [0u8; 1];
-            let mut probe_buf = tokio::io::ReadBuf::new(&mut probe);
-            return match this.inner.as_mut().poll_read(cx, &mut probe_buf) {
-                Poll::Ready(Ok(())) if probe_buf.filled().is_empty() => Poll::Ready(Ok(())),
-                Poll::Ready(Ok(())) => Poll::Ready(Err(io::Error::other(format!(
-                    "decompressed stream of {} exceeds the maximum of {}",
-                    this.path, this.limit
-                )))),
-                other => other,
-            };
-        }
-
-        // Never hand the inner reader more room than the remaining budget:
-        // an `AsyncRead` that errors must not have filled the caller's buffer.
-        let cap = (this.remaining.min(buf.remaining() as u64)) as usize;
-        let mut limited = buf.take(cap);
-        let unfilled_ptr = limited.filled().as_ptr();
-        match this.inner.as_mut().poll_read(cx, &mut limited) {
-            Poll::Ready(Ok(())) => {
-                let produced = limited.filled().len();
-                assert_eq!(
-                    limited.filled().as_ptr(),
-                    unfilled_ptr,
-                    "inner AsyncRead replaced ReadBuf backing storage"
-                );
-                // Safety: `unfilled_ptr` matches `buf`'s unfilled region and
-                // `produced` bytes were initialized by the inner reader (same
-                // contract as `tokio::io::Take`).
-                unsafe { buf.assume_init(produced) };
-                buf.advance(produced);
-                this.remaining -= produced as u64;
-                Poll::Ready(Ok(()))
-            }
-            other => other,
-        }
-    }
-}
-
-/// An `AsyncWrite` implementation for writing small objects (< `max_small_object_size`)
-/// in a single `put` operation.
-///
-/// Buffers all written data in memory until `poll_flush` or `poll_close` is called.
-/// If the total size exceeds `max_small_object_size`, the final `put` operation will fail.
-/// Use `StreamWriter` for potentially large objects.
-pub struct SingleWriter {
-    inner: Arc<InnerStorage>,
-    path: Path,
-    buf: Vec<u8>,
-    mode: PutMode,
-    /// Holds the future for the ongoing flush operation.
-    flushing: Option<BoxFuture<'static, Result<ObjectVersion, DBError>>>,
-    last_version: Option<ObjectVersion>,
-}
-
-impl SingleWriter {
-    /// Takes the last stored `ObjectVersion` after a successful flush.
-    pub fn take_version(&mut self) -> Option<ObjectVersion> {
-        self.last_version.take()
-    }
-}
-
-impl futures::io::AsyncWrite for SingleWriter {
-    /// Appends the buffer to the internal `Vec<u8>`.
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.buf.extend_from_slice(buf);
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let mut written = 0;
-        for s in bufs {
-            self.buf.extend_from_slice(s);
-            written += s.len();
-        }
-        Poll::Ready(Ok(written))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.as_mut().get_mut();
-
-        // Start one PUT for the buffered bytes unless one is already running.
-        if this.flushing.is_none() && !this.buf.is_empty() {
-            let buf = std::mem::take(&mut this.buf);
-            let inner = this.inner.clone();
-            let path = this.path.clone();
-            let mode = this.mode.clone();
-
-            this.flushing = Some(Box::pin(
-                async move { inner.put(path, buf.into(), mode).await },
-            ));
-        }
-
-        if let Some(fut) = &mut this.flushing {
-            match fut.poll_unpin(cx) {
-                Poll::Ready(Ok(v)) => {
-                    this.last_version = Some(v);
-                    this.flushing = None;
-                    Poll::Ready(Ok(()))
-                }
-                Poll::Ready(Err(e)) => {
-                    this.flushing = None;
-                    Poll::Ready(Err(io::Error::other(e)))
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
-            // Nothing buffered.
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(cx)
-    }
-}
-
-impl tokio::io::AsyncWrite for SingleWriter {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, io::Error>> {
-        futures::io::AsyncWrite::poll_write(self, cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        futures::io::AsyncWrite::poll_flush(self, cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        futures::io::AsyncWrite::poll_close(self, cx)
     }
 }
 
@@ -1992,7 +1499,7 @@ fn streaming_decompress_with_ctx(
         // zstd resets cleanly at each frame boundary (including skippable
         // frames). Require consuming the full input so trailing garbage or a
         // truncated follow-up frame header fails identically to
-        // `stream_reader` (`multiple_members(true)`) and `find_decompressed_size`.
+        // `find_decompressed_size`.
         if hint == 0 {
             if in_buf.pos() == data.len() {
                 return Ok(out);
@@ -2064,7 +1571,6 @@ mod tests {
     use crate::unix_ms;
     use anda_object_store::{FaultGate, FaultKind, FaultOp, FaultRule, FaultStore};
     use object_store::memory::InMemory;
-    use tokio::io::AsyncReadExt;
 
     // 创建一个测试用的存储实例
     async fn create_test_storage() -> Storage {
@@ -2460,38 +1966,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stream_reader() {
-        let storage = create_test_storage().await;
-
-        // Write data using stream_writer (the paired write path for stream_reader)
-        let data = b"test data for streaming".to_vec();
-        let mut writer = storage.stream_writer("stream_doc");
-        tokio::io::AsyncWriteExt::write_all(&mut writer, &data)
-            .await
-            .expect("Failed to write data");
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .expect("Failed to shutdown writer");
-
-        // 创建流式读取器
-        let mut reader = storage
-            .stream_reader("stream_doc")
-            .await
-            .expect("Failed to create stream reader");
-
-        // 读取数据
-        let mut buffer = Vec::new();
-        reader
-            .read_to_end(&mut buffer)
-            .await
-            .expect("Failed to read from stream");
-
-        // 验证数据内容
-        assert_eq!(data, buffer);
-    }
-
-    #[tokio::test]
-    async fn buffered_and_streamed_reads_consume_all_zstd_frames() {
+    async fn reads_consume_all_zstd_frames() {
         let storage = create_test_storage().await;
         let first = vec![b'a'; 4096];
         let second = vec![b'b'; 4096];
@@ -2510,36 +1985,27 @@ mod tests {
             storage.fetch_bytes("frames").await.unwrap().0.as_ref(),
             expected
         );
-        let mut data = Vec::new();
-        storage
-            .stream_reader("frames")
-            .await
-            .unwrap()
-            .read_to_end(&mut data)
-            .await
-            .unwrap();
-        assert_eq!(data, expected);
-        assert!(
-            storage
-                .stream_reader_with_limit("frames", 4096)
-                .await
-                .unwrap()
-                .read_to_end(&mut Vec::new())
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
-    async fn buffered_and_streamed_reads_reject_trailing_bytes_after_unknown_size_zstd_frame() {
-        use tokio::io::AsyncWriteExt;
+    async fn reads_reject_trailing_bytes_after_unknown_size_zstd_frame() {
+        use zstd_safe::zstd_sys::ZSTD_EndDirective::{ZSTD_e_continue, ZSTD_e_end};
 
         let storage = create_test_storage().await;
         let payload = vec![b'z'; 4096];
-        let mut encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
-        encoder.write_all(&payload).await.unwrap();
-        encoder.shutdown().await.unwrap();
-        let unknown_size_frame = encoder.into_inner();
+        // What `stream_writer` stored before 0.15: the encoder did not know
+        // the size when it wrote the frame header.
+        let mut unknown_size_frame = Vec::with_capacity(4096);
+        {
+            let mut encoder = zstd_safe::CCtx::create();
+            let mut output = zstd_safe::OutBuffer::around(&mut unknown_size_frame);
+            for (data, end) in [(&payload[..], ZSTD_e_continue), (&[][..], ZSTD_e_end)] {
+                let mut input = zstd_safe::InBuffer::around(data);
+                encoder
+                    .compress_stream2(&mut output, &mut input, end)
+                    .unwrap();
+            }
+        }
         assert_eq!(
             zstd_safe::find_decompressed_size(&unknown_size_frame).unwrap(),
             None,
@@ -2576,14 +2042,6 @@ mod tests {
                 storage.fetch_bytes(name).await.is_err(),
                 "fetch_bytes must reject {name}"
             );
-            let mut out = Vec::new();
-            let streamed = storage
-                .stream_reader(name)
-                .await
-                .unwrap()
-                .read_to_end(&mut out)
-                .await;
-            assert!(streamed.is_err(), "stream_reader must reject {name}");
         }
     }
 
@@ -2694,63 +2152,6 @@ mod tests {
             .await
             .expect("Failed to get uncompressed document");
         assert_eq!(&large_doc, &large_data);
-    }
-
-    #[tokio::test]
-    async fn test_to_writer() {
-        let storage = create_test_storage().await;
-
-        // 使用 to_writer 写入数据
-        let mut writer = storage.to_writer("writer_doc", PutMode::Create);
-
-        let test_data = b"Hello, this is test data for to_writer!";
-        tokio::io::AsyncWriteExt::write_all(&mut writer, test_data)
-            .await
-            .expect("Failed to write data");
-
-        // 确保数据被刷新到存储中
-        tokio::io::AsyncWriteExt::flush(&mut writer)
-            .await
-            .expect("Failed to flush data");
-
-        // 读取并验证数据
-        let (fetched_data, _) = storage
-            .fetch_bytes("writer_doc")
-            .await
-            .expect("Failed to fetch written document");
-
-        assert_eq!(&fetched_data[..], &test_data[..]);
-    }
-
-    #[tokio::test]
-    async fn test_single_writer_one_shot_contract() {
-        let storage = create_test_storage().await;
-
-        let mut writer = storage.to_writer("one_shot", PutMode::Create);
-        tokio::io::AsyncWriteExt::write_all(&mut writer, b"first")
-            .await
-            .unwrap();
-        tokio::io::AsyncWriteExt::flush(&mut writer).await.unwrap();
-        assert!(writer.take_version().is_some());
-        assert!(writer.take_version().is_none());
-
-        // The buffer is consumed by the first flush. Writing again and
-        // flushing performs a second independent put with the same mode; with
-        // PutMode::Create it fails (the object already exists) and the second
-        // buffer is lost — SingleWriter is effectively a one-shot writer.
-        tokio::io::AsyncWriteExt::write_all(&mut writer, b"second")
-            .await
-            .unwrap();
-        let err = tokio::io::AsyncWriteExt::flush(&mut writer)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Other);
-
-        // The stored object still holds the first flush's contents, and a
-        // subsequent empty flush is a no-op.
-        let (data, _) = storage.fetch_bytes("one_shot").await.unwrap();
-        assert_eq!(&data[..], b"first");
-        tokio::io::AsyncWriteExt::flush(&mut writer).await.unwrap();
     }
 
     #[tokio::test]
@@ -2948,125 +2349,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stream_writer() {
-        let storage = create_test_storage().await;
-
-        // 创建一个流式写入器
-        let mut writer = storage.stream_writer("stream_write_doc");
-
-        // 写入大量数据以测试分块和潜在的压缩
-        let large_data = vec![b'x'; 1024 * 1024]; // 1MB 数据
-        tokio::io::AsyncWriteExt::write_all(&mut writer, &large_data)
-            .await
-            .expect("Failed to write large data");
-
-        // 关闭写入器以确保所有数据被写入
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .expect("Failed to close writer");
-
-        // 读取并验证数据
-        let mut reader = storage
-            .stream_reader("stream_write_doc")
-            .await
-            .expect("Failed to create stream reader");
-
-        let mut read_data = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut read_data)
-            .await
-            .expect("Failed to read from stream");
-
-        assert_eq!(read_data.len(), large_data.len());
-        assert_eq!(read_data, large_data);
-    }
-
-    #[tokio::test]
-    async fn test_stream_reader_writer_with_compression() {
-        let storage = create_test_storage().await;
-
-        // 创建可压缩的重复数据
-        let compressible_data = vec![b'y'; 500 * 1024]; // 500KB 重复数据
-
-        // 使用流式写入器写入数据
-        let mut writer = storage.stream_writer("compressed_doc");
-        tokio::io::AsyncWriteExt::write_all(&mut writer, &compressible_data)
-            .await
-            .expect("Failed to write compressible data");
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .expect("Failed to close writer");
-
-        // 使用流式读取器读回数据
-        let mut reader = storage
-            .stream_reader("compressed_doc")
-            .await
-            .expect("Failed to create stream reader");
-
-        let mut read_data = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut read_data)
-            .await
-            .expect("Failed to read from stream");
-
-        // 验证数据完整性
-        assert_eq!(read_data.len(), compressible_data.len());
-        assert_eq!(read_data, compressible_data);
-
-        // 验证文件大小（如果启用了压缩，存储大小应小于原始大小）
-        if storage.inner.metadata.config.compress_level > 0 {
-            let meta = storage
-                .inner
-                .object_store
-                .head(&storage.full_path("compressed_doc"))
-                .await
-                .expect("Failed to get metadata");
-
-            println!(
-                "Original size: {}, Stored size: {}",
-                compressible_data.len(),
-                meta.size
-            );
-            assert!(meta.size < compressible_data.len() as u64);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_interleaved_read_write() {
-        let storage = create_test_storage().await;
-
-        // 写入部分数据
-        let mut writer = storage.to_writer("interleaved_doc", PutMode::Create);
-        tokio::io::AsyncWriteExt::write_all(&mut writer, b"First part of data.")
-            .await
-            .expect("Failed to write first part");
-        tokio::io::AsyncWriteExt::flush(&mut writer)
-            .await
-            .expect("Failed to flush first part");
-
-        // 读取已写入的数据
-        let (fetched_data, _) = storage
-            .fetch_bytes("interleaved_doc")
-            .await
-            .expect("Failed to fetch first part");
-        assert_eq!(&fetched_data[..], b"First part of data.");
-
-        // 覆盖写入新数据
-        let mut writer = storage.to_writer("interleaved_doc", PutMode::Overwrite);
-        tokio::io::AsyncWriteExt::write_all(&mut writer, b"Completely new data!")
-            .await
-            .expect("Failed to write new data");
-        tokio::io::AsyncWriteExt::flush(&mut writer)
-            .await
-            .expect("Failed to flush new data");
-
-        // 读取并验证新数据
-        let (fetched_data, _) = storage
-            .fetch_bytes("interleaved_doc")
-            .await
-            .expect("Failed to fetch new data");
-        assert_eq!(&fetched_data[..], b"Completely new data!");
-    }
-
-    #[tokio::test]
     async fn test_storage_drop_all() {
         let storage = create_test_storage().await;
 
@@ -3207,7 +2489,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_stream_reader_sniffs_content_instead_of_trusting_config() {
+    async fn test_reads_sniff_content_instead_of_trusting_config() {
         // compress_level > 0 does not mean every stored object is compressed:
         // `try_compress` keeps the original bytes when compression does not
         // shrink them. Decompressing based on the flag failed those objects
@@ -3236,13 +2518,6 @@ mod tests {
         let (buffered, _) = storage.fetch_bytes("blob").await.unwrap();
         assert_eq!(buffered.as_ref(), &data[..]);
 
-        let mut reader = storage.stream_reader("blob").await.unwrap();
-        let mut streamed = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut streamed)
-            .await
-            .expect("stream_reader must not decompress a plain object");
-        assert_eq!(streamed, data);
-
         // A genuinely compressed object is still decompressed transparently.
         let compressible = vec![b'z'; 8192];
         storage
@@ -3263,80 +2538,7 @@ mod tests {
             .await
             .unwrap();
         assert!(zstd_compressed(raw.as_ref()));
-        let mut reader = storage.stream_reader("compressible").await.unwrap();
-        let mut streamed = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut streamed)
-            .await
-            .unwrap();
-        assert_eq!(streamed, compressible);
-    }
-
-    #[tokio::test]
-    async fn test_stream_reader_bounds_decompressed_size() {
-        let object_store = Arc::new(InMemory::new());
-        // A tiny small-object limit keeps the bomb bound (16x) small enough to
-        // exercise without writing gigabytes.
-        let config = StorageConfig {
-            compress_level: 3,
-            max_small_object_size: 1024,
-            ..Default::default()
-        };
-        let storage = Storage::connect("bomb".to_string(), object_store, config)
-            .await
-            .unwrap();
-
-        // 16 KiB is exactly the bound; 16 KiB + 1 must fail. Both compress far
-        // below `max_small_object_size`, so they can be stored at all.
-        let payload = vec![b'q'; 1024 * 16 + 1];
-        let compressed = try_compress(Bytes::from(payload), 3);
-        assert!(zstd_compressed(compressed.as_ref()));
-        storage
-            .inner
-            .object_store
-            .put(&storage.full_path("bomb"), compressed.into())
-            .await
-            .unwrap();
-
-        let mut reader = storage
-            .stream_reader_with_limit("bomb", 16 * 1024)
-            .await
-            .unwrap();
-        let mut out = Vec::new();
-        let err = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut out)
-            .await
-            .expect_err("a stream expanding past the bound must fail");
-        assert!(err.to_string().contains("exceeds the maximum"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn test_stream_writer_invalidates_cache_and_accounts_the_write() {
-        let storage = create_test_storage().await;
-
-        storage.put("cached", &1u64, None).await.unwrap();
-        // Populate the read cache.
-        assert_eq!(storage.get::<u64>("cached").await.unwrap().0, 1u64);
-
-        let before = storage.stats();
-
-        let mut payload = Vec::new();
-        to_writer(&2u64, &mut payload).unwrap();
-        let payload_len = payload.len() as u64;
-        let mut writer = storage.stream_writer("cached");
-        tokio::io::AsyncWriteExt::write_all(&mut writer, &payload)
-            .await
-            .unwrap();
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .unwrap();
-        drop(writer);
-
-        // Before the fix this still returned the cached `1`: `stream_writer`
-        // bumped neither the write generation nor the cache entry.
-        assert_eq!(storage.get::<u64>("cached").await.unwrap().0, 2u64);
-        assert_eq!(storage.fetch::<u64>("cached").await.unwrap().0, 2u64);
-
-        let after = storage.stats();
-        assert_eq!(after.total_put_count, before.total_put_count + 1);
-        assert_eq!(after.total_put_bytes, before.total_put_bytes + payload_len);
+        let (plain, _) = storage.fetch_bytes("compressible").await.unwrap();
+        assert_eq!(plain.as_ref(), compressible);
     }
 }

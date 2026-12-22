@@ -1,5 +1,5 @@
 use futures::{stream, stream::StreamExt};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     collection::{Collection, CollectionConfig},
     error::DBError,
+    extensions::{Extensible, Extensions, decode, encode},
     schema::*,
     storage::{Storage, StorageConfig, StorageStats},
     unix_ms,
@@ -142,6 +143,16 @@ pub struct DBMetadata {
     /// Set of collection names in this database
     pub collections: BTreeSet<String>,
 
+    /// Collections whose creation or deletion has started but not finished.
+    ///
+    /// Persisted before the first object of a collection is written and with
+    /// the unregistration that precedes a deletion, so objects a crash left
+    /// under one of these names are known to be garbage: the next creation of
+    /// the name removes them first. Objects under any *other* unregistered
+    /// name are never touched.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_collections: BTreeSet<String>,
+
     /// User-defined lightweight extension data persisted with database metadata.
     #[serde(default)]
     pub extensions: BTreeMap<String, FieldValue>,
@@ -150,6 +161,15 @@ pub struct DBMetadata {
 impl Debug for AndaDB {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "AndaDB({})", self.inner.name)
+    }
+}
+
+impl Extensible for DBMetadata {
+    const PATH: &'static str = AndaDB::METADATA_PATH;
+    const SLACK: u64 = 0;
+
+    fn extensions_mut(&mut self) -> &mut Extensions {
+        &mut self.extensions
     }
 }
 
@@ -196,6 +216,7 @@ impl AndaDB {
             let metadata = DBMetadata {
                 config,
                 collections: BTreeSet::new(),
+                pending_collections: BTreeSet::new(),
                 extensions: BTreeMap::new(),
             };
 
@@ -454,8 +475,17 @@ impl AndaDB {
                 .await;
 
             let start = Instant::now();
-            match self.flush_metadata(unix_ms()).await {
+            match self.flush_metadata().await {
                 Ok(_) => {
+                    // Only the storage statistics: losing them is harmless.
+                    let storage = &self.inner.storage;
+                    if let Err(err) = storage.store_changed_metadata(0, unix_ms()).await {
+                        log::warn!(
+                            action = "AndaDB::close",
+                            database = self.inner.name;
+                            "Failed to store storage statistics: {err:?}",
+                        );
+                    }
                     let elapsed = start.elapsed();
                     log::info!(
                         action = "AndaDB::close",
@@ -490,7 +520,7 @@ impl AndaDB {
                     collection.flush(unix_ms()).await
                 })
                 .await;
-            self.flush_metadata(unix_ms()).await?;
+            self.flush_metadata().await?;
             collections
         })
     }
@@ -696,10 +726,85 @@ impl AndaDB {
             // lock: a concurrent delete may have started (and not finished), or
             // a concurrent creator may have registered the name.
             self.ensure_creatable(&config.name)?;
-            // self.metadata.collections will check it exists again in Collection::create
-            let collection = Collection::create(self.clone(), schema, config).await?;
+            let collection = self.create_unregistered(schema, config).await?;
             self.register_created_collection(collection, f).await
         })
+    }
+
+    /// Object-store path of a collection's prefix.
+    fn collection_path(&self, name: &str) -> Path {
+        Path::from(self.name()).join(name)
+    }
+
+    /// Creates the objects of a new collection, which nothing references yet.
+    ///
+    /// The name is durably marked as pending first (see
+    /// [`DBMetadata::pending_collections`]), so whatever a crash leaves behind
+    /// cannot block the name: the next attempt clears it here. Leftovers of a
+    /// name that is **not** marked may be a collection this database lost
+    /// track of, and still fail with `AlreadyExists`. The caller holds the
+    /// per-name lifecycle lock.
+    async fn create_unregistered(
+        &self,
+        schema: Schema,
+        config: CollectionConfig,
+    ) -> Result<Collection, DBError> {
+        let name = config.name.clone();
+        validate_field_name(&name)?;
+        let pending = self
+            .inner
+            .metadata
+            .read()
+            .pending_collections
+            .contains(&name);
+        if pending {
+            self.drop_collection_prefix(&name).await?;
+        } else {
+            let path = self.collection_path(&name);
+            match self
+                .inner
+                .object_store
+                .head(&path.clone().join(Collection::METADATA_PATH))
+                .await
+            {
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => {
+                    return Err(DBError::AlreadyExists {
+                        name,
+                        path: path.to_string(),
+                        source: "storage holds an unregistered collection of this name".into(),
+                        _id: 0,
+                    });
+                }
+            }
+            self.update_metadata(|metadata| {
+                metadata.pending_collections.insert(name.clone());
+            });
+            self.flush_metadata().await?;
+        }
+
+        let created = Collection::create(self.clone(), schema, config).await;
+        if matches!(created, Err(DBError::AlreadyExists { .. })) {
+            // Another process created the collection since the check above.
+            // It is not ours to clear.
+            self.update_metadata(|metadata| metadata.pending_collections.remove(&name));
+            self.flush_metadata().await?;
+        }
+        created
+    }
+
+    /// Deletes every object under a collection's prefix.
+    async fn drop_collection_prefix(&self, name: &str) -> Result<(), DBError> {
+        let config = { self.inner.metadata.read().config.storage.clone() };
+        Storage::connect(
+            self.collection_path(name).to_string(),
+            self.object_store(),
+            config,
+        )
+        .await?
+        .drop_data()
+        .await
     }
 
     /// Runs the creation callback on a freshly created collection, registers
@@ -716,7 +821,8 @@ impl AndaDB {
             let start = Instant::now();
             if let Err(err) = f(&mut collection).await {
                 // The collection is not registered in the database metadata yet;
-                // delete the files written so far so the name can be created again.
+                // delete the files written so far. The name stays marked as
+                // pending, so a later creation clears whatever survives this.
                 let _ = collection.drop_data().await;
                 return Err(err);
             }
@@ -726,12 +832,13 @@ impl AndaDB {
                 collections.insert(collection.name().to_string(), collection.clone());
                 self.update_metadata(|metadata| {
                     metadata.collections.insert(collection.name().to_string());
+                    metadata.pending_collections.remove(collection.name());
                 });
             }
 
             let now = unix_ms();
             collection.flush(now).await?;
-            self.flush_metadata(now).await?;
+            self.flush_metadata().await?;
             let elapsed = start.elapsed();
             log::info!(
                 action = "AndaDB::create_collection",
@@ -812,13 +919,17 @@ impl AndaDB {
                 let exists_now = self.inner.collections.read().contains_key(&config.name)
                     || self.contains_collection(&config.name);
                 if !exists_now {
-                    match Collection::create(self.clone(), schema.clone(), config.clone()).await {
+                    match self
+                        .create_unregistered(schema.clone(), config.clone())
+                        .await
+                    {
                         Ok(collection) => {
                             return self.register_created_collection(collection, f).await;
                         }
                         Err(err @ DBError::AlreadyExists { .. }) => {
-                            // Lost to a writer outside this process (or leftover
-                            // files from a crashed create): fall back to opening.
+                            // Lost to a writer outside this process, or storage
+                            // holds a collection that is not registered here:
+                            // fall back to opening.
                             // Release the name lock first — the open path below
                             // re-acquires it for the load from storage.
                             drop(name_guard);
@@ -826,10 +937,9 @@ impl AndaDB {
                                 .open_collection_with_schema(config.name, Some(schema), f)
                                 .await
                             {
-                                // Not a registered collection (e.g. leftover files
-                                // from a crashed create): surface the original
-                                // AlreadyExists so the caller can clean up with
-                                // `delete_collection`.
+                                // Not a registered collection: surface the
+                                // original AlreadyExists so the caller can clean
+                                // up with `delete_collection`.
                                 Err(DBError::NotFound { .. }) => Err(err),
                                 other => other,
                             };
@@ -921,7 +1031,7 @@ impl AndaDB {
                     // A poisoned handle is treated like a crashed process: its
                     // in-memory state must not be flushed. Wait for in-flight
                     // operations to drain, drop the handle, and let the fresh
-                    // load below run the reopen recovery path (mutation-intent
+                    // load below run the reopen recovery path (mutation-log
                     // replay plus the repair scan).
                     let _drain = collection.drain_operations().await;
                 } else {
@@ -1025,7 +1135,9 @@ impl AndaDB {
     ///
     /// The deletion first persists database metadata so reopening the database
     /// does not try to load the removed collection. Object deletion is then
-    /// performed under the collection prefix.
+    /// performed under the collection prefix. If the process stops during it,
+    /// the rest is deleted by the next `delete_collection` or creation of the
+    /// same name (see [`DBMetadata::pending_collections`]).
     ///
     /// # Concurrency
     ///
@@ -1067,28 +1179,16 @@ impl AndaDB {
             // flush writes again.
             self.update_metadata(|metadata| {
                 metadata.collections.remove(name);
+                metadata.pending_collections.insert(name.to_string());
             });
-            self.flush_metadata(unix_ms()).await?;
+            self.flush_metadata().await?;
 
             // Keep a registered handle reachable until its drain and prefix drop
             // succeed. If this await is cancelled, both handle and tombstone stay
             // available and no fresh writer can open over the same prefix.
             let drop_result = match &collection {
                 Some(collection) => collection.drop_data().await,
-                None => {
-                    let base_path = object_store::path::Path::from(self.name()).join(name);
-                    let storage_config = { self.inner.metadata.read().config.storage.clone() };
-                    match Storage::connect(
-                        base_path.to_string(),
-                        self.object_store(),
-                        storage_config,
-                    )
-                    .await
-                    {
-                        Ok(storage) => storage.drop_data().await,
-                        Err(err) => Err(err),
-                    }
-                }
+                None => self.drop_collection_prefix(name).await,
             };
 
             if let Err(err) = drop_result {
@@ -1110,6 +1210,9 @@ impl AndaDB {
                     collections.remove(name);
                 }
             }
+            // The prefix is empty now, so the marker is harmless until the next
+            // metadata flush persists its removal.
+            self.update_metadata(|metadata| metadata.pending_collections.remove(name));
             self.inner.dropping_collections.write().remove(name);
             Ok(())
         })
@@ -1117,23 +1220,18 @@ impl AndaDB {
 
     async fn set_lock(&self, lock: ByteBufB64) -> Result<(), DBError> {
         self.update_metadata(|metadata| metadata.config.lock = Some(lock));
-        self.flush_metadata(unix_ms()).await
+        self.flush_metadata().await
     }
 
     /// Flushes database metadata to storage.
     ///
     /// Writes the database metadata object only when it changed since the
-    /// last successful write, and refreshes the storage metadata alongside
-    /// it. The database storage has no document checkpoint, so an unchanged
-    /// flush writes nothing.
-    ///
-    /// # Arguments
-    /// * `now_ms` - The current timestamp in milliseconds
+    /// last successful write; an unchanged flush writes nothing.
     ///
     /// # Returns
     /// A Result indicating success or an error
-    pub async fn flush_metadata(&self, now_ms: u64) -> Result<(), DBError> {
-        // Keep the lock across snapshot creation and both durable writes.  In
+    pub async fn flush_metadata(&self) -> Result<(), DBError> {
+        // Keep the lock across snapshot creation and the durable write. In
         // particular, do not clone `metadata` before awaiting this guard: an
         // older waiter must observe changes made while it was queued instead
         // of writing its stale clone after the newer operation.
@@ -1162,42 +1260,15 @@ impl AndaDB {
         self.inner
             .saved_metadata_version
             .fetch_max(version, Ordering::AcqRel);
-        self.inner.storage.store_metadata(0, now_ms).await
+        Ok(())
     }
 
-    /// Inserts an extension only if the metadata still fits the budget
-    /// [`AndaDB::flush_metadata`] writes it under. An oversized value left in
-    /// memory would make every later metadata flush — and with it `flush`,
-    /// `close`, collection creation and deletion — fail.
-    fn insert_extension(
-        &self,
-        metadata: &mut DBMetadata,
-        key: String,
-        value: FieldValue,
-    ) -> Result<Option<FieldValue>, DBError> {
-        value.validate_complexity()?;
-        let limit = self.inner.storage.max_small_object_size();
-        let old = metadata.extensions.insert(key.clone(), value);
-        let size = cbor2::serialized_size(&*metadata).map_err(|source| DBError::Serialization {
-            name: self.inner.name.clone(),
-            source: source.into(),
-        })?;
-        if size > limit as u64 {
-            match old {
-                Some(old) => metadata.extensions.insert(key, old),
-                None => metadata.extensions.remove(&key),
-            };
-            return Err(DBError::PayloadTooLarge {
-                path: self
-                    .inner
-                    .storage
-                    .full_path(Self::METADATA_PATH)
-                    .to_string(),
-                size: usize::try_from(size).unwrap_or(usize::MAX),
-                limit,
-            });
-        }
-        Ok(old)
+    /// See [`Extensible::replace_extension`].
+    fn replace_extension<F>(&self, key: String, f: F) -> Option<FieldValue>
+    where
+        F: FnOnce(Option<&FieldValue>) -> Result<Option<FieldValue>, DBError>,
+    {
+        self.update_metadata_if(|meta| meta.replace_extension(&self.inner.storage, key, f))
     }
 
     /// Gets the value of a user-defined extension key.
@@ -1210,7 +1281,7 @@ impl AndaDB {
     where
         T: DeserializeOwned,
     {
-        self.get_extension(key).and_then(|v| v.deserialized().ok())
+        self.get_extension(key).and_then(decode)
     }
 
     /// Sets a user-defined extension key-value pair.
@@ -1219,17 +1290,7 @@ impl AndaDB {
     /// Values that fail [`FieldValue::validate_complexity`] or would push the
     /// metadata past the storage object budget are dropped with a warning.
     pub fn set_extension(&self, key: String, value: FieldValue) {
-        self.update_metadata_if(|metadata| {
-            let rejected = self.insert_extension(metadata, key, value).err();
-            if let Some(err) = &rejected {
-                log::warn!(
-                    action = "AndaDB::set_extension",
-                    database = self.inner.name;
-                    "Dropping extension value: {err:?}",
-                );
-            }
-            ((), rejected.is_none())
-        });
+        self.replace_extension(key, |_| Ok(Some(value)));
     }
 
     /// Sets a user-defined extension key-value pair by serializing the value from a generic type.
@@ -1240,17 +1301,7 @@ impl AndaDB {
     where
         T: Serialize,
     {
-        match FieldValue::serialized(&value, None) {
-            Ok(value) => self.set_extension(key, value),
-            Err(err) => {
-                log::warn!(
-                    action = "AndaDB::set_extension_from",
-                    database = self.inner.name,
-                    key = key;
-                    "Dropping extension value that failed to serialize: {err:?}",
-                );
-            }
-        }
+        self.replace_extension(key, |_| encode(&value).map(Some));
     }
 
     /// Updates a user-defined extension using a functional approach.
@@ -1272,22 +1323,7 @@ impl AndaDB {
     where
         F: FnOnce(Option<&FieldValue>) -> Option<FieldValue>,
     {
-        self.update_metadata_if(|meta| {
-            let Some(value) = f(meta.extensions.get(&key)) else {
-                return (None, false);
-            };
-            match self.insert_extension(meta, key, value) {
-                Ok(old) => (old, true),
-                Err(err) => {
-                    log::warn!(
-                        action = "AndaDB::set_extension_with",
-                        database = self.inner.name;
-                        "Dropping extension value: {err:?}",
-                    );
-                    (None, false)
-                }
-            }
-        })
+        self.replace_extension(key, |old| Ok(f(old)))
     }
 
     /// Updates a user-defined extension by deserializing the current value, applying a function, and serializing the new value.
@@ -1296,26 +1332,13 @@ impl AndaDB {
         F: FnOnce(Option<T>) -> Option<T>,
         T: Serialize + DeserializeOwned,
     {
-        self.update_metadata_if(|meta| {
-            let old_value = meta.extensions.get(&key);
-            let Some(value) = f(old_value.and_then(|v| v.clone().deserialized().ok())) else {
-                return (None, false);
-            };
-            let inserted = FieldValue::serialized(&value, None)
-                .map_err(DBError::from)
-                .and_then(|value| self.insert_extension(meta, key, value));
-            match inserted {
-                Ok(old) => (old.and_then(|v| v.deserialized().ok()), true),
-                Err(err) => {
-                    log::warn!(
-                        action = "AndaDB::set_extension_from_with",
-                        database = self.inner.name;
-                        "Dropping extension value: {err:?}",
-                    );
-                    (None, false)
-                }
-            }
+        self.replace_extension(key, |old| {
+            f(old.cloned().and_then(decode))
+                .as_ref()
+                .map(encode)
+                .transpose()
         })
+        .and_then(decode)
     }
 
     /// Sets a user-defined extension key-value pair and immediately persists the change.
@@ -1325,11 +1348,11 @@ impl AndaDB {
     pub async fn save_extension(&self, key: String, value: FieldValue) -> Result<(), DBError> {
         self.ensure_writable()?;
         self.update_metadata_if(|metadata| {
-            let inserted = self.insert_extension(metadata, key, value);
+            let inserted = metadata.insert_extension(&self.inner.storage, key, value);
             let changed = inserted.is_ok();
             (inserted, changed)
         })?;
-        self.flush_metadata(unix_ms()).await
+        self.flush_metadata().await
     }
 
     /// Sets a user-defined extension key-value pair by serializing the value from a generic type and immediately persists the change.
@@ -1337,8 +1360,7 @@ impl AndaDB {
     where
         T: Serialize,
     {
-        let field_value = FieldValue::serialized(value, None)?;
-        self.save_extension(key, field_value).await
+        self.save_extension(key, encode(value)?).await
     }
 
     /// Removes a user-defined extension key and immediately persists the change.
@@ -1352,7 +1374,7 @@ impl AndaDB {
             (old, changed)
         });
         if old.is_some() {
-            self.flush_metadata(unix_ms()).await?;
+            self.flush_metadata().await?;
         }
         Ok(old)
     }

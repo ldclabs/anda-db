@@ -1,10 +1,9 @@
 use anda_db_tfs::{BM25Index, BucketObject};
 use bytes::Bytes;
 use parking_lot::RwLock;
-use std::{collections::BTreeSet, fmt::Debug, hash::Hash, sync::Arc};
-use tokio::sync::Mutex;
+use std::{collections::BTreeSet, fmt::Debug};
 
-use super::from_virtual_field_name;
+use super::{IndexFlush, from_virtual_field_name};
 pub use anda_db_tfs::{
     BM25Config, BM25Error, BM25Metadata, BM25Params, BM25Stats, TokenizerChain, collect_tokens,
     default_tokenizer, jieba_tokenizer,
@@ -33,28 +32,11 @@ pub struct BM25 {
     index: BM25Index<TokenizerChain>,
     storage: Storage, // shared with the owning collection
     metadata_version: RwLock<ObjectVersion>,
-    /// Serializes complete object-store flushes for this wrapper. Collection
-    /// excludes mutations and compaction with its exclusive operation lease;
-    /// this gate also orders direct wrapper flush/compact calls.
-    flush_gate: Arc<Mutex<()>>,
 }
 
 impl Debug for BM25 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "BM25Index({})", self.name)
-    }
-}
-
-impl PartialEq for &BM25 {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
-}
-
-impl Eq for &BM25 {}
-impl Hash for &BM25 {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
     }
 }
 
@@ -72,7 +54,11 @@ impl BM25 {
             .try_search_in_ids(query, top_k, params, ids, logical)?)
     }
 
-    pub(crate) fn search_scoped(
+    /// Scores `ids` as a corpus of their own: document count, average length
+    /// and document frequencies come from the scope alone, so documents
+    /// outside it (another tenant, a record the caller may not see) cannot
+    /// move a score inside it. Ids without indexed text are ignored.
+    pub fn search_scoped(
         &self,
         query: &str,
         top_k: usize,
@@ -82,10 +68,15 @@ impl BM25 {
         self.index.search_scoped(query, top_k, params, ids)
     }
 
-    pub(crate) fn prepare_scope(&self, ids: &[u64]) -> anda_db_tfs::PreparedScope {
+    /// Precomputes reusable corpus membership and length statistics.
+    pub fn prepare_scope(&self, ids: &[u64]) -> anda_db_tfs::PreparedScope {
         self.index.prepare_scope(ids)
     }
-    pub(crate) fn search_prepared_by<F>(
+
+    /// Searches a prepared corpus with stable caller-defined boundary ties.
+    /// The scope is used as prepared: compare `PreparedScope::version` with
+    /// the index stats version, or key it by something that pins its rows.
+    pub fn search_prepared_by<F>(
         &self,
         query: &str,
         top_k: usize,
@@ -130,7 +121,7 @@ impl BM25 {
     /// The initial metadata object is written immediately; the caller is
     /// responsible for backfilling existing documents before publishing the
     /// index in collection metadata.
-    pub async fn new(
+    pub(crate) async fn new(
         fields: Vec<String>,
         tokenizer: TokenizerChain,
         storage: Storage,
@@ -158,23 +149,11 @@ impl BM25 {
             index,
             storage,
             metadata_version: RwLock::new(ver),
-            flush_gate: Arc::new(Mutex::new(())),
         })
     }
 
-    pub(crate) async fn drop_data(&self) {
-        // Delete the metadata and all bucket objects under the index directory.
-        if let Err(err) = self.storage.drop_prefix(&BM25::dir_path(&self.name)).await {
-            log::warn!(
-                action = "BM25::drop_data",
-                index = self.name;
-                "Failed to drop BM25 index data: {err:?}",
-            );
-        }
-    }
-
     /// Loads an existing BM25 index from persisted metadata and bucket objects.
-    pub async fn bootstrap(
+    pub(crate) async fn bootstrap(
         name: String,
         tokenizer: TokenizerChain,
         storage: Storage,
@@ -203,7 +182,6 @@ impl BM25 {
             index,
             storage,
             metadata_version: RwLock::new(ver),
-            flush_gate: Arc::new(Mutex::new(())),
         })
     }
 
@@ -214,16 +192,17 @@ impl BM25 {
     /// generation-suffixed object, then the metadata (whose manifest
     /// references them) is committed with a single conditional PUT. Objects
     /// the new manifest no longer references are deleted best-effort
-    /// afterwards.
+    /// afterwards. Like every method that changes an index, it must not
+    /// overlap another flush or compaction of this index.
     ///
     /// Returns `true` when any object was written.
-    pub async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
-        let _flush_guard = self.flush_gate.clone().lock_owned().await;
-        self.flush_inner(now_ms).await
+    pub(crate) async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
+        let flush = self.flush_objects(now_ms).await?;
+        Ok(flush.finish(&self.storage, &self.name).await)
     }
 
-    /// The sole production persistence path. Callers must hold `flush_gate`.
-    async fn flush_inner(&self, now_ms: u64) -> Result<bool, DBError> {
+    /// Like [`Self::flush`], leaving the obsolete objects to the caller.
+    pub(crate) async fn flush_objects(&self, now_ms: u64) -> Result<IndexFlush, DBError> {
         let metadata_path = BM25::metadata_path(&self.name);
         let outcome = self
             .index
@@ -258,21 +237,14 @@ impl BM25 {
             )
             .await?;
 
-        // Best-effort retirement of bucket objects the committed manifest no
-        // longer references. A failed deletion only leaks storage space and
-        // never affects loads: the manifest is the loader's single source of
-        // truth.
-        super::persistence::retire_objects(
-            &self.storage,
-            &self.name,
-            outcome
+        Ok(IndexFlush {
+            saved: outcome.saved,
+            obsolete: outcome
                 .obsolete
                 .into_iter()
-                .map(|object| BM25::bucket_path(&self.name, object)),
-        )
-        .await;
-
-        Ok(outcome.saved)
+                .map(|object| BM25::bucket_path(&self.name, object))
+                .collect(),
+        })
     }
 
     /// Compacts bucket layout and persists the new layout if the bucket count
@@ -282,8 +254,7 @@ impl BM25 {
     /// ordering: the repacked layout becomes visible atomically with the
     /// manifest commit of the following flush, which also retires every
     /// pre-compaction bucket object best-effort.
-    pub async fn compact_index(&self) -> Result<(), DBError> {
-        let _flush_guard = self.flush_gate.clone().lock_owned().await;
+    pub(crate) async fn compact_index(&self) -> Result<(), DBError> {
         let (old_bucket_count, new_bucket_count) = self.index.compact_buckets();
         if !self.has_pending_flush() {
             return Ok(());
@@ -299,13 +270,13 @@ impl BM25 {
         // Delegate to the same coordinated persistence path used by normal
         // production flushes; it commits the manifest and deletes the
         // replaced objects.
-        self.flush_inner(unix_ms()).await?;
+        self.flush(unix_ms()).await?;
 
         Ok(())
     }
 
     /// Returns whether metadata or buckets have in-memory changes to flush.
-    pub fn has_pending_flush(&self) -> bool {
+    pub(crate) fn has_pending_flush(&self) -> bool {
         self.index.has_pending_flush()
     }
 
@@ -332,7 +303,7 @@ impl BM25 {
     /// Inserts or updates the text indexed for `id`.
     ///
     /// Empty-token documents are ignored because they are not searchable.
-    pub fn insert(&self, id: DocumentId, text: &str, now_ms: u64) -> Result<(), DBError> {
+    pub(crate) fn insert(&self, id: DocumentId, text: &str, now_ms: u64) -> Result<(), DBError> {
         match self.index.insert(id, text, now_ms) {
             Ok(()) => Ok(()),
             Err(BM25Error::TokenizeFailed { .. }) => Ok(()), // Ignore tokenize errors
@@ -341,7 +312,7 @@ impl BM25 {
     }
 
     /// Removes the indexed text for `id`.
-    pub fn remove(&self, id: DocumentId, text: &str, now_ms: u64) -> bool {
+    pub(crate) fn remove(&self, id: DocumentId, text: &str, now_ms: u64) -> bool {
         self.index.remove(id, text, now_ms)
     }
 
@@ -352,7 +323,7 @@ impl BM25 {
     /// [`BM25Index::purge_ids`].
     ///
     /// Returns the number of ids that were actually present in the index.
-    pub fn purge_ids(&self, ids: &BTreeSet<DocumentId>, now_ms: u64) -> usize {
+    pub(crate) fn purge_ids(&self, ids: &BTreeSet<DocumentId>, now_ms: u64) -> usize {
         self.index.purge_ids(ids, now_ms)
     }
 
@@ -387,6 +358,7 @@ mod tests {
     use super::*;
     use crate::storage::StorageConfig;
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn bootstrap_rejects_a_missing_manifest_bucket() -> Result<(), DBError> {
@@ -461,7 +433,7 @@ mod tests {
         );
 
         // Reopening loads the durable state (generation "alpha"); the
-        // unflushed beta insert is recovered by the collection's WAL replay,
+        // unflushed beta insert is recovered by the collection's repair scan,
         // not by this wrapper.
         let reopened = BM25::bootstrap("body".to_string(), default_tokenizer(), storage).await?;
         assert!(
@@ -471,5 +443,85 @@ mod tests {
                 .any(|(id, _)| *id == 1)
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn default_bm25_capacity_handles_one_hundred_thousand_common_texts() {
+        let storage = Storage::connect(
+            "default_capacity".into(),
+            Arc::new(InMemory::new()),
+            StorageConfig::default(),
+        )
+        .await
+        .unwrap();
+        let index = BM25::new(vec!["body".into()], default_tokenizer(), storage.clone(), 1)
+            .await
+            .unwrap();
+        for id in 1..=100_000 {
+            index.insert(id, "memory knowledge database", 2).unwrap();
+        }
+        index.flush(3).await.unwrap();
+        let index = BM25::bootstrap("body".into(), default_tokenizer(), storage)
+            .await
+            .unwrap();
+        assert_eq!(index.stats().num_elements, 100_000);
+        assert_eq!(index.search("knowledge", 10, None).len(), 10);
+        index
+            .insert(100_001, "memory knowledge database", 4)
+            .unwrap();
+        index.flush(5).await.unwrap();
+    }
+
+    /// Compaction changes the layout but no document, and must still be persisted
+    /// by the call itself. Repeating it must write nothing.
+    #[tokio::test]
+    async fn regression_bm25_compaction_persists_its_layout() {
+        let storage = Storage::connect(
+            "compact_review".into(),
+            Arc::new(InMemory::new()),
+            StorageConfig {
+                compress_level: 0,
+                bucket_overload_size: 64,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let index = BM25::new(vec!["body".into()], default_tokenizer(), storage.clone(), 1)
+            .await
+            .unwrap();
+        let text = |id: u64| char::from(b'a' + id as u8).to_string().repeat(20);
+        for id in 0..6 {
+            index.insert(id, &text(id), 2).unwrap();
+        }
+        index.flush(3).await.unwrap();
+        assert_eq!(index.metadata().buckets.len(), 3);
+        // One document less in the first two buckets, in separate flushes: neither
+        // flush may touch the other bucket, but together they fit into one.
+        for id in [0, 2] {
+            assert!(index.remove(id, &text(id), 4));
+            index.flush(5 + id).await.unwrap();
+        }
+        assert_eq!(index.metadata().buckets.len(), 3);
+        index.compact_index().await.unwrap();
+        assert_eq!(index.metadata().buckets.len(), 2);
+        assert!(
+            !index.has_pending_flush(),
+            "compaction must persist its changed layout"
+        );
+        let durable = BM25::bootstrap("body".into(), default_tokenizer(), storage)
+            .await
+            .unwrap();
+        assert_eq!(
+            durable.metadata().stats.version,
+            index.metadata().stats.version
+        );
+        for id in 0..6 {
+            let hits = durable.search(&text(id), 10, None);
+            assert_eq!(hits.len(), usize::from(id != 0 && id != 2));
+        }
+        let stats = index.metadata();
+        index.compact_index().await.unwrap();
+        assert_eq!(stats.stats.version, index.metadata().stats.version);
     }
 }

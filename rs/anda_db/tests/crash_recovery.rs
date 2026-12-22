@@ -6,8 +6,8 @@
 //! replays a deterministic workload and simulates a power failure after every
 //! possible mutation, then "reboots" and checks the durability contract:
 //!
-//! - the database always reopens (possibly via the documented
-//!   `delete_collection` cleanup for a crash mid-creation) — never bricked;
+//! - the database always reopens, including after a crash while the collection
+//!   was being created;
 //! - documents acknowledged by a successful `flush` and untouched afterwards
 //!   are intact, byte for byte, and findable through their indexes;
 //! - documents mutated after the last acknowledged flush are in one of the
@@ -189,14 +189,6 @@ async fn verify_after_reboot(
     let db = AndaDB::connect(store, db_config()).await?;
     let collection = match open_docs_collection(&db).await {
         Ok(collection) => collection,
-        Err(DBError::AlreadyExists { .. }) if !progress.any_flush_acked => {
-            // A crash inside collection creation can leave orphaned files that
-            // are not registered in the database metadata. The documented
-            // remedy is `delete_collection`, which cleans up unregistered
-            // leftovers so the name can be created again.
-            db.delete_collection("docs").await?;
-            open_docs_collection(&db).await?
-        }
         Err(err) => {
             panic!("crash point {crash_point}: database failed to reopen: {err:?}");
         }

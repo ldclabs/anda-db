@@ -28,15 +28,13 @@ tokio = { workspace = true, features = [
   "rt",
   "sync",
   "parking_lot",
-  "io-util",
   "time",
 ] }
 tokio-util = { workspace = true }
 ic_auth_types = { workspace = true, features = ["xid"] }
-object_store = { workspace = true, features = ["tokio"] }
+object_store = { workspace = true }
 moka = { workspace = true }
 zstd-safe = { workspace = true }
-async-compression = { workspace = true }
 rustc-hash = { workspace = true }
 
 [dev-dependencies]

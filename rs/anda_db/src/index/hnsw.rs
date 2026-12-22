@@ -1,9 +1,10 @@
 use anda_db_hnsw::{HnswIndex, HnswObject};
 use parking_lot::RwLock;
-use std::{fmt::Debug, hash::Hash};
+use std::fmt::Debug;
 
 pub use anda_db_hnsw::{HnswConfig, HnswMetadata, HnswStats};
 
+use super::IndexFlush;
 use crate::{
     error::DBError,
     schema::{Fe, Vector},
@@ -30,19 +31,6 @@ pub struct Hnsw {
 impl Debug for Hnsw {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HnswIndex({})", self.name)
-    }
-}
-
-impl PartialEq for &Hnsw {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
-}
-
-impl Eq for &Hnsw {}
-impl Hash for &Hnsw {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
     }
 }
 
@@ -80,7 +68,7 @@ impl Hnsw {
     }
 
     /// Creates a new persisted HNSW index for `field`.
-    pub async fn new(
+    pub(crate) async fn new(
         field: &Fe,
         config: HnswConfig,
         storage: Storage,
@@ -118,19 +106,8 @@ impl Hnsw {
         })
     }
 
-    pub(crate) async fn drop_data(&self) {
-        // Delete the metadata and all other objects under the index directory.
-        if let Err(err) = self.storage.drop_prefix(&Hnsw::dir_path(&self.name)).await {
-            log::warn!(
-                action = "Hnsw::drop_data",
-                index = self.name;
-                "Failed to drop HNSW index data: {err:?}",
-            );
-        }
-    }
-
     /// Loads an existing HNSW index from its persisted objects.
-    pub async fn bootstrap(name: String, storage: Storage) -> Result<Self, DBError> {
+    pub(crate) async fn bootstrap(name: String, storage: Storage) -> Result<Self, DBError> {
         let (metadata, metadata_version) = storage
             .fetch_internal_bytes(&Hnsw::metadata_path(&name))
             .await?;
@@ -154,14 +131,19 @@ impl Hnsw {
         })
     }
 
-    /// Persists the changes since the last flush.
+    #[cfg(test)]
+    pub(crate) async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
+        let flush = self.flush_objects(now_ms).await?;
+        Ok(flush.finish(&self.storage, &self.name).await)
+    }
+
+    /// Persists the changes since the last flush, leaving the obsolete objects
+    /// to the caller.
     ///
     /// Delegates to [`HnswIndex::flush_with`]: changed objects are written
     /// under new names, then a single conditional PUT of the metadata commits
-    /// them. The objects they replace are deleted best-effort afterwards.
-    ///
-    /// Returns `true` when any object was written.
-    pub async fn flush(&self, now_ms: u64) -> Result<bool, DBError> {
+    /// them.
+    pub(crate) async fn flush_objects(&self, now_ms: u64) -> Result<IndexFlush, DBError> {
         let metadata_path = Hnsw::metadata_path(&self.name);
         let outcome = self
             .index
@@ -186,20 +168,18 @@ impl Hnsw {
                 },
             )
             .await?;
-        super::persistence::retire_objects(
-            &self.storage,
-            &self.name,
-            outcome
+        Ok(IndexFlush {
+            saved: outcome.saved,
+            obsolete: outcome
                 .obsolete
                 .into_iter()
-                .map(|object| Hnsw::object_path(&self.name, object)),
-        )
-        .await;
-        Ok(outcome.saved)
+                .map(|object| Hnsw::object_path(&self.name, object))
+                .collect(),
+        })
     }
 
     /// Returns whether there are in-memory changes to flush.
-    pub fn has_pending_flush(&self) -> bool {
+    pub(crate) fn has_pending_flush(&self) -> bool {
         self.index.has_pending_flush()
     }
 
@@ -229,13 +209,13 @@ impl Hnsw {
     }
 
     /// Inserts the vector for `id`.
-    pub fn insert(&self, id: u64, vector: Vector, now_ms: u64) -> Result<(), DBError> {
+    pub(crate) fn insert(&self, id: u64, vector: Vector, now_ms: u64) -> Result<(), DBError> {
         self.index.insert(id, vector, now_ms)?;
         Ok(())
     }
 
     /// Removes the vector for `id` if present.
-    pub fn remove(&self, id: u64, now_ms: u64) -> bool {
+    pub(crate) fn remove(&self, id: u64, now_ms: u64) -> bool {
         self.index.remove(id, now_ms)
     }
 

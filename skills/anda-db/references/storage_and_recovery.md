@@ -98,20 +98,18 @@ because the posting of a frequent B-Tree key grows with the corpus. This does
 not split postings or make their incremental rewrites constant-cost. BM25
 buckets are bounded: each holds the index of a limited number of documents. This
 budget is not a persisted config field.
-An oversized document update is rejected before its intent or indexes change,
-and the collection remains usable.
+An oversized document update is rejected before anything is written or an index
+changes, and the collection remains usable. `object_chunk_size` is unused.
 
 Wrapper metadata caches have a separate byte budget:
 `with_meta_cache_bytes` on either store builder retains the entry cap and
 defaults to 64 MiB. `with_metadata_limits(MetadataLimits { ... })` controls
 metadata bytes, logical object size, and encryption chunk count. These are
-separate from AndaDB's object cache and stream limit.
+separate from AndaDB's object cache.
 
-`Storage::stream_reader` / `stream_writer` default to a 256 MiB plaintext
-limit. Use matching `*_with_limit` budgets for larger objects. A stream writer
-publishes on `AsyncWriteExt::shutdown().await?`; dropping it without shutdown
-does not publish the object. Keep application blobs in a separate namespace
-rather than writing into collection-owned document/index paths.
+Every object is written and read as a whole; there is no streaming API. Write
+large application blobs with `object_store` itself, in a separate namespace
+rather than under collection-owned document/index paths.
 
 ## Cancellation and shutdown
 
@@ -138,12 +136,21 @@ again; reconcile its identity before retrying an insert.
 
 `db.flush().await?` checkpoints indexes, ids, and metadata. Successful document
 mutations already write their document objects; recovery reconciles an
-uncheckpointed generation. Use `db.close().await?` for explicit shutdown when
-the caller needs to handle the close result.
+uncheckpointed generation. Do not flush after every write: it costs several
+requests and is not needed for durability. Use `db.close().await?` for explicit
+shutdown when the caller needs to handle the close result; it also saves the
+storage statistics and makes the next open cheaper.
 
 The ID bitmap is written only when membership changes; document updates and
-extension changes alone do not rewrite it. Recovery prefetches current document
-objects with `set_io_concurrency` while applying index repairs in ID order.
+extension changes alone do not rewrite it. Changing an indexed field, or
+removing a document, writes one small record with the document id, once per
+document between two flushes. Recovery indexes the recorded documents again as
+they are stored, reading `set_io_concurrency` of them at a time.
+
+A crash while a collection is created or deleted does not block its name: the
+next creation deletes the leftovers. Objects of an unregistered collection that
+was not being created or deleted are kept, and creation fails with
+`AlreadyExists`; `delete_collection` removes them.
 
 For background flushes, `auto_flush` returns `()` and closes on cancellation:
 

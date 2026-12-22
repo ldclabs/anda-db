@@ -50,6 +50,11 @@ pub struct Collection {
     metadata: RwLock<CollectionMetadata>,
     /// Highest document ID assigned so far
     max_document_id: AtomicU64,
+    /// Ids allocated by adds that have not finished. An add indexes its
+    /// document before writing it, so these are the only ids an index can
+    /// return for a document that does not exist yet; see
+    /// [`Collection::settled_below`]. A cancelled add stays in here.
+    adding: parking_lot::Mutex<BTreeSet<DocumentId>>,
     /// Counter for search operations
     search_count: AtomicU64,
     /// Counter for get operations
@@ -102,28 +107,20 @@ pub struct Collection {
     /// not take a stripe: every add works on a freshly allocated unique id.
     doc_locks: Vec<tokio::sync::Mutex<()>>,
 
-    /// Durable document-mutation intents (update/remove only) that have not
-    /// yet been covered by a successful index/ids checkpoint.  See
-    /// [`MutationIntent`].
-    pending_mutations: parking_lot::Mutex<BTreeSet<u64>>,
-    /// Unusable retained intent objects discovered during reopen. Their
-    /// contents cannot drive recovery, but their paths are kept so the next
-    /// successful checkpoint can retire them instead of logging them forever.
-    stale_mutation_intents: parking_lot::Mutex<BTreeSet<String>>,
+    /// See [`MutationLog`].
+    mutations: parking_lot::Mutex<MutationLog>,
     /// Serializes concurrent extension writers' unclaimed metadata PUTs.
     /// They hold shared `operation_gate` leases, so without this two of them
     /// could race the same expected object version and one would fail with a
     /// spurious `Precondition`. Flush needs no part in this: it holds the
     /// exclusive gate.
     extension_write_gate: tokio::sync::Mutex<()>,
-    /// Monotonic path component for mutation-intent objects.
-    next_mutation_sequence: AtomicU64,
     /// Highest durably published allocation watermark. `add` guarantees
     /// `id <= watermark` **before** a document object may be written for the
     /// id (persisting the watermark in strides of
     /// [`Collection::ALLOCATION_WATERMARK_STRIDE`]), so the reopen repair
     /// scan can enumerate `checkpoint+1 ..= max(metadata max, watermark)`
-    /// exhaustively instead of writing one durable intent per add.
+    /// exhaustively instead of writing one durable record per add.
     durable_alloc_watermark: AtomicU64,
     /// Serializes the rare watermark PUT when an allocation crosses it.
     watermark_gate: tokio::sync::Mutex<()>,
@@ -138,7 +135,7 @@ const LIFECYCLE_DELETED: u8 = 4;
 ///
 /// Cancellation is treated exactly like a process crash: the in-memory
 /// index/bitmap/version state may have diverged from storage in ways only the
-/// reopen recovery path (mutation-intent replay plus the repair scan) can
+/// reopen recovery path (mutation-log replay plus the repair scan) can
 /// reconcile. A poisoned handle rejects further mutations; reopening
 /// the collection loads a fresh, consistent generation from storage.
 const LIFECYCLE_POISONED: u8 = 5;
@@ -166,44 +163,27 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
-/// A write-ahead record for an update/remove of an existing document.
+/// Documents updated or removed since the last checkpoint.
 ///
-/// Document objects and derived indexes live in different object-store
-/// objects, so no ordering alone can make an update atomic across a crash.
-/// The before/after documents are recorded before either side changes. On
-/// open, every retained intent removes both possible indexed states and then
-/// re-indexes the document currently present in storage (or completes its
-/// removal). One record is kept per mutation rather than overwriting a
-/// per-document record so repeated updates remain recoverable even after a
-/// partially successful flush.
+/// A document and its index entries live in different objects, so no write
+/// order alone keeps them consistent across a crash. One small object per
+/// affected document therefore records its id before either side changes. On
+/// open, every recorded id is purged from all indexes and the document found
+/// in storage is indexed again, or its removal is completed.
 ///
-/// `add` writes no intent: the allocation watermark (see
+/// Recovery never needs to know what the document looked like before, so one
+/// record covers any number of further mutations of that document until the
+/// next checkpoint retires it.
+///
+/// `add` records nothing: the allocation watermark (see
 /// [`Collection::ensure_allocation_watermark`]) bounds the id window the
-/// reopen repair scan probes, which recovers committed-but-unregistered adds
-/// without per-add write amplification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct MutationIntent {
-    sequence: u64,
-    document_id: DocumentId,
-    previous: Option<DocumentOwned>,
-    proposed: Option<DocumentOwned>,
-    /// A maintenance removal can have no decodable pre-image. Its replay
-    /// must sweep by id even when the durable bitmap predates the removal.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    purge_by_id: bool,
-}
-
-/// The write-side form of [`MutationIntent`]: identical fields in the same
-/// order, borrowing the documents instead of cloning them. `Document`
-/// serializes exactly like `DocumentOwned`, so the encoded bytes match.
-#[derive(Serialize)]
-struct MutationIntentRef<'a> {
-    sequence: u64,
-    document_id: DocumentId,
-    previous: Option<&'a Document>,
-    proposed: Option<&'a Document>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    purge_by_id: bool,
+/// reopen repair scan probes, which recovers committed-but-unregistered adds.
+#[derive(Default)]
+struct MutationLog {
+    /// Documents covered by a durable record.
+    ids: FxHashSet<DocumentId>,
+    /// Record objects the next checkpoint deletes, unreadable ones included.
+    paths: BTreeSet<String>,
 }
 
 /// Durable index references, independent from staged index creation. A
@@ -238,10 +218,10 @@ impl IndexRegistry {
 /// [`Collection::query_ids`] asks for the smallest ids, and
 /// [`Collection::query_last_ids`] for the largest. Results always come back
 /// in ascending id order — the direction decides *which* ids a bounded query
-/// selects, not how they are ordered. Only walks over the id set itself
-/// (`_id` filters and complements) run in the requested direction and stop
-/// early; a B-tree field scan walks the *key* space, whose order is not id
-/// order, so it is evaluated in full and trimmed afterwards.
+/// selects, not how they are ordered. Walks over the id set and over equality
+/// postings run in the requested direction and stop early; a B-tree range scan
+/// walks the *key* space, whose order is not id order, so it is evaluated in
+/// full and trimmed afterwards.
 ///
 /// Deriving it from the filter instead is what made 0.11.0 return opposite
 /// pages for the same predicate depending on where it sat: a bare
@@ -262,37 +242,31 @@ impl ScanOrder {
         matches!(self, ScanOrder::Descending)
     }
 
-    /// Keep the requested end without allocating space for every match.
-    fn retain_id(self, ids: &mut BTreeSet<DocumentId>, id: DocumentId, limit: usize) {
-        if limit > 0 && ids.len() == limit {
-            let outside = match self {
-                Self::Ascending => ids.last().is_some_and(|last| id >= *last),
-                Self::Descending => ids.first().is_some_and(|first| id <= *first),
-            };
-            if outside {
-                return;
-            }
+    /// The requested end of an ascending `ids`: `limit` ids, or all for `0`.
+    fn slice(self, ids: &[DocumentId], limit: usize) -> &[DocumentId] {
+        if limit == 0 || ids.len() <= limit {
+            return ids;
         }
-        ids.insert(id);
-        if limit > 0 && ids.len() > limit {
-            match self {
-                Self::Ascending => ids.pop_last(),
-                Self::Descending => ids.pop_first(),
-            };
+        match self {
+            ScanOrder::Ascending => &ids[..limit],
+            ScanOrder::Descending => &ids[ids.len() - limit..],
         }
     }
 
-    /// Trims an ascending `result` down to `limit`, keeping the requested end.
-    fn truncate(self, result: &mut Vec<DocumentId>, limit: usize) {
-        if limit == 0 || result.len() <= limit {
-            return;
-        }
-
-        match self {
-            ScanOrder::Ascending => result.truncate(limit),
-            ScanOrder::Descending => {
-                result.drain(0..(result.len() - limit));
-            }
+    /// Collects from an ascending `ids`, walking from the requested end and
+    /// stopping after `limit` ids (`0` = all). The result is ascending.
+    fn collect(
+        self,
+        ids: impl DoubleEndedIterator<Item = DocumentId>,
+        limit: usize,
+    ) -> Vec<DocumentId> {
+        let take = if limit > 0 { limit } else { usize::MAX };
+        if self.is_descending() {
+            let mut result: Vec<_> = ids.rev().take(take).collect();
+            result.reverse();
+            result
+        } else {
+            ids.take(take).collect()
         }
     }
 }
@@ -339,6 +313,11 @@ pub struct CollectionStats {
     /// Highest document ID assigned so far
     pub max_document_id: u64,
 
+    /// Highest document id covered by the last completed flush. Reopening
+    /// after a crash looks for documents above it.
+    #[serde(default)]
+    pub check_point: u64,
+
     /// Last insertion timestamp (unix ms).
     pub last_inserted: u64,
 
@@ -383,200 +362,6 @@ pub struct CollectionStats {
     pub read_only: bool,
 }
 
-/// Read-only access to a collection-owned B-tree index.
-///
-/// Collection-owned indexes are deliberately exposed through a query-only
-/// view: mutating or flushing the raw wrapper would bypass the collection's
-/// lifecycle lease and document/index recovery journal.
-#[derive(Debug, Clone, Copy)]
-pub struct BTreeIndexView<'a> {
-    inner: &'a BTree,
-}
-
-impl BTreeIndexView<'_> {
-    pub fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    pub fn virtual_field(&self) -> &[String] {
-        self.inner.virtual_field()
-    }
-
-    pub fn allow_duplicates(&self) -> bool {
-        self.inner.allow_duplicates()
-    }
-
-    pub fn stats(&self) -> BTreeStats {
-        self.inner.stats()
-    }
-
-    pub fn metadata(&self) -> BTreeMetadata {
-        self.inner.metadata()
-    }
-
-    pub fn query_with<F, R>(&self, field_value: &Fv, f: F) -> Option<R>
-    where
-        F: FnOnce(&Vec<DocumentId>) -> Option<R>,
-    {
-        self.inner.query_with(field_value, f)
-    }
-
-    pub fn try_range_query_ids<F>(
-        &self,
-        query: RangeQuery<Fv>,
-        descending: bool,
-        f: F,
-    ) -> Result<(), DBError>
-    where
-        F: FnMut(&[DocumentId]) -> bool,
-    {
-        self.inner.try_range_query_ids(query, descending, f)
-    }
-
-    pub fn range_query_with<F, R>(&self, query: RangeQuery<Fv>, f: F) -> Vec<R>
-    where
-        F: FnMut(Fv, &Vec<DocumentId>) -> (bool, Vec<R>),
-    {
-        self.inner.range_query_with(query, f)
-    }
-
-    /// Capped upper estimate based on posting lengths, without copying ids.
-    pub fn estimate_cardinality(
-        &self,
-        query: RangeQuery<Fv>,
-        cap: usize,
-    ) -> Result<usize, DBError> {
-        self.inner.estimate_cardinality(query, cap)
-    }
-
-    pub fn keys(&self, cursor: Option<String>, limit: Option<usize>) -> Vec<Fv> {
-        self.inner.keys(cursor, limit)
-    }
-}
-
-/// Read-only access to a collection-owned BM25 index.
-#[derive(Debug, Clone, Copy)]
-pub struct BM25IndexView<'a> {
-    inner: &'a BM25,
-}
-
-impl BM25IndexView<'_> {
-    pub fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    pub fn virtual_field(&self) -> &[String] {
-        self.inner.virtual_field()
-    }
-
-    pub fn stats(&self) -> BM25Stats {
-        self.inner.stats()
-    }
-
-    pub fn metadata(&self) -> BM25Metadata {
-        self.inner.metadata()
-    }
-
-    pub fn search(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-    ) -> Vec<(DocumentId, f32)> {
-        self.inner.search(query, top_k, params)
-    }
-
-    pub fn search_advanced(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-    ) -> Vec<(DocumentId, f32)> {
-        self.inner.search_advanced(query, top_k, params)
-    }
-
-    /// Scores `ids` as a corpus of their own: document count, average length
-    /// and document frequencies come from the scope alone, so documents
-    /// outside it (another tenant, a record the caller may not see) cannot
-    /// move a score inside it. Ids without indexed text are ignored.
-    pub fn search_scoped(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-        ids: &[DocumentId],
-    ) -> Vec<(DocumentId, f32)> {
-        self.inner.search_scoped(query, top_k, params, ids)
-    }
-
-    /// Precomputes reusable corpus membership and length statistics.
-    pub fn prepare_scope(&self, ids: &[u64]) -> anda_db_tfs::PreparedScope {
-        self.inner.prepare_scope(ids)
-    }
-    /// Searches a prepared corpus with stable caller-defined boundary ties.
-    /// The scope is used as prepared: compare `PreparedScope::version` with
-    /// the index stats version, or key it by something that pins its rows.
-    pub fn search_prepared_by<F>(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-        scope: &anda_db_tfs::PreparedScope,
-        compare: F,
-    ) -> Vec<(u64, f32)>
-    where
-        F: Fn(&(u64, f32), &(u64, f32)) -> std::cmp::Ordering,
-    {
-        self.inner
-            .search_prepared_by(query, top_k, params, scope, compare)
-    }
-
-    pub fn try_search_advanced(
-        &self,
-        query: &str,
-        top_k: usize,
-        params: Option<BM25Params>,
-    ) -> Result<Vec<(DocumentId, f32)>, DBError> {
-        self.inner.try_search_advanced(query, top_k, params)
-    }
-}
-
-/// Read-only access to a collection-owned HNSW index.
-#[derive(Debug, Clone, Copy)]
-pub struct HnswIndexView<'a> {
-    inner: &'a Hnsw,
-}
-
-impl HnswIndexView<'_> {
-    pub fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    pub fn field_name(&self) -> &str {
-        self.inner.field_name()
-    }
-
-    pub fn dimension(&self) -> usize {
-        self.inner.dimension()
-    }
-
-    pub fn stats(&self) -> HnswStats {
-        self.inner.stats()
-    }
-
-    pub fn metadata(&self) -> HnswMetadata {
-        self.inner.metadata()
-    }
-
-    pub fn try_search(
-        &self,
-        query: &[f32],
-        top_k: usize,
-    ) -> Result<Vec<(DocumentId, f32)>, DBError> {
-        self.inner.try_search(query, top_k)
-    }
-}
-
 /// Normal unique-key transactions share admission and hold only the relevant
 /// key stripes. A purge without a readable document takes exclusive admission.
 struct UniqueKeyLease<'a> {
@@ -603,20 +388,20 @@ impl Debug for Collection {
 
 impl Collection {
     /// Path to the collection metadata file
-    const METADATA_PATH: &'static str = "meta.cbor";
+    pub(crate) const METADATA_PATH: &'static str = "meta.cbor";
 
     /// Path to the document IDs bitmap file
     const IDS_PATH: &'static str = "ids.cbor";
 
-    /// Prefix for durable update/remove intents.
-    const MUTATION_INTENT_PREFIX: &'static str = "mutation_intents/";
+    /// Prefix of the update/remove records; see [`MutationLog`].
+    const MUTATION_LOG_PREFIX: &'static str = "mutation_intents/";
 
     /// Path of the durable allocation watermark object (a single `u64`).
     const ALLOCATION_WATERMARK_PATH: &'static str = "alloc_watermark.cbor";
 
     /// How far the allocation watermark is published ahead of the highest
     /// allocated id. One small PUT per this many adds replaces the previous
-    /// one-durable-intent-per-add write amplification; the reopen repair scan
+    /// one-durable-record-per-add write amplification; the reopen repair scan
     /// probes at most this many ids beyond the last observed allocation.
     const ALLOCATION_WATERMARK_STRIDE: u64 = 64;
 
@@ -639,8 +424,8 @@ impl Collection {
         &self.doc_locks[(id as usize) % Self::DOC_LOCK_STRIPES]
     }
 
-    fn mutation_intent_path(sequence: u64) -> String {
-        format!("{}{sequence:020}.cbor", Self::MUTATION_INTENT_PREFIX)
+    fn mutation_record_path(id: DocumentId) -> String {
+        format!("{}doc_{id}.cbor", Self::MUTATION_LOG_PREFIX)
     }
 
     fn lifecycle_error(&self) -> DBError {
@@ -662,6 +447,38 @@ impl Collection {
     /// whether the set changed.
     fn unregister_doc_id(&self, id: DocumentId) -> bool {
         self.doc_ids.write().remove(&id)
+    }
+
+    /// Allocates the next document id and records its add as unfinished. Both
+    /// happen under one lock, so [`Self::settled_below`] can never miss an id
+    /// that is allocated but not recorded yet.
+    fn begin_add(&self) -> Result<DocumentId, DBError> {
+        let mut adding = self.adding.lock();
+        let id = self
+            .max_document_id
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or_else(|| DBError::Generic {
+                name: self.name.clone(),
+                source: "document id counter exhausted (u64::MAX)".into(),
+            })?;
+        self.max_document_id.store(id, Ordering::Release);
+        adding.insert(id);
+        Ok(id)
+    }
+
+    /// A bound below which no add is unfinished or yet to come. Queries read
+    /// it **before** any index and then only have to check returned ids at or
+    /// above it against the id set, which usually is none of them.
+    fn settled_below(&self) -> DocumentId {
+        let adding = self.adding.lock();
+        match adding.first() {
+            Some(id) => *id,
+            None => self
+                .max_document_id
+                .load(Ordering::Acquire)
+                .saturating_add(1),
+        }
     }
 
     /// Whether this handle or its database is in read-only mode.
@@ -844,13 +661,7 @@ impl Collection {
         if !self.is_active_handle() {
             return Err(self.lifecycle_error());
         }
-        let result = self
-            .guarded("Collection::recover", async {
-                self.replay_mutation_intents().await?;
-                self.auto_repair_indexes().await?;
-                Ok(())
-            })
-            .await;
+        let result = self.guarded("Collection::recover", self.recover()).await;
         match result {
             Ok(()) => self.recovery_pending.store(false, Ordering::Release),
             Err(_) => self.poison("Collection::recover"),
@@ -858,7 +669,7 @@ impl Collection {
         result
     }
 
-    /// Sets the per-phase concurrency of document reads, recovery and intent
+    /// Sets the per-phase concurrency of document reads, recovery and record
     /// retirement (1..=64, default 8). This runtime setting is not persisted.
     pub fn set_io_concurrency(&self, concurrency: usize) -> Result<(), DBError> {
         if !(1..=64).contains(&concurrency) {
@@ -956,8 +767,14 @@ impl Collection {
     }
 
     /// Returns the storage-level I/O statistics for this collection.
+    ///
+    /// The counters are saved when the collection is closed; after a crash
+    /// they continue from the previous clean shutdown.
     pub fn storage_stats(&self) -> StorageStats {
-        self.storage.stats()
+        StorageStats {
+            check_point: self.metadata.read().stats.check_point,
+            ..self.storage.stats()
+        }
     }
 
     /// Returns the maximum document ID in the collection.
@@ -1026,7 +843,7 @@ impl Collection {
 mod crud;
 mod extensions;
 mod ids;
-use ids::DocumentIds;
+use ids::{DocumentIds, IdRange, id_set, sort_unique};
 mod index_ops;
 mod lifecycle;
 mod persistence;

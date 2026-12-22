@@ -6,6 +6,7 @@ mod bm25;
 mod btree;
 mod hnsw;
 mod persistence;
+pub(crate) use persistence::{IndexFlush, retire_objects};
 
 pub use bm25::*;
 pub use btree::*;
@@ -183,7 +184,10 @@ impl IndexHooks for DefaultIndexHooks {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{Storage, StorageConfig};
+    use crate::{
+        error::DBError,
+        storage::{Storage, StorageConfig},
+    };
     use anda_db_schema::{Fe, Ft, Fv, Schema};
     use object_store::memory::InMemory;
     use serde_json::json;
@@ -443,5 +447,88 @@ mod tests {
                 .hnsw_index_value(&hnsw, &scalar_doc)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn index_wrappers_round_trip() -> Result<(), DBError> {
+        let storage = Storage::connect(
+            "index_wrappers".into(),
+            Arc::new(InMemory::new()),
+            StorageConfig {
+                compress_level: 0,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let now = crate::unix_ms();
+
+        let bm25 = BM25::new(
+            vec!["title".into(), "body".into()],
+            default_tokenizer(),
+            storage.clone(),
+            now,
+        )
+        .await?;
+        assert_eq!(format!("{bm25:?}"), "BM25Index(title-body)");
+        assert_eq!(bm25.name(), "title-body");
+        assert_eq!(
+            bm25.virtual_field(),
+            &["title".to_string(), "body".to_string()]
+        );
+        assert!(bm25.insert(1, "alpha beta", now).is_ok());
+        assert!(bm25.insert(2, "", now).is_ok());
+        assert!(!bm25.search("alpha", 10, None).is_empty());
+        assert!(!bm25.search_advanced("alpha OR beta", 10, None).is_empty());
+        assert!(bm25.remove(1, "alpha beta", now + 1));
+        assert!(bm25.has_pending_flush());
+        assert!(bm25.flush(now + 2).await?);
+        assert!(!bm25.has_pending_flush());
+        assert!(!bm25.flush(now + 3).await?);
+        let bm25_reloaded =
+            BM25::bootstrap("title-body".into(), default_tokenizer(), storage.clone()).await?;
+        assert_eq!(bm25_reloaded.metadata().name, "title-body");
+        assert!(bm25_reloaded.stats().num_elements <= bm25.stats().num_elements);
+        bm25_reloaded.compact_index().await?;
+
+        let field = Fe::new("embedding".into(), Ft::Vector)?;
+        let hnsw = Hnsw::new(
+            &field,
+            HnswConfig {
+                dimension: 4,
+                ..Default::default()
+            },
+            storage.clone(),
+            now,
+        )
+        .await?;
+        assert_eq!(format!("{hnsw:?}"), "HnswIndex(embedding)");
+        assert_eq!(hnsw.name(), "embedding");
+        assert_eq!(hnsw.field_name(), "embedding");
+        hnsw.insert(
+            1,
+            anda_db_schema::vector_from_f32(vec![0.1, 0.2, 0.3, 0.4]),
+            now,
+        )?;
+        assert_eq!(hnsw.dimension(), 4);
+        assert_eq!(hnsw.try_search(&[0.1, 0.2, 0.3, 0.4], 1)?.len(), 1);
+        assert!(hnsw.try_search(&[0.1, 0.2], 1).is_err());
+        assert!(hnsw.remove(1, now + 1));
+        assert!(hnsw.has_pending_flush());
+        assert!(hnsw.flush(now + 2).await?);
+        assert!(!hnsw.has_pending_flush());
+        assert!(!hnsw.flush(now + 3).await?);
+        let hnsw_reloaded = Hnsw::bootstrap("embedding".into(), storage.clone()).await?;
+        assert_eq!(hnsw_reloaded.metadata().name, "embedding");
+        assert_eq!(hnsw_reloaded.stats().num_elements, 0);
+
+        let btree = BTree::new(Fe::new("age".into(), Ft::U64)?, storage.clone(), now).await?;
+        assert!(btree.insert(1, &Fv::U64(10), now)?);
+        assert_eq!(btree.keys(None, Some(10)), vec![Fv::U64(10)]);
+        let cursor = BTree::to_cursor(&10_u64);
+        assert_eq!(btree.keys(cursor, Some(10)), Vec::<Fv>::new());
+        assert!(btree.keys(Some("bad-cursor".into()), Some(10)).is_empty());
+        btree.compact_index().await?;
+
+        Ok(())
     }
 }

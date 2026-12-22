@@ -143,8 +143,8 @@ Collections also expose their own `extensions` map for storing small application
 `new_document()` supplies the internal ID placeholder: callers fill business
 fields and pass the document to `add`. Updates compare normalized values; a
 same-value update returns the document without changing mutation statistics or
-writing data. Changed documents are encoded and size-checked before their
-intent or indexes are modified. A `PayloadTooLarge` rejection at this stage
+writing data. Changed documents are encoded and size-checked before anything
+else is written or an index is modified. A `PayloadTooLarge` rejection at this stage
 leaves the collection active.
 
 For a bounded AND of indexed equalities and ID predicates, the planner seeks
@@ -364,16 +364,14 @@ Within a collection, persisted objects include:
 - B-Tree metadata and buckets
 - BM25 metadata and buckets
 - HNSW metadata, vector segments, and graph links
-- storage metadata for checkpointing and I/O statistics
+- one small record per document updated or removed since the last flush
+- storage metadata with the storage configuration and I/O statistics
 
-### Small Objects vs Streaming Writes
+### Object Sizes
 
-The storage layer distinguishes between:
-
-- small objects written by `put` or `put_bytes`
-- streamed objects written by `stream_writer`
-
-`StorageConfig.max_small_object_size` protects the small-object path from oversized payloads.
+Every object is written and read as a whole. `StorageConfig.max_small_object_size`
+limits documents and other objects written by `put` or `put_bytes`, before
+compression. Store large application data in the object store directly.
 
 Internal index buckets/manifests, HNSW objects and the collection ID bitmap use
 an independent `max(256 MiB, max_small_object_size)` encoded/plaintext budget,
@@ -402,6 +400,9 @@ The cache is intended for:
 - small document reads
 - repeated access patterns in agent loops
 
+A document enters the cache when it is read and when it is added or updated, so
+reading or updating it again needs no request.
+
 Cache size can be configured by entry count (`cache_max_capacity`) or explicitly
 by bytes (`cache_max_bytes`). For new deployments, prefer an explicit byte
 budget, for example `StorageConfig::default().with_cache_max_bytes(64 * 1024 *
@@ -419,11 +420,6 @@ These versions are used for conditional updates so the library can:
 - detect precondition failures
 - coordinate metadata and index flushes safely
 
-Streaming I/O has a separate, explicit plaintext budget: 256 MiB by default,
-with `stream_reader_with_limit` and `stream_writer_with_limit` for another
-budget. Reading uses a plaintext cap independent of compression ratio, and
-zero-size chunks are rejected. Buffered document PUTs retain their small-object
-limit; internal update intents allow two documents plus envelope overhead.
 Large owned compression/decompression buffers (at least 256 KiB) run in a
 bounded blocking pool; no collection mutation is detached from its lease.
 
@@ -435,10 +431,13 @@ Persistence in AndaDB is incremental rather than transactional in the relational
 
 At collection level, `flush` persists:
 
-- updated collection metadata
-- document-id bitmap when needed
-- dirty index state
-- storage checkpoint metadata
+- dirty index state and, at the same time, the document-id bitmap if it changed
+- then the updated collection metadata, which carries the checkpoint
+
+The collection metadata is the commit point: it is written once everything the
+checkpoint covers is durable. Afterwards the records of updated and removed
+documents are deleted. Storage statistics are written by `close`, not by every
+flush; after a crash they continue from the previous clean shutdown.
 
 At database level, `flush`:
 
@@ -447,7 +446,7 @@ At database level, `flush`:
 
 ### `close` Semantics
 
-`close` places the database or collection into read-only mode and then flushes pending changes. This is the expected end-of-life operation for a process that owns mutable state.
+`close` places the database or collection into read-only mode and then flushes pending changes. This is the expected end-of-life operation for a process that owns mutable state. It also gives back document ids that were reserved but not used, so the next open has nothing to look for.
 
 ### Auto Flush
 
@@ -462,7 +461,8 @@ On reopening a collection, the library:
 - loads persisted indexes
 - lets the open callback install deterministic hooks and the original tokenizer;
   its first query, mutation or index creation completes recovery before running
-- replays durable mutation intents (the update/remove write-ahead records)
+- re-indexes the documents that were updated since the last checkpoint, and
+  completes removals
 - runs a repair scan over the exact id window bounded by the persisted
   checkpoint and the allocation watermark, recovering documents that were
   written but not fully reflected in index persistence
@@ -487,8 +487,8 @@ AndaDB's durability design rests on three explicit rules:
    lag storage. Reopen before relying on a recovered view.
 3. **Recovery happens only on reopen.** Re-opening the collection (for
    example via `AndaDB::open_collection`, which transparently discards a
-   poisoned handle and loads a fresh generation) replays the write-ahead
-   intents and runs the repair scan, converging in-memory state with storage
+   poisoned handle and loads a fresh generation) repairs the recorded
+   documents and runs the repair scan, converging in-memory state with storage
    as the single source of truth.
 
 In practice, poisoning is rare: the built-in drivers (`auto_flush`, the HTTP
@@ -504,24 +504,29 @@ published in strides of 64 allocations): every document id is covered by the
 watermark before its object may be written, so the reopen repair scan can
 enumerate exactly the ids that may need recovery — no probabilistic scan
 heuristics, and only one extra small PUT per 64 adds. Updates and removes
-still write durable intents, because a scan cannot cheaply detect changed or
-deleted content.
+still write a durable record, because a scan cannot cheaply detect changed or
+deleted content. The record is one small object that holds the document id. It
+is written before the first change of an indexed field, or the removal, and
+covers every further change of the same document until the next flush deletes
+it. Recovery purges the recorded ids from all indexes and indexes the documents
+again as they are stored.
+
+An `add` indexes its document before writing it. Queries and searches leave out
+documents whose `add` has not finished.
 
 Unique-key writes reserve both their old and new native index keys until the
 document PUT/DELETE and any rollback finish. Locks are acquired in stable
 stripe order; unrelated keys can still commit concurrently. Recovery fails on
-unique conflicts instead of silently omitting index entries. Dead-id removals
-carry an id-only purge intent. Live handles retain only pending intent sequence
-numbers, not full document copies.
+unique conflicts instead of silently omitting index entries.
 
-Recovery reads and intent retirement use bounded I/O concurrency (default 8,
+Recovery reads and record deletion use bounded I/O concurrency (default 8,
 configurable per handle with `set_io_concurrency(1..=64)`). A transient read
 failure aborts recovery without advancing the checkpoint. `recovery_issues()`
 reports corrupt or schema-invalid document objects skipped by that handle.
 Maintenance `reconcile_storage` performs a full scan under an exclusive lease.
 
-Intent replay prefetches the current bodies of different documents concurrently
-and applies their repairs in ID order. The ordered ID set and roaring bitmap
+Recovery fetches different documents concurrently and applies their repairs in
+order. The ordered ID set and roaring bitmap
 share one lock and a membership dirty flag: update/extension-only checkpoints
 do not rewrite `ids.cbor`. The flag clears only after a successful bitmap PUT.
 
@@ -529,6 +534,14 @@ Metadata-only extension writes may publish removal of an index reference, but
 never publish a newly staged index. Full checkpointing persists index data
 before registering it. An unknown metadata PUT outcome poisons the handle so
 reopening refreshes its CAS token.
+
+Creating and deleting a collection survives a crash as well. The database
+metadata records the name as pending (`DBMetadata::pending_collections`) before
+the first object is written, or together with the unregistration that precedes a
+deletion. The next creation of that name first deletes what was left behind.
+Objects under a name that is neither registered nor pending are never deleted
+implicitly: creating a collection there fails with `AlreadyExists`, and
+`delete_collection` removes them explicitly.
 
 Opening a relocated database adopts the requested prefix for database and
 collection paths; the persisted old database name cannot redirect operations.

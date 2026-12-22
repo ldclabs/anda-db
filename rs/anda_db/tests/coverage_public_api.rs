@@ -2,7 +2,7 @@ use anda_db::{
     collection::{Collection, CollectionConfig},
     database::{AndaDB, DBConfig},
     error::DBError,
-    index::{BM25, BTree, Hnsw, HnswConfig, default_tokenizer},
+    index::{HnswConfig, default_tokenizer},
     query::{Filter, Query, RRFReranker, RangeQuery, Search},
     schema::{
         AndaDBSchema, ByteBufB64, Document, FieldEntry, FieldType, Fv, Schema, SchemaError, Vector,
@@ -13,11 +13,10 @@ use anda_db::{
 use anda_object_store::{FaultOp, FaultRule, FaultStore};
 use bytes::Bytes;
 use croaring::{Portable, Treemap};
-use futures::{StreamExt, io::AsyncWriteExt as FuturesAsyncWriteExt};
+use futures::StreamExt;
 use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::IoSlice, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, AndaDBSchema)]
@@ -1347,95 +1346,6 @@ async fn database_and_collection_failed_put_paths_are_reported() -> Result<(), D
 }
 
 #[tokio::test]
-async fn index_wrappers_public_api() -> Result<(), DBError> {
-    let storage = raw_storage(
-        "coverage_index_storage",
-        StorageConfig {
-            compress_level: 0,
-            ..Default::default()
-        },
-    )
-    .await?;
-    let now = anda_db::unix_ms();
-
-    let bm25 = BM25::new(
-        vec!["title".into(), "body".into()],
-        default_tokenizer(),
-        storage.clone(),
-        now,
-    )
-    .await?;
-    assert_eq!(format!("{bm25:?}"), "BM25Index(title-body)");
-    assert_eq!(bm25.name(), "title-body");
-    assert_eq!(
-        bm25.virtual_field(),
-        &["title".to_string(), "body".to_string()]
-    );
-    assert_eq!(&bm25, &bm25);
-    let mut bm25_hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&&bm25, &mut bm25_hasher);
-    assert!(bm25.insert(1, "alpha beta", now).is_ok());
-    assert!(bm25.insert(2, "", now).is_ok());
-    assert!(!bm25.search("alpha", 10, None).is_empty());
-    assert!(!bm25.search_advanced("alpha OR beta", 10, None).is_empty());
-    assert!(bm25.remove(1, "alpha beta", now + 1));
-    assert!(bm25.has_pending_flush());
-    assert!(bm25.flush(now + 2).await?);
-    assert!(!bm25.has_pending_flush());
-    assert!(!bm25.flush(now + 3).await?);
-    let bm25_reloaded =
-        BM25::bootstrap("title-body".into(), default_tokenizer(), storage.clone()).await?;
-    assert_eq!(bm25_reloaded.metadata().name, "title-body");
-    assert!(bm25_reloaded.stats().num_elements <= bm25.stats().num_elements);
-    bm25_reloaded.compact_index().await?;
-
-    let field = FieldEntry::new("embedding".into(), FieldType::Vector)?;
-    let hnsw = Hnsw::new(
-        &field,
-        HnswConfig {
-            dimension: 4,
-            ..Default::default()
-        },
-        storage.clone(),
-        now,
-    )
-    .await?;
-    assert_eq!(format!("{hnsw:?}"), "HnswIndex(embedding)");
-    assert_eq!(hnsw.name(), "embedding");
-    assert_eq!(hnsw.field_name(), "embedding");
-    assert_eq!(&hnsw, &hnsw);
-    let mut hnsw_hasher = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&&hnsw, &mut hnsw_hasher);
-    hnsw.insert(1, doc(0, "vector", 1).embedding, now)?;
-    assert_eq!(hnsw.dimension(), 4);
-    assert_eq!(hnsw.try_search(&[0.1, 0.2, 0.3, 0.4], 1)?.len(), 1);
-    assert!(hnsw.try_search(&[0.1, 0.2], 1).is_err());
-    assert!(hnsw.remove(1, now + 1));
-    assert!(hnsw.has_pending_flush());
-    assert!(hnsw.flush(now + 2).await?);
-    assert!(!hnsw.has_pending_flush());
-    assert!(!hnsw.flush(now + 3).await?);
-    let hnsw_reloaded = Hnsw::bootstrap("embedding".into(), storage.clone()).await?;
-    assert_eq!(hnsw_reloaded.metadata().name, "embedding");
-    assert_eq!(hnsw_reloaded.stats().num_elements, 0);
-
-    let btree = BTree::new(
-        FieldEntry::new("age".into(), FieldType::U64)?,
-        storage.clone(),
-        now,
-    )
-    .await?;
-    assert!(btree.insert(1, &Fv::U64(10), now)?);
-    assert_eq!(btree.keys(None, Some(10)), vec![Fv::U64(10)]);
-    let cursor = BTree::to_cursor(&10_u64);
-    assert_eq!(btree.keys(cursor, Some(10)), Vec::<Fv>::new());
-    assert!(btree.keys(Some("bad-cursor".into()), Some(10)).is_empty());
-    btree.compact_index().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn storage_public_edge_paths() -> Result<(), DBError> {
     let mut left = StorageStats {
         total_cache_get_count: u64::MAX,
@@ -1469,7 +1379,6 @@ async fn storage_public_edge_paths() -> Result<(), DBError> {
             cache_max_capacity: 1,
             compress_level: 0,
             max_small_object_size: 8,
-            object_chunk_size: 4,
             ..Default::default()
         },
     )
@@ -1502,34 +1411,6 @@ async fn storage_public_edge_paths() -> Result<(), DBError> {
         no_cache.get::<u64>("bad_cbor").await,
         Err(DBError::Serialization { .. })
     ));
-
-    let mut empty_writer = no_cache.to_writer("empty_flush", PutMode::Overwrite);
-    FuturesAsyncWriteExt::flush(&mut empty_writer)
-        .await
-        .unwrap();
-    assert!(empty_writer.take_version().is_none());
-
-    let tiny = raw_storage(
-        "coverage_storage_tiny",
-        StorageConfig {
-            compress_level: 0,
-            max_small_object_size: 1,
-            ..Default::default()
-        },
-    )
-    .await?;
-    let mut too_large = tiny.to_writer("too_large", PutMode::Overwrite);
-    FuturesAsyncWriteExt::write_all(&mut too_large, b"12")
-        .await
-        .unwrap();
-    assert!(FuturesAsyncWriteExt::flush(&mut too_large).await.is_err());
-
-    let mut shutdown_writer = no_cache.to_writer("shutdown", PutMode::Overwrite);
-    AsyncWriteExt::write_all(&mut shutdown_writer, b"ok")
-        .await
-        .unwrap();
-    AsyncWriteExt::shutdown(&mut shutdown_writer).await.unwrap();
-    assert!(shutdown_writer.take_version().is_some());
 
     assert!(matches!(
         storage
@@ -1569,34 +1450,6 @@ async fn storage_public_edge_paths() -> Result<(), DBError> {
     assert_eq!(storage.get::<Small>("docs/1").await?.0, doc);
     assert_eq!(storage.get::<Small>("docs/1").await?.0, doc);
     assert!(storage.stats().total_cache_get_count > 0);
-
-    let mut writer = storage.to_writer("raw/vectored", PutMode::Overwrite);
-    let slices = [IoSlice::new(b"ab"), IoSlice::new(b"cd")];
-    let written = FuturesAsyncWriteExt::write_vectored(&mut writer, &slices)
-        .await
-        .unwrap();
-    assert_eq!(written, 4);
-    FuturesAsyncWriteExt::flush(&mut writer).await.unwrap();
-    assert!(writer.take_version().is_some());
-    let (vectored, _) = storage.fetch_bytes("raw/vectored").await?;
-    assert_eq!(vectored, Bytes::from_static(b"abcd"));
-
-    let streaming = raw_storage(
-        "coverage_storage_streaming",
-        StorageConfig {
-            compress_level: 0,
-            object_chunk_size: 4,
-            ..Default::default()
-        },
-    )
-    .await?;
-    let mut stream_writer = streaming.stream_writer("stream/plain");
-    stream_writer.write_all(b"plain stream").await.unwrap();
-    stream_writer.shutdown().await.unwrap();
-    let mut reader = streaming.stream_reader("stream/plain").await?;
-    let mut out = Vec::new();
-    reader.read_to_end(&mut out).await.unwrap();
-    assert_eq!(out, b"plain stream");
 
     storage.put("docs/2", &Small { v: 8 }, None).await?;
     storage.put("docs/3", &Small { v: 9 }, None).await?;
@@ -1708,7 +1561,10 @@ async fn update_rejects_the_id_field() -> Result<(), DBError> {
 #[tokio::test]
 async fn remove_of_a_dead_id_purges_its_index_postings() -> Result<(), DBError> {
     let store = Arc::new(InMemory::new());
-    let db = AndaDB::create(store.clone(), db_config("dead_id_remove", None)).await?;
+    // Without a cache the handle has to notice that the object is gone.
+    let mut config = db_config("dead_id_remove", None);
+    config.storage.cache_max_capacity = 0;
+    let db = AndaDB::create(store.clone(), config).await?;
     let collection = db
         .open_or_create_collection(PublicDoc::schema()?, collection_config("docs"), async |c| {
             c.create_btree_index_nx(&["name"]).await?;

@@ -2,7 +2,10 @@
 use super::*;
 
 impl Collection {
-    /// Stores collection metadata to storage if it has changed.
+    /// Stores collection metadata to storage if it has changed. This is the
+    /// commit point of a checkpoint: it certifies that the stored indexes and
+    /// id bitmap cover every document allocated so far, so both must be
+    /// durable by now.
     ///
     /// A single conditional PUT against the last observed object version is
     /// the remaining defense against a second writer, which the deployment
@@ -14,21 +17,20 @@ impl Collection {
     /// * `now_ms` - Current timestamp in milliseconds
     ///
     /// # Returns
-    /// `Some(max_document_id)` if metadata was stored, `None` if no changes needed to be stored
-    pub(super) async fn store_metadata(&self, now_ms: u64) -> Result<Option<DocumentId>, DBError> {
+    /// `true` if metadata was stored, `false` if no changes needed to be stored
+    pub(super) async fn store_metadata(&self, now_ms: u64) -> Result<bool, DBError> {
         // Fast path: if version is already saved, avoid cloning metadata.
         let current_version = { self.metadata.read().stats.version };
         if self.last_saved_version.load(Ordering::Acquire) >= current_version {
-            return Ok(None);
+            return Ok(false);
         }
 
         // Re-acquire metadata with lock to get a consistent snapshot for
         // saving. Complete flushes are serialized by `operation_gate`, so the
         // snapshot cannot change while the PUT is in flight.
         let mut metadata = self.metadata();
-        if self.last_saved_version.load(Ordering::Acquire) >= metadata.stats.version {
-            return Ok(None);
-        }
+        // No add runs during a flush, so every id up to here is settled.
+        metadata.stats.check_point = metadata.stats.max_document_id;
         metadata.stats.last_saved = now_ms.max(metadata.stats.last_saved);
         // `read_only` describes this handle, not the collection: `close`
         // flips it to `true` before its final flush, so persisting the live
@@ -40,9 +42,10 @@ impl Collection {
         self.last_saved_version
             .fetch_max(metadata.stats.version, Ordering::Release);
         self.update_metadata(|m| {
+            m.stats.check_point = metadata.stats.check_point;
             m.stats.last_saved = metadata.stats.last_saved.max(m.stats.last_saved);
         });
-        Ok(Some(metadata.stats.max_document_id))
+        Ok(true)
     }
 
     /// Persists the current collection metadata object once, **without**
@@ -50,7 +53,8 @@ impl Collection {
     /// deliberately not advanced, so the next periodic flush still observes
     /// `version > last_saved_version` and runs the full path
     /// (`store_metadata` + `store_ids`) — a metadata-only write must never
-    /// make a later flush skip persisting the ids bitmap.
+    /// make a later flush skip persisting the ids bitmap. Neither does it
+    /// advance the checkpoint.
     ///
     /// `Ok(())` means the snapshot containing this call's change was durably
     /// written. Extension writers are serialized against flush and each other
@@ -138,17 +142,24 @@ impl Collection {
     /// * `now_ms` - Current timestamp in milliseconds
     ///
     /// # Returns
-    /// Ok(()) if successful, or an error if storing fails
-    pub(super) async fn store_indexes(&self, now_ms: u64) -> Result<bool, DBError> {
-        let (btree_saved, bm25_saved, hnsw_saved) = try_join_await!(
-            try_join_all(self.btree_indexes.iter().map(|index| index.flush(now_ms))),
-            try_join_all(self.bm25_indexes.iter().map(|index| index.flush(now_ms))),
-            try_join_all(self.hnsw_indexes.iter().map(|index| index.flush(now_ms))),
+    /// Whether anything was stored and the objects that are now obsolete, or
+    /// an error if storing fails
+    pub(super) async fn store_indexes(&self, now_ms: u64) -> Result<IndexFlush, DBError> {
+        let btree = self.btree_indexes.iter();
+        let bm25 = self.bm25_indexes.iter();
+        let hnsw = self.hnsw_indexes.iter();
+        let (btree, bm25, hnsw) = try_join_await!(
+            try_join_all(btree.map(|index| index.flush_objects(now_ms))),
+            try_join_all(bm25.map(|index| index.flush_objects(now_ms))),
+            try_join_all(hnsw.map(|index| index.flush_objects(now_ms))),
         )?;
 
-        Ok(btree_saved.into_iter().any(|saved| saved)
-            || bm25_saved.into_iter().any(|saved| saved)
-            || hnsw_saved.into_iter().any(|saved| saved))
+        let mut all = IndexFlush::default();
+        for flush in btree.into_iter().chain(bm25).chain(hnsw) {
+            all.saved |= flush.saved;
+            all.obsolete.extend(flush.obsolete);
+        }
+        Ok(all)
     }
 
     pub(super) fn has_pending_index_flush(&self) -> bool {
