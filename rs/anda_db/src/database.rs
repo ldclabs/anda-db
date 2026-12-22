@@ -781,8 +781,11 @@ impl AndaDB {
             self.update_metadata(|metadata| {
                 metadata.pending_collections.insert(name.clone());
             });
-            self.flush_metadata().await?;
         }
+        // Flush even when already marked in memory: an earlier attempt may
+        // have failed before persisting `pending_collections`. When already
+        // durable this is a no-op.
+        self.flush_metadata().await?;
 
         let created = Collection::create(self.clone(), schema, config).await;
         if matches!(created, Err(DBError::AlreadyExists { .. })) {

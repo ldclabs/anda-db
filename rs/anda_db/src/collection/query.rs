@@ -732,7 +732,7 @@ impl Collection {
             }
             return Ok(ids);
         }
-        let ids = self.matching_committed(filter, None, stats)?;
+        let ids = self.matching_committed(filter, stats)?;
         Ok(order.collect(IdRange::new(&ids, 0..=u64::MAX), limit))
     }
 
@@ -744,20 +744,23 @@ impl Collection {
         candidates: &[DocumentId],
     ) -> Result<Vec<DocumentId>, DBError> {
         let within: Treemap = candidates.iter().copied().collect();
-        let matched = self.matching_committed(filter, Some(&within), &mut QueryStats::default())?;
-        let kept = candidates.iter().copied();
-        Ok(kept.filter(|id| matched.contains(*id)).collect())
+        let matched = self.matching(filter, Some(&within), &mut QueryStats::default())?;
+        let live = self.doc_ids.read();
+        Ok(candidates
+            .iter()
+            .copied()
+            .filter(|id| matched.contains(*id) && live.contains(id))
+            .collect())
     }
 
     /// [`Self::matching`] without the documents whose add has not finished.
     fn matching_committed(
         &self,
         filter: &Filter,
-        within: Option<&Treemap>,
         stats: &mut QueryStats,
     ) -> Result<Treemap, DBError> {
         let settled = self.settled_below();
-        let mut ids = self.matching(filter, within, stats)?;
+        let mut ids = self.matching(filter, None, stats)?;
         if ids.maximum().is_some_and(|last| last >= settled) {
             ids.and_inplace(self.doc_ids.read().bitmap());
         }

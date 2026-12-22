@@ -532,13 +532,17 @@ impl Storage {
     }
 
     /// Like [`Self::store_metadata`], unless nothing was written or deleted
-    /// since the stats were loaded or last saved.
+    /// since the stats were loaded or last saved and `check_point` is already
+    /// covered.
     pub(crate) async fn store_changed_metadata(
         &self,
         check_point: u64,
         now_ms: u64,
     ) -> Result<(), DBError> {
-        if self.stats().change_count() == self.inner.saved_change_count.load(Ordering::Acquire) {
+        let current = self.stats();
+        if current.change_count() == self.inner.saved_change_count.load(Ordering::Acquire)
+            && check_point <= current.check_point
+        {
             return Ok(());
         }
         self.store_metadata(check_point, now_ms).await

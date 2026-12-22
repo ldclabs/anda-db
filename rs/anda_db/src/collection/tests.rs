@@ -5291,11 +5291,10 @@ async fn filters_agree_with_a_scan_of_the_documents() -> Result<(), DBError> {
             .copied()
             .filter(|id| expected.binary_search(id).is_ok())
             .collect();
-        let live: Vec<u64> = candidates
-            .into_iter()
-            .filter(|id| rows.contains_key(id))
-            .collect();
-        assert_eq!(c.filter_candidate_ids(filter.clone(), &live).await?, kept);
+        assert_eq!(
+            c.filter_candidate_ids(filter.clone(), &candidates).await?,
+            kept
+        );
     }
     db.close().await?;
     Ok(())

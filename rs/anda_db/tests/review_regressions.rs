@@ -6,7 +6,7 @@ use anda_db::{
     index::{HnswConfig, jieba_tokenizer, virtual_searchable_text},
     query::{Filter, Query, RangeQuery, Search},
     schema::{AndaDBSchema, Document, Fv, Vector, vector_from_f32},
-    storage::StorageConfig,
+    storage::{Storage, StorageConfig},
     unix_ms,
 };
 use anda_object_store::{FaultGate, FaultHandle, FaultKind, FaultOp, FaultRule, FaultStore};
@@ -1298,4 +1298,103 @@ async fn flushes_and_reopens_touch_only_what_they_need() {
     db.close().await.unwrap();
     assert_eq!(faults.mutation_count(), 0, "{:?}", faults.mutation_log());
     drop((c, db));
+}
+
+/// Candidate filtering must exclude deleted and non-existent ids for every
+/// filter shape, including `_id` and `Not`.
+#[tokio::test]
+async fn filter_candidate_ids_excludes_deleted_and_missing_ids() {
+    let db = AndaDB::connect(Arc::new(InMemory::new()), cfg())
+        .await
+        .unwrap();
+    let c = indexed(&db).await.unwrap();
+    let a = c.add_from(&doc("k0", "body")).await.unwrap();
+    let b = c.add_from(&doc("k1", "body")).await.unwrap();
+    let d = c.add_from(&doc("k2", "body")).await.unwrap();
+    c.remove(b).await.unwrap();
+
+    let candidates = [d, b, a, 99];
+    let id_ge = Filter::Field(("_id".into(), RangeQuery::Ge(Fv::U64(1))));
+    assert_eq!(
+        c.filter_candidate_ids(id_ge.clone(), &candidates)
+            .await
+            .unwrap(),
+        vec![d, a]
+    );
+    let not_a = Filter::Not(Box::new(eq("k0")));
+    assert_eq!(
+        c.filter_candidate_ids(not_a.clone(), &candidates)
+            .await
+            .unwrap(),
+        vec![d]
+    );
+    let and_filter = Filter::And(vec![Box::new(id_ge), Box::new(not_a)]);
+    assert_eq!(
+        c.filter_candidate_ids(and_filter, &candidates)
+            .await
+            .unwrap(),
+        vec![d]
+    );
+    let missing_index = Filter::Field(("missing".into(), RangeQuery::Eq(Fv::U64(1))));
+    assert!(matches!(
+        c.filter_candidate_ids(missing_index, &[b]).await,
+        Err(DBError::Index { .. })
+    ));
+    db.close().await.unwrap();
+}
+
+/// A failed metadata flush while marking a collection as pending must not let
+/// a retry on the same handle skip persisting the marker before writing
+/// collection objects.
+#[tokio::test]
+async fn retried_creation_persists_pending_marker_after_metadata_flush_error() {
+    let backend = Arc::new(InMemory::new());
+    let (store, faults) = FaultStore::wrap(backend.clone());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+
+    // First attempt fails while persisting `pending_collections`.
+    faults.push_rule(FaultRule::fail_once(FaultOp::Put, "db_meta.cbor"));
+    assert!(indexed(&db).await.is_err());
+
+    // Retry on the same handle crashes after writing `docs/meta.cbor`.
+    faults.push_rule(FaultRule::fail_once(FaultOp::Put, "docs/ids.cbor"));
+    assert!(indexed(&db).await.is_err());
+    drop(db);
+
+    // Reboot: the pending marker must be durable so creation cleans up and succeeds.
+    let db = AndaDB::connect(backend, cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    c.add_from(&doc("k", "body")).await.unwrap();
+    db.close().await.unwrap();
+}
+
+/// A clean close after a crash must persist the collection checkpoint into
+/// `storage_meta.cbor` even when no new mutations ran during the reopened session.
+#[tokio::test]
+async fn clean_close_after_crash_persists_storage_checkpoint() {
+    let backend = Arc::new(InMemory::new());
+    let db = AndaDB::connect(backend.clone(), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    for i in 0..3 {
+        c.add_from(&doc(&format!("k{i}"), "body")).await.unwrap();
+    }
+    c.flush(unix_ms()).await.unwrap();
+    assert_eq!(c.stats().check_point, 3);
+    drop((c, db));
+
+    let raw = Storage::connect("reviewdb/docs".into(), backend.clone(), cfg().storage)
+        .await
+        .unwrap();
+    assert_eq!(raw.stats().check_point, 0);
+
+    let db = AndaDB::connect(backend.clone(), cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    assert_eq!(c.len(), 3);
+    db.close().await.unwrap();
+    drop((c, db));
+
+    let raw = Storage::connect("reviewdb/docs".into(), backend, cfg().storage)
+        .await
+        .unwrap();
+    assert_eq!(raw.stats().check_point, 3);
 }
