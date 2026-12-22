@@ -190,7 +190,7 @@ type and produce a `FieldType` token stream.
 
 | Rust type                                                              | `FieldType` |
 | ---------------------------------------------------------------------- | ----------- |
-| `String`, `&str`                                                       | `Text`      |
+| `String`, `&str`, `char`                                               | `Text`      |
 | `Vec<u8>`, `[u8; N]`                                                   | `Bytes`     |
 | `Bytes`, `ByteArray`, `ByteBuf`                                        | `Bytes`     |
 | `BytesB64`, `ByteArrayB64`, `ByteBufB64`                               | `Bytes`     |
@@ -228,7 +228,7 @@ serialize as a byte string; a 64 KiB `Vec<u8>` field makes
 
 For maps the key `K` must be one of:
 
-- a string-like type (`String`, `&str`) → wildcard text key `"*"`
+- a string-like type (`String`, `&str`, `char`) → wildcard text key `"*"`
 - a signed integer type (`i8`, `i16`, `i32`, `i64`, `isize`) → wildcard
   integer key `i64::MIN`
 - a bytes-like type (`Vec<u8>`, `[u8; N]`, `Bytes`, `ByteArray`, `ByteBuf`,
@@ -298,7 +298,7 @@ Signed integer map keys use `I64` and expand to the integer wildcard key
 ```
 
 The Rust spellings of the scalar types are accepted for every *value* type
-in the DSL as synonyms of the `FieldType` names — `String` / `str` for
+in the DSL as synonyms of the `FieldType` names — `String` / `str` / `char` for
 `Text`, `u8` … `u64` / `usize` for `U64`, `i8` … `i64` / `isize` for `I64`,
 plus `f32`, `f64` and `bool` — so an override can mirror the field's own
 type, e.g. `#[field_type = "Option<Array<u64>>"]`. Map *keys* keep the

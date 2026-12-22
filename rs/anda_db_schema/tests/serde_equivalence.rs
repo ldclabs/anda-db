@@ -255,9 +255,12 @@ fn round_trips(probe: &mut impl Probe) {
         "tagged": Tagged { a: 1 },
         "optional tag": AllowAny(Some(7), 5u8),
         "absent tag": AllowAny(None, 5u8),
+        "vec absent tag": vec![AllowAny(None, 5u8)],
         "exact tag": RequireExact::<u8, 1>(5),
         "simple": Simple::try_from(99).unwrap(),
         "raw": RawValue::serialized(&vec![1u8, 2]).unwrap(),
+        "vec raw": vec![RawValue::serialized(&1u8).unwrap()],
+        "map raw": BTreeMap::from([("a".to_string(), RawValue::serialized(&1u8).unwrap())]),
     }
     for value in [
         External::Unit,
@@ -470,5 +473,27 @@ fn integers_beyond_64_bits_are_rejected() {
         assert!(Fv::serialized(&(1u128 << 70), ft.as_ref()).is_err());
         assert!(Fv::serialized(&(1i128 << 65), ft.as_ref()).is_err());
         assert!(Fv::serialized(&(-(1i128 << 65)), ft.as_ref()).is_err());
+    }
+}
+
+/// Test threads have the default 2 MiB stack of a spawned thread, and an
+/// unoptimized build has the largest frames.
+#[test]
+fn the_deepest_values_fit_a_spawned_thread() {
+    fn nested(depth: usize) -> Json {
+        (0..depth).fold(json!(1), |value, i| match i % 2 {
+            0 => json!([value]),
+            _ => json!({ "k": value }),
+        })
+    }
+
+    let limit = anda_db_schema::MAX_CONVERSION_DEPTH;
+    for ft in [None, Some(Ft::Json), Some(map_of([]))] {
+        let value = nested(limit);
+        let stored = Fv::serialized(&value, ft.as_ref()).unwrap();
+        assert_eq!(stored.deserialized::<Json>().unwrap(), value);
+
+        let err = Fv::serialized(&nested(limit + 2), ft.as_ref()).unwrap_err();
+        assert!(err.to_string().contains("nesting depth"), "{err}");
     }
 }

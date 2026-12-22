@@ -15,12 +15,14 @@ pub use field_type::FieldType;
 pub use key::{BYTES_WILDCARD_KEY, FieldKey, I64_WILDCARD_KEY, TEXT_WILDCARD_KEY, as_wildcard_map};
 pub use value::{FieldValue, vector_from_f32, vector_from_f64};
 
-use budget::check_conversion_depth;
+pub(crate) use budget::check_conversion_depth;
+pub(crate) use key::{check_required_keys, map_value_type};
+pub(crate) use value::exact_f32_from_integer;
+
 use field_type::{ValueMode, is_f32_read_back};
 use key::check_wildcard_key;
 use value::{
-    cbor_into_json, exact_f32_from_integer, field_value_into_json, field_value_to_cbor,
-    u8_array_from, validate_json_shape,
+    cbor_into_json, field_value_into_json, field_value_to_cbor, u8_array_from, validate_json_shape,
 };
 
 /// Re-export Map from serde_json

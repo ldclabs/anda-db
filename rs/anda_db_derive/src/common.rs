@@ -176,77 +176,85 @@ pub struct ContainerAttrs {
     pub transparent: bool,
 }
 
+/// The arguments of every `#[name(...)]` attribute.
+///
+/// An attribute that does not parse is skipped, so that unrelated serde syntax
+/// does not break schema generation.
+fn meta_args(attrs: &[Attribute], name: &str) -> impl Iterator<Item = Meta> {
+    attrs
+        .iter()
+        .filter(move |attr| attr.path().is_ident(name))
+        .filter_map(|attr| {
+            attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+                .ok()
+        })
+        .flatten()
+}
+
+/// The name that a serde renaming `option` gives the serialized form: either
+/// `option = "..."`, or the `serialize` half of the directional form
+/// `option(serialize = "...", deserialize = "...")`.
+fn serialized_name(meta: &Meta, option: &str) -> Option<LitStr> {
+    match meta {
+        Meta::NameValue(name_value) if name_value.path.is_ident(option) => {
+            string_literal(&name_value.value).cloned()
+        }
+        Meta::List(list) if list.path.is_ident(option) => list
+            .parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+            .ok()?
+            .iter()
+            .find_map(|meta| serialized_name(meta, "serialize")),
+        _ => None,
+    }
+}
+
+fn string_literal(expr: &Expr) -> Option<&LitStr> {
+    match expr {
+        Expr::Lit(expr_lit) => match &expr_lit.lit {
+            Lit::Str(lit) => Some(lit),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Parse container-level serde options and reject unsupported CBOR shapes.
 ///
-/// Unknown serde options are ignored; attributes that fail to parse are
-/// skipped silently so that unrelated serde syntax does not break schema
-/// generation. An unknown `rename_all` rule is an error, because silently
-/// ignoring it would produce a schema that cannot match the serialized data.
+/// Unknown serde options are ignored. An unknown `rename_all` rule is an
+/// error, because silently ignoring it would produce a schema that cannot
+/// match the serialized data.
 pub fn parse_container_attrs(attrs: &[Attribute]) -> syn::Result<ContainerAttrs> {
-    let mut out = ContainerAttrs::default();
-    for attr in attrs {
-        if attr.path().is_ident("field_type") {
+    if let Some(attr) = attrs.iter().find(|a| a.path().is_ident("field_type")) {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "#[field_type] must be applied to a field, not to the struct itself",
+        ));
+    }
+    for meta in meta_args(attrs, "cbor") {
+        if meta.path().is_ident("array") || meta.path().is_ident("tag") {
             return Err(syn::Error::new_spanned(
-                attr,
-                "#[field_type] must be applied to a field, not to the struct itself",
+                &meta,
+                "AndaDB derives do not support #[cbor(array)] or #[cbor(tag = ...)]: the serialized value must be an untagged map",
             ));
         }
-        let is_cbor = attr.path().is_ident("cbor");
-        if !attr.path().is_ident("serde") && !is_cbor {
-            continue;
-        }
-        let Ok(args) = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
+    }
 
-        for meta in args {
-            if is_cbor {
-                if meta.path().is_ident("array") || meta.path().is_ident("tag") {
-                    return Err(syn::Error::new_spanned(
-                        &meta,
-                        "AndaDB derives do not support #[cbor(array)] or #[cbor(tag = ...)]: the serialized value must be an untagged map",
-                    ));
-                }
-                continue;
+    let mut out = ContainerAttrs::default();
+    for meta in meta_args(attrs, "serde") {
+        match &meta {
+            Meta::NameValue(value) if value.path.is_ident("tag") || value.path.is_ident("into") => {
+                return Err(syn::Error::new_spanned(
+                    &meta,
+                    "this serde container option changes the serialized map shape and is not supported by AndaDB derives",
+                ));
             }
-            match &meta {
-                Meta::NameValue(value)
-                    if value.path.is_ident("tag") || value.path.is_ident("into") =>
-                {
-                    return Err(syn::Error::new_spanned(
-                        &meta,
-                        "this serde container option changes the serialized map shape and is not supported by AndaDB derives",
-                    ));
-                }
-                Meta::Path(path) if path.is_ident("transparent") => out.transparent = true,
-                Meta::NameValue(name_value) if name_value.path.is_ident("rename_all") => {
-                    if let Expr::Lit(expr_lit) = &name_value.value
-                        && let Lit::Str(lit) = &expr_lit.lit
-                        && out.rename_all.is_none()
-                    {
-                        out.rename_all = Some(RenameRule::from_lit(lit)?);
-                    }
-                }
-                // Directional form: rename_all(serialize = "...", deserialize = "...").
-                Meta::List(list) if list.path.is_ident("rename_all") => {
-                    if let Ok(rename_args) =
-                        list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-                    {
-                        for rename_meta in rename_args {
-                            if let Meta::NameValue(name_value) = rename_meta
-                                && name_value.path.is_ident("serialize")
-                                && let Expr::Lit(expr_lit) = &name_value.value
-                                && let Lit::Str(lit) = &expr_lit.lit
-                                && out.rename_all.is_none()
-                            {
-                                out.rename_all = Some(RenameRule::from_lit(lit)?);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            Meta::Path(path) if path.is_ident("transparent") => out.transparent = true,
+            _ => {}
+        }
+        if out.rename_all.is_none()
+            && let Some(lit) = serialized_name(&meta, "rename_all")
+        {
+            out.rename_all = Some(RenameRule::from_lit(&lit)?);
         }
     }
     Ok(out)
@@ -287,146 +295,62 @@ pub struct FieldSerdeAttrs {
     pub flatten: bool,
 }
 
-/// Parse the field-level serde attributes relevant to schema generation.
-///
-/// Only the first `rename` encountered is returned; other serde options are
-/// ignored. Attributes that fail to parse are skipped silently so that
-/// unrelated serde syntax does not break schema generation.
+/// Parse the field-level serde attributes relevant to schema generation. Other
+/// serde options are ignored.
 fn parse_field_serde_attrs(attrs: &[Attribute]) -> FieldSerdeAttrs {
     let mut out = FieldSerdeAttrs::default();
-    for attr in attrs {
-        if !attr.path().is_ident("serde") {
-            continue;
+    for meta in meta_args(attrs, "serde") {
+        if let Meta::Path(path) = &meta {
+            out.skip_serializing |= path.is_ident("skip") || path.is_ident("skip_serializing");
+            out.flatten |= path.is_ident("flatten");
         }
-        let Ok(args) = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-
-        for meta in args {
-            match &meta {
-                Meta::Path(path) if path.is_ident("skip") || path.is_ident("skip_serializing") => {
-                    out.skip_serializing = true;
-                }
-                Meta::Path(path) if path.is_ident("flatten") => out.flatten = true,
-                Meta::NameValue(name_value) if name_value.path.is_ident("rename") => {
-                    if let Expr::Lit(expr_lit) = &name_value.value
-                        && let Lit::Str(lit) = &expr_lit.lit
-                        && out.rename.is_none()
-                    {
-                        out.rename = Some(lit.value());
-                    }
-                }
-                // Directional form: rename(serialize = "...", deserialize = "...").
-                Meta::List(list) if list.path.is_ident("rename") => {
-                    if let Ok(rename_args) =
-                        list.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-                    {
-                        for rename_meta in rename_args {
-                            if let Meta::NameValue(name_value) = rename_meta
-                                && name_value.path.is_ident("serialize")
-                                && let Expr::Lit(expr_lit) = &name_value.value
-                                && let Lit::Str(lit) = &expr_lit.lit
-                                && out.rename.is_none()
-                            {
-                                out.rename = Some(lit.value());
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if out.rename.is_none() {
+            out.rename = serialized_name(&meta, "rename").map(|lit| lit.value());
         }
     }
     out
 }
 
-/// Field-level `cbor2::Cbor` options that affect nested `FieldTyped` maps.
-#[derive(Debug, Default)]
-pub struct FieldCborAttrs {
-    /// `#[cbor(key = N)]` -- the field serializes with an integer CBOR map
-    /// key instead of its serde text name.
-    pub key: Option<i64>,
-}
-
-/// Parse the field-level `#[cbor(...)]` attributes relevant to nested
-/// `FieldTyped` map generation.
-///
-/// Only `key = <integer>` is consumed. Other `cbor2::Cbor` options are left to
+/// Parse `#[cbor(key = N)]`: the field serializes with an integer CBOR map key
+/// instead of its serde text name. Other `cbor2::Cbor` options are left to
 /// cbor2 itself.
-fn parse_field_cbor_attrs(attrs: &[Attribute]) -> syn::Result<FieldCborAttrs> {
-    let mut out = FieldCborAttrs::default();
-    for attr in attrs {
-        if !attr.path().is_ident("cbor") {
-            continue;
-        }
-        let Ok(args) = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
-        else {
-            continue;
-        };
-
-        for meta in args {
-            if let Meta::NameValue(name_value) = meta
-                && name_value.path.is_ident("key")
-            {
-                if out.key.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        name_value,
-                        "duplicate #[cbor(key = ...)] attribute",
-                    ));
-                }
-                out.key = Some(parse_cbor_i64_key(&name_value.value)?);
+fn parse_field_cbor_key(attrs: &[Attribute]) -> syn::Result<Option<i64>> {
+    let mut key = None;
+    for meta in meta_args(attrs, "cbor") {
+        if let Meta::NameValue(name_value) = meta
+            && name_value.path.is_ident("key")
+        {
+            if key.is_some() {
+                return Err(syn::Error::new_spanned(
+                    name_value,
+                    "duplicate #[cbor(key = ...)] attribute",
+                ));
             }
+            key = Some(parse_cbor_i64_key(&name_value.value)?);
         }
     }
-    Ok(out)
+    Ok(key)
 }
 
 fn parse_cbor_i64_key(expr: &Expr) -> syn::Result<i64> {
-    match expr {
-        Expr::Lit(expr_lit) => match &expr_lit.lit {
-            Lit::Int(lit) => {
-                let value = lit.base10_parse::<i128>()?;
-                i64::try_from(value).map_err(|_| {
-                    syn::Error::new_spanned(
-                        expr,
-                        "#[cbor(key = ...)] must fit in an i64 for AndaDB FieldKey",
-                    )
-                })
-            }
-            _ => Err(syn::Error::new_spanned(
+    let (sign, literal) = match expr {
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => (-1, &*unary.expr),
+        _ => (1, expr),
+    };
+    if let Expr::Lit(expr_lit) = literal
+        && let Lit::Int(lit) = &expr_lit.lit
+    {
+        return i64::try_from(sign * lit.base10_parse::<i128>()?).map_err(|_| {
+            syn::Error::new_spanned(
                 expr,
-                "#[cbor(key = ...)] must be an integer literal",
-            )),
-        },
-        Expr::Unary(expr_unary) if matches!(expr_unary.op, syn::UnOp::Neg(_)) => {
-            if let Expr::Lit(expr_lit) = expr_unary.expr.as_ref()
-                && let Lit::Int(lit) = &expr_lit.lit
-            {
-                let magnitude = lit.base10_parse::<i128>()?;
-                let value = magnitude.checked_neg().ok_or_else(|| {
-                    syn::Error::new_spanned(
-                        expr,
-                        "#[cbor(key = ...)] must fit in an i64 for AndaDB FieldKey",
-                    )
-                })?;
-                return i64::try_from(value).map_err(|_| {
-                    syn::Error::new_spanned(
-                        expr,
-                        "#[cbor(key = ...)] must fit in an i64 for AndaDB FieldKey",
-                    )
-                });
-            }
-            Err(syn::Error::new_spanned(
-                expr,
-                "#[cbor(key = ...)] must be an integer literal",
-            ))
-        }
-        _ => Err(syn::Error::new_spanned(
-            expr,
-            "#[cbor(key = ...)] must be an integer literal",
-        )),
+                "#[cbor(key = ...)] must fit in an i64 for AndaDB FieldKey",
+            )
+        });
     }
+    Err(syn::Error::new_spanned(
+        expr,
+        "#[cbor(key = ...)] must be an integer literal",
+    ))
 }
 
 /// Resolve the schema field name for a field: an explicit serde `rename`
@@ -478,7 +402,7 @@ pub fn serialized_field(
             "#[serde(flatten)] is not supported: flattened keys are inlined into the parent map and cannot be described by a single schema field",
         ));
     }
-    let cbor_key = parse_field_cbor_attrs(&field.attrs)?.key;
+    let cbor_key = parse_field_cbor_key(&field.attrs)?;
     let rust_name = ident.unraw().to_string();
     let name = effective_field_name(&rust_name, &serde_attrs, container.rename_all);
     Ok(Some(SerializedField {
@@ -670,36 +594,28 @@ pub fn find_field_type_attr(
     let mut matching = attrs
         .iter()
         .filter(|attr| attr.path().is_ident("field_type"));
-    if matching.next().is_some()
-        && let Some(duplicate) = matching.next()
-    {
+    let Some(attr) = matching.next() else {
+        return Ok(None);
+    };
+    if let Some(duplicate) = matching.next() {
         return Err(syn::Error::new_spanned(
             duplicate,
             "duplicate #[field_type = ...] attribute",
         ));
     }
-    for attr in attrs {
-        if attr.path().is_ident("field_type") {
-            let meta_name_value = attr.meta.require_name_value().map_err(|_| {
-                syn::Error::new_spanned(
-                    attr,
-                    "`field_type` attribute must use the form #[field_type = \"Type\"]",
-                )
-            })?;
-
-            if let Expr::Lit(expr_lit) = &meta_name_value.value
-                && let Lit::Str(lit_str) = &expr_lit.lit
-            {
-                return parse_field_type_str(&lit_str.value(), lit_str.span(), root).map(Some);
-            }
-
-            return Err(syn::Error::new_spanned(
-                &meta_name_value.value,
-                "`field_type` attribute value must be a string literal, e.g. #[field_type = \"Text\"]",
-            ));
-        }
+    let name_value = attr.meta.require_name_value().map_err(|_| {
+        syn::Error::new_spanned(
+            attr,
+            "`field_type` attribute must use the form #[field_type = \"Type\"]",
+        )
+    })?;
+    match string_literal(&name_value.value) {
+        Some(lit) => parse_field_type_str(&lit.value(), lit.span(), root).map(Some),
+        None => Err(syn::Error::new_spanned(
+            &name_value.value,
+            "`field_type` attribute value must be a string literal, e.g. #[field_type = \"Text\"]",
+        )),
     }
-    Ok(None)
 }
 
 /// Parse the textual DSL used inside `#[field_type = "..."]` and emit the
@@ -712,7 +628,7 @@ pub fn find_field_type_attr(
 /// primitive   := "Bytes" | "Text" | "U64" | "I64"
 ///              | "F64"   | "F32"  | "Bool" | "Json" | "Vector"
 ///              | rust_scalar
-/// rust_scalar := "String" | "str" | "bool" | "f32" | "f64"
+/// rust_scalar := "String" | "str" | "char" | "bool" | "f32" | "f64"
 ///              | "u8" | "u16" | "u32" | "u64" | "usize"
 ///              | "i8" | "i16" | "i32" | "i64" | "isize"
 /// array       := "Array<" type ">"
@@ -755,7 +671,7 @@ fn parse_normalized_field_type(
         // Primitive types. The Rust spellings are accepted as synonyms so an
         // override can mirror the field's own type (`u64`, `String`, ...).
         "Bytes" => Ok(quote! { #root::FieldType::Bytes }),
-        "Text" | "String" | "str" => Ok(quote! { #root::FieldType::Text }),
+        "Text" | "String" | "str" | "char" => Ok(quote! { #root::FieldType::Text }),
         "U64" | "u8" | "u16" | "u32" | "u64" | "usize" => Ok(quote! { #root::FieldType::U64 }),
         "I64" | "i8" | "i16" | "i32" | "i64" | "isize" => Ok(quote! { #root::FieldType::I64 }),
         "F64" | "f64" => Ok(quote! { #root::FieldType::F64 }),
@@ -789,24 +705,8 @@ fn parse_normalized_field_type(
         // `FieldType` represents string keys as `Text`, but `String` is
         // accepted as well so that the DSL can mirror plain Rust signatures.
         s if s.starts_with("Map<") && s.ends_with('>') => {
-            let inner = &s[4..s.len() - 1];
-            // Find the first top-level comma, skipping commas nested inside
-            // angle brackets so that types like `Map<Text, Array<U64>>` parse
-            // correctly.
-            let mut depth: i32 = 0;
-            let mut split_at: Option<usize> = None;
-            for (i, ch) in inner.char_indices() {
-                match ch {
-                    '<' => depth += 1,
-                    '>' => depth -= 1,
-                    ',' if depth == 0 => {
-                        split_at = Some(i);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let Some(idx) = split_at else {
+            // No key type contains a comma, so the first one ends the key.
+            let Some((key, value)) = s[4..s.len() - 1].split_once(',') else {
                 return Err(syn::Error::new(
                     span,
                     format!(
@@ -814,7 +714,7 @@ fn parse_normalized_field_type(
                     ),
                 ));
             };
-            let key_token = match &inner[..idx] {
+            let key_token = match key {
                 "String" | "Text" => quote! { #root::FieldKey::from("*") },
                 "I64" | "i8" | "i16" | "i32" | "i64" | "isize" => {
                     quote! { #root::FieldKey::from(::core::primitive::i64::MIN) }
@@ -829,8 +729,7 @@ fn parse_normalized_field_type(
                     ));
                 }
             };
-            let value_type =
-                parse_normalized_field_type(&inner[idx + 1..], span, root, nesting + 1)?;
+            let value_type = parse_normalized_field_type(value, span, root, nesting + 1)?;
             Ok(quote! {
                 #root::FieldType::Map(::std::collections::BTreeMap::from([(
                     #key_token,
@@ -954,18 +853,10 @@ pub fn determine_field_type(
                         "Unable to determine Option element type",
                     ))
                 }
-                "String" | "str" => Ok(quote! { #root::FieldType::Text }),
+                "String" | "str" | "char" => Ok(quote! { #root::FieldType::Text }),
                 "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "HashSet" | "BTreeSet" => {
                     if let Some(inner_type) = first_type_argument(segment) {
-                        if is_u8_type(inner_type) {
-                            return Ok(quote! { #root::FieldType::Bytes });
-                        } else if is_bf16_type(inner_type) {
-                            return Ok(quote! { #root::FieldType::Vector });
-                        }
-                        let inner_field_type = determine_field_type(inner_type, root, type_params)?;
-                        return Ok(
-                            quote! { #root::FieldType::Array(::std::vec![#inner_field_type]) },
-                        );
+                        return sequence_field_type(inner_type, root, type_params);
                     }
                     Err(syn::Error::new_spanned(
                         ty,
@@ -1055,18 +946,8 @@ pub fn determine_field_type(
             }
         }
         Type::Reference(reference) => determine_field_type(&reference.elem, root, type_params),
-        Type::Slice(slice) if is_u8_type(&slice.elem) => Ok(quote! { #root::FieldType::Bytes }),
-        Type::Slice(slice) if is_bf16_type(&slice.elem) => Ok(quote! { #root::FieldType::Vector }),
-        Type::Slice(slice) => {
-            let inner_type = determine_field_type(&slice.elem, root, type_params)?;
-            Ok(quote! { #root::FieldType::Array(::std::vec![#inner_type]) })
-        }
-        Type::Array(array) if is_u8_type(&array.elem) => Ok(quote! { #root::FieldType::Bytes }),
-        Type::Array(array) if is_bf16_type(&array.elem) => Ok(quote! { #root::FieldType::Vector }),
-        Type::Array(array) => {
-            let inner_type = determine_field_type(&array.elem, root, type_params)?;
-            Ok(quote! { #root::FieldType::Array(::std::vec![#inner_type]) })
-        }
+        Type::Slice(slice) => sequence_field_type(&slice.elem, root, type_params),
+        Type::Array(array) => sequence_field_type(&array.elem, root, type_params),
         // A tuple serializes as a fixed-length sequence, which is exactly the
         // tuple-like `Array` shape: one element type per position. A
         // one-element tuple has no such shape -- `Array` with a single inner
@@ -1095,6 +976,22 @@ pub fn determine_field_type(
             ))
         }
     }
+}
+
+/// The type of a homogeneous sequence of `elem`.
+fn sequence_field_type(
+    elem: &Type,
+    root: &TokenStream,
+    type_params: &TypeParams,
+) -> syn::Result<TokenStream> {
+    if is_u8_type(elem) {
+        return Ok(quote! { #root::FieldType::Bytes });
+    }
+    if is_bf16_type(elem) {
+        return Ok(quote! { #root::FieldType::Vector });
+    }
+    let inner_type = determine_field_type(elem, root, type_params)?;
+    Ok(quote! { #root::FieldType::Array(::std::vec![#inner_type]) })
 }
 
 /// Strip parentheses and invisible groups (inserted by `macro_rules!`
@@ -1146,95 +1043,33 @@ fn unsupported_scalar_bf16(ty: &Type) -> syn::Result<TokenStream> {
     ))
 }
 
-/// Returns `true` if `ty` is the primitive `u8`.
-pub fn is_u8_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = peel_type(ty)
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        return segment.ident == "u8";
+/// Wrappers that serde serializes as their content.
+const TRANSPARENT: &[&str] = &["Box", "Arc", "Rc", "Cow"];
+
+/// Whether the last path segment of `ty` is one of `names`, like serde judges
+/// types by name.
+fn is_named(ty: &Type, names: &[&str]) -> bool {
+    match peel_type(ty) {
+        Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| names.iter().any(|name| segment.ident == name)),
+        _ => false,
     }
-    false
 }
 
-/// Returns `true` if `ty` is `String` or `str`.
-pub fn is_string_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = peel_key_type(ty)
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        return segment.ident == "String" || segment.ident == "str";
-    }
-    false
-}
-
-/// Returns `true` if `ty` is one of the signed integer types represented as
-/// `FieldType::I64`.
-pub fn is_signed_integer_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = peel_key_type(ty)
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        return matches!(
-            segment.ident.to_string().as_str(),
-            "i8" | "i16" | "i32" | "i64" | "isize"
-        );
-    }
-    false
-}
-
-/// Returns `true` if `ty` is one of the supported byte container types.
-///
-/// Recognised types: `Vec<u8>`, `[u8; N]`, `Bytes`, `ByteBuf`, `ByteArray`,
-/// `BytesB64`, `ByteBufB64`, `ByteArrayB64`.
-///
-/// `Vec<u8>` and `[u8; N]` reach CBOR as an integer array (serde has no
-/// byte-string specialization for them); the schema side coerces that shape
-/// into `Bytes` for values and map keys alike.
-pub fn is_bytes_type(ty: &Type) -> bool {
-    let ty = peel_key_type(ty);
-    if let Type::Slice(slice) = ty {
-        return is_u8_type(&slice.elem);
-    }
-    if let Type::Array(array) = ty {
-        return is_u8_type(&array.elem);
-    }
-    if let Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        // Vec<u8>
-        if segment.ident == "Vec"
-            && let Some(inner_ty) = first_type_argument(segment)
-        {
-            return is_u8_type(inner_ty);
-        }
-
-        // Other byte/buffer wrappers.
-        return segment.ident == "Bytes"
-            || segment.ident == "ByteBuf"
-            || segment.ident == "ByteArray"
-            || segment.ident == "ByteBufB64"
-            || segment.ident == "BytesB64"
-            || segment.ident == "ByteArrayB64";
-    }
-    false
-}
-
-/// Map-key serializers are transparent through the same wrappers as values.
-fn peel_key_type(mut ty: &Type) -> &Type {
+/// Strip references and [`TRANSPARENT`] wrappers, in addition to what
+/// [`peel_type`] strips.
+fn peel_wrappers(mut ty: &Type) -> &Type {
     loop {
         ty = peel_type(ty);
-        match ty {
-            Type::Reference(r) => ty = &r.elem,
-            Type::Path(p) => {
-                let Some(segment) = p.path.segments.last() else {
-                    return ty;
-                };
-                if matches!(
-                    segment.ident.to_string().as_str(),
-                    "Box" | "Arc" | "Rc" | "Cow"
-                ) && let Some(inner) = first_type_argument(segment)
-                {
-                    ty = inner;
-                } else {
-                    return ty;
+        ty = match ty {
+            Type::Reference(reference) => &reference.elem,
+            Type::Path(type_path) if is_named(ty, TRANSPARENT) => {
+                match type_path.path.segments.last().and_then(first_type_argument) {
+                    Some(inner) => inner,
+                    None => return ty,
                 }
             }
             _ => return ty,
@@ -1242,46 +1077,63 @@ fn peel_key_type(mut ty: &Type) -> &Type {
     }
 }
 
+/// Returns `true` if `ty` is the primitive `u8`.
+pub fn is_u8_type(ty: &Type) -> bool {
+    is_named(ty, &["u8"])
+}
+
 /// Returns `true` if `ty` is `bf16` (the `half::bf16` short name).
 pub fn is_bf16_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = peel_type(ty)
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        return segment.ident == "bf16";
-    }
-    false
+    is_named(ty, &["bf16"])
 }
 
 /// Returns `true` if `ty` is the primitive `u64`. Used to validate the
 /// `_id: u64` field on structs deriving [`crate::AndaDBSchema`].
 pub fn is_u64_type(ty: &Type) -> bool {
-    if let Type::Path(type_path) = peel_type(ty)
-        && let Some(segment) = type_path.path.segments.last()
-    {
-        return segment.ident == "u64";
-    }
-    false
+    is_named(ty, &["u64"])
 }
 
-/// Returns `true` if `ty` is `Option<...>` (judged by its last path segment,
-/// like serde), looking through the wrappers serde serializes transparently
-/// (`Box`, `Arc`, `Rc`, `Cow`, references, parentheses and groups).
+/// Returns `true` if `ty` is `Option<...>`, looking through the wrappers serde
+/// serializes transparently.
 pub fn is_option_type(ty: &Type) -> bool {
-    match peel_type(ty) {
-        Type::Reference(reference) => is_option_type(&reference.elem),
-        Type::Path(type_path) => match type_path.path.segments.last() {
-            Some(segment) if segment.ident == "Option" => true,
-            Some(segment)
-                if matches!(
-                    segment.ident.to_string().as_str(),
-                    "Box" | "Arc" | "Rc" | "Cow"
-                ) =>
-            {
-                first_type_argument(segment).is_some_and(is_option_type)
-            }
-            _ => false,
-        },
-        _ => false,
+    is_named(peel_wrappers(ty), &["Option"])
+}
+
+/// Returns `true` if a map key of type `ty` serializes as text.
+pub fn is_string_type(ty: &Type) -> bool {
+    is_named(peel_wrappers(ty), &["String", "str", "char"])
+}
+
+/// Returns `true` if `ty` is one of the signed integer types represented as
+/// `FieldType::I64`.
+pub fn is_signed_integer_type(ty: &Type) -> bool {
+    is_named(peel_wrappers(ty), &["i8", "i16", "i32", "i64", "isize"])
+}
+
+/// Returns `true` if `ty` is one of the supported byte container types.
+///
+/// `Vec<u8>` and `[u8; N]` reach CBOR as an integer array (serde has no
+/// byte-string specialization for them); the schema side coerces that shape
+/// into `Bytes` for values and map keys alike.
+pub fn is_bytes_type(ty: &Type) -> bool {
+    const BYTES: &[&str] = &[
+        "Bytes",
+        "ByteBuf",
+        "ByteArray",
+        "BytesB64",
+        "ByteBufB64",
+        "ByteArrayB64",
+    ];
+    match peel_wrappers(ty) {
+        Type::Slice(slice) => is_u8_type(&slice.elem),
+        Type::Array(array) => is_u8_type(&array.elem),
+        Type::Path(type_path) if is_named(ty, &["Vec"]) => type_path
+            .path
+            .segments
+            .last()
+            .and_then(first_type_argument)
+            .is_some_and(is_u8_type),
+        ty => is_named(ty, BYTES),
     }
 }
 
@@ -1385,19 +1237,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_field_cbor_attrs_reads_integer_keys_and_rejects_bad_forms() {
+    fn parse_field_cbor_key_reads_integers_and_rejects_bad_forms() {
         let attrs: Vec<Attribute> = vec![parse_quote!(#[cbor(key = 4)])];
-        assert_eq!(parse_field_cbor_attrs(&attrs).unwrap().key, Some(4));
+        assert_eq!(parse_field_cbor_key(&attrs).unwrap(), Some(4));
 
         let attrs: Vec<Attribute> = vec![parse_quote!(#[cbor(key = -8)])];
-        assert_eq!(parse_field_cbor_attrs(&attrs).unwrap().key, Some(-8));
+        assert_eq!(parse_field_cbor_key(&attrs).unwrap(), Some(-8));
 
         let attrs: Vec<Attribute> = vec![
             parse_quote!(#[cbor(key = 1)]),
             parse_quote!(#[cbor(key = 2)]),
         ];
         assert!(
-            parse_field_cbor_attrs(&attrs)
+            parse_field_cbor_key(&attrs)
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate")
@@ -1405,7 +1257,7 @@ mod tests {
 
         let attrs: Vec<Attribute> = vec![parse_quote!(#[cbor(key = "iss")])];
         assert!(
-            parse_field_cbor_attrs(&attrs)
+            parse_field_cbor_key(&attrs)
                 .unwrap_err()
                 .to_string()
                 .contains("integer literal")
@@ -1555,6 +1407,7 @@ mod tests {
             // Rust spellings are synonyms.
             ("String", ":: anda_db_schema :: FieldType :: Text"),
             ("str", ":: anda_db_schema :: FieldType :: Text"),
+            ("char", ":: anda_db_schema :: FieldType :: Text"),
             ("u64", ":: anda_db_schema :: FieldType :: U64"),
             ("u8", ":: anda_db_schema :: FieldType :: U64"),
             ("i32", ":: anda_db_schema :: FieldType :: I64"),
@@ -1653,10 +1506,27 @@ mod tests {
         assert!(inferred.contains(":: anda_db_schema :: FieldType :: Option"));
         assert!(inferred.contains(":: anda_db_schema :: FieldType :: Array"));
 
-        for input in ["String", "str", "bool", "i32", "u32", "f32", "f64"] {
+        for (input, expected) in [
+            ("String", "Text"),
+            ("str", "Text"),
+            ("char", "Text"),
+            ("bool", "Bool"),
+            ("i32", "I64"),
+            ("u32", "U64"),
+            ("f32", "F32"),
+            ("f64", "F64"),
+        ] {
             let ty: Type = syn::parse_str(input).unwrap();
-            assert!(tokens(dft(&ty).unwrap()).contains("FieldType"));
+            assert_eq!(
+                tokens(dft(&ty).unwrap()),
+                format!(":: anda_db_schema :: FieldType :: {expected}")
+            );
         }
+
+        let ty: Type = parse_quote!(BTreeMap<char, u64>);
+        assert!(
+            tokens(dft(&ty).unwrap()).contains(":: anda_db_schema :: FieldKey :: from (\"*\")")
+        );
 
         let ty: Type = parse_quote!(Vec<u8>);
         assert_eq!(

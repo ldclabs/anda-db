@@ -55,7 +55,7 @@ for a homogeneous array is `FieldType::Array(vec![element_type])`.
 | Signed integers through `i64`, `isize` | `I64` |
 | Unsigned integers through `u64`, `usize` | `U64` |
 | `f32` / `f64` | `F32` / `F64` |
-| `String`, `&str` | `Text` |
+| `String`, `&str`, `char` | `Text` |
 | `Vec<u8>`, `[u8; N]`, supported byte wrappers | `Bytes` |
 | `Vector`, `Vec<bf16>`, `[bf16; N]` | `Vector` |
 | Other `Vec<T>`, sets, sequences, `[T; N]` | Homogeneous `Array(T)` |

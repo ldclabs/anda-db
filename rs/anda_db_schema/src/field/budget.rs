@@ -39,7 +39,7 @@ impl Default for FieldValueBudget {
 pub const MAX_CONVERSION_DEPTH: usize = 128;
 
 /// Returns an error when `depth` exceeds [`MAX_CONVERSION_DEPTH`].
-pub(super) fn check_conversion_depth(depth: usize) -> Result<(), SchemaError> {
+pub(crate) fn check_conversion_depth(depth: usize) -> Result<(), SchemaError> {
     if depth > MAX_CONVERSION_DEPTH {
         return Err(SchemaError::FieldValue(format!(
             "value exceeds maximum nesting depth {MAX_CONVERSION_DEPTH}"

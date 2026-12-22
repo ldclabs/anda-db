@@ -164,7 +164,7 @@ impl Article {
 
 | Rust 类型 | `FieldType` |
 | --- | --- |
-| `String`, `&str` | `Text` |
+| `String`, `&str`, `char` | `Text` |
 | `Vec<u8>`, `[u8; N]` | `Bytes` |
 | `Bytes`, `ByteArray`, `ByteBuf` | `Bytes` |
 | `BytesB64`, `ByteArrayB64`, `ByteBufB64` | `Bytes` |
@@ -193,7 +193,7 @@ impl Article {
 
 针对 Map 类型，键 `K` 必须为以下之一：
 
-- 字符串类类型 (`String`, `&str`) → 通配文本键 `"*"`
+- 字符串类类型 (`String`, `&str`, `char`) → 通配文本键 `"*"`
 - 有符号整数类型 (`i8`, `i16`, `i32`, `i64`, `isize`) → 通配整数键 `i64::MIN`
 - 二进制类类型 (`Vec<u8>`, `[u8; N]`, `Bytes`, `ByteArray`, `ByteBuf`, `*B64`) → 通配二进制键 `b"*"`
 
@@ -250,7 +250,7 @@ map_key     := "String" | "Text" | "I64" | "i8" | "i16" | "i32" | "i64" | "isize
 #[field_type = "Map<I64, Text>"]
 ```
 
-DSL 中的所有*值*类型均支持将 Rust 标量类型写法作为 `FieldType` 名称的同义词——如用 `String` / `str` 代替 `Text`，用 `u8` … `u64` / `usize` 代替 `U64`，用 `i8` … `i64` / `isize` 代替 `I64`，以及 `f32`、`f64` 与 `bool`——使得覆盖声明能够直接镜像字段的原生类型，例如 `#[field_type = "Option<Array<u64>>"]`。而 Map *键*严格受限于上述 `map_key` 规则（`String`、`Text`、`Bytes`、`I64` 及 `i8` … `isize`），因为这是 `FieldKey` 仅有的键变体：`Map<str, T>` 与 `Map<u64, T>` 会导致编译报错。同时严禁 `Option<Option<T>>`。
+DSL 中的所有*值*类型均支持将 Rust 标量类型写法作为 `FieldType` 名称的同义词——如用 `String` / `str` / `char` 代替 `Text`，用 `u8` … `u64` / `usize` 代替 `U64`，用 `i8` … `i64` / `isize` 代替 `I64`，以及 `f32`、`f64` 与 `bool`——使得覆盖声明能够直接镜像字段的原生类型，例如 `#[field_type = "Option<Array<u64>>"]`。而 Map *键*严格受限于上述 `map_key` 规则（`String`、`Text`、`Bytes`、`I64` 及 `i8` … `isize`），因为这是 `FieldKey` 仅有的键变体：`Map<str, T>` 与 `Map<u64, T>` 会导致编译报错。同时严禁 `Option<Option<T>>`。
 
 ### 5.2 DSL 映射示例
 

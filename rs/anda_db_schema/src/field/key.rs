@@ -159,21 +159,31 @@ impl TryFrom<Value> for FieldKey {
     type Error = BoxError;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
+        Ok(Self::from_cbor(value)?)
+    }
+}
+
+impl FieldKey {
+    pub(crate) fn from_cbor(value: Value) -> Result<Self, SchemaError> {
+        let invalid = |msg: &str| SchemaError::FieldValue(format!("invalid map key: {msg}"));
         match value {
             Value::Text(s) => Ok(FieldKey::Text(s)),
-            Value::Integer(i) => Ok(FieldKey::I64(i.try_into().map_err(|v| {
-                SchemaError::FieldValue(format!("expected I64 map key, got {v:?}"))
-            })?)),
+            Value::Integer(i) => match i.try_into() {
+                Ok(i) => Ok(FieldKey::I64(i)),
+                Err(_) => Err(invalid(&format!("expected I64, got {}", i128::from(i)))),
+            },
             Value::Bytes(b) => Ok(FieldKey::Bytes(b)),
             // `Vec<u8>` / `[u8; N]` map keys reach CBOR as an integer array
             // (serde has no byte-string specialization for them) — the same
             // shape `FieldValue::bytes_from` accepts for values.
-            Value::Array(arr) => Ok(FieldKey::Bytes(u8_array_from(arr)?)),
-            _ => Err(SchemaError::FieldValue(format!(
-                "expected Text, I64, Bytes or an array of 0..=255 as map key, got {}",
+            Value::Array(arr) => match u8_array_from(arr) {
+                Ok(b) => Ok(FieldKey::Bytes(b)),
+                Err(err) => Err(invalid(err.detail())),
+            },
+            _ => Err(invalid(&format!(
+                "expected Text, I64, Bytes or an array of 0..=255, got {}",
                 Brief(&value)
-            ))
-            .into()),
+            ))),
         }
     }
 }
@@ -222,4 +232,45 @@ pub(super) fn check_wildcard_key(key: &FieldKey, wildcard: &FieldKey) -> Result<
         )));
     }
     Ok(())
+}
+
+/// Returns the declared type of the value stored under `key`, or `None` when
+/// `types` is an open map and the type is inferred. `wildcard` is
+/// [`as_wildcard_map`]`(types)`, looked up once per map.
+pub(crate) fn map_value_type<'a>(
+    types: &'a BTreeMap<FieldKey, FieldType>,
+    wildcard: Option<(&'a FieldKey, &'a FieldType)>,
+    key: &FieldKey,
+) -> Result<Option<&'a FieldType>, SchemaError> {
+    if types.is_empty() {
+        return Ok(None);
+    }
+    if let Some((sentinel, ft)) = wildcard {
+        check_wildcard_key(key, sentinel)?;
+        return Ok(Some(ft));
+    }
+    match types.get(key) {
+        Some(ft) => Ok(Some(ft)),
+        None => Err(SchemaError::FieldValue(format!(
+            "invalid map key {}",
+            Brief(key)
+        ))),
+    }
+}
+
+/// Returns an error when `values` lacks a key that `types` declares as
+/// required. Open and wildcard maps require none.
+pub(crate) fn check_required_keys(
+    types: &BTreeMap<FieldKey, FieldType>,
+    values: &BTreeMap<FieldKey, FieldValue>,
+) -> Result<(), SchemaError> {
+    match types
+        .iter()
+        .find(|(key, ft)| !ft.allows_null() && !values.contains_key(key))
+    {
+        Some((key, _)) if as_wildcard_map(types).is_none() => Err(SchemaError::FieldValue(
+            format!("required map key {key:?} is missing"),
+        )),
+        _ => Ok(()),
+    }
 }

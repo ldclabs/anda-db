@@ -203,6 +203,67 @@ impl From<FieldKey> for FieldValue {
     }
 }
 
+fn expected(name: &str, got: &dyn fmt::Debug) -> SchemaError {
+    SchemaError::FieldValue(format!("expected {name}, got {}", Brief(got)))
+}
+
+/// Implements `TryFrom<$from>` for each `$ty` from the accepted patterns; any
+/// other value is reported as "expected `$name`".
+macro_rules! impl_try_from {
+    (@one [$($generics:tt)*] $from:ty => $ty:ty, $name:literal, {
+        $($pat:pat $(if $guard:expr)? => $value:expr,)+
+    }) => {
+        impl<$($generics)*> TryFrom<$from> for $ty {
+            type Error = BoxError;
+
+            fn try_from(value: $from) -> Result<Self, Self::Error> {
+                match value {
+                    $($pat $(if $guard)? => Ok($value),)+
+                    value => Err(expected($name, &value).into()),
+                }
+            }
+        }
+    };
+    ($generics:tt $from:ty: $($ty:ty, $name:literal $arms:tt)+) => {
+        $(impl_try_from!(@one $generics $from => $ty, $name, $arms);)+
+    };
+}
+
+impl_try_from! { ['a] &'a FieldValue:
+    bool, "Bool" { FieldValue::Bool(v) => *v, }
+    i64, "I64" {
+        FieldValue::I64(v) => *v,
+        // Read-back shape: a non-negative I64 comes back as U64 through
+        // generic CBOR (see `FieldType::validate`).
+        FieldValue::U64(v) if *v <= i64::MAX as u64 => *v as i64,
+    }
+    u64, "U64" { FieldValue::U64(v) => *v, }
+    f64, "F64" {
+        FieldValue::F64(v) => *v,
+        // JSON integer for a float field (see `FieldType::validate`).
+        FieldValue::I64(v) => *v as f64,
+        FieldValue::U64(v) => *v as f64,
+    }
+    f32, "F32" {
+        FieldValue::F32(v) => *v,
+        // Read-back shape: an F32 comes back as an F64 through generic
+        // CBOR or JSON (see `FieldType::validate` / `is_f32_read_back`).
+        FieldValue::F64(v) if is_f32_read_back(*v) => *v as f32,
+        // JSON integer for a float field, only when it is exact (see
+        // `FieldType::validate`).
+        FieldValue::I64(v) if exact_f32_from_integer(*v as i128).is_some() => *v as f32,
+        FieldValue::U64(v) if exact_f32_from_integer(*v as i128).is_some() => *v as f32,
+    }
+    &'a i64, "I64" { FieldValue::I64(v) => v, }
+    &'a u64, "U64" { FieldValue::U64(v) => v, }
+    &'a Vec<u8>, "Bytes" { FieldValue::Bytes(v) => v, }
+    &'a [u8], "Bytes" { FieldValue::Bytes(v) => v, }
+    &'a String, "Text" { FieldValue::Text(v) => v, }
+    &'a str, "Text" { FieldValue::Text(v) => v, }
+    &'a Json, "Json" { FieldValue::Json(v) => v, }
+    &'a Vec<bf16>, "Vector" { FieldValue::Vector(v) => v, }
+}
+
 // Scalars are `Copy`: the owned conversions reuse the borrowed ones, so both
 // directions accept exactly the same read-back and JSON number shapes.
 macro_rules! impl_try_from_owned_scalar {
@@ -219,305 +280,38 @@ macro_rules! impl_try_from_owned_scalar {
 
 impl_try_from_owned_scalar!(bool, i64, u64, f64, f32);
 
-impl<'a> TryFrom<&'a FieldValue> for bool {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Bool(v) => Ok(*v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Bool, got {}", Brief(&value))).into())
-            }
-        }
+impl_try_from! { [] FieldValue:
+    Vec<u8>, "Bytes" { FieldValue::Bytes(v) => v, }
+    String, "Text" { FieldValue::Text(v) => v, }
+    Json, "Json" { FieldValue::Json(v) => v, }
+    Vec<bf16>, "Vector" {
+        FieldValue::Vector(v) => v,
+        // Read-back shape: a Vector comes back as an Array of bf16 bit
+        // patterns through generic CBOR (see `FieldType::validate`).
+        FieldValue::Array(v) if v.iter().all(|v| bf16_bits(v).is_some()) => {
+            v.iter().filter_map(bf16_bits).collect()
+        },
     }
 }
 
-impl<'a> TryFrom<&'a FieldValue> for i64 {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::I64(v) => Ok(*v),
-            // Read-back shape: a non-negative I64 comes back as U64 through
-            // generic CBOR (see `FieldType::validate`).
-            FieldValue::U64(v) if *v <= i64::MAX as u64 => Ok(*v as i64),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected I64, got {}", Brief(&value))).into())
-            }
-        }
-    }
+impl_try_from! { [const N: usize] FieldValue:
+    [u8; N], "Bytes" { FieldValue::Bytes(v) => sized(v, "bytes")?, }
+    [bf16; N], "Vector" { FieldValue::Vector(v) => sized(v, "elements")?, }
 }
 
-impl<'a> TryFrom<&'a FieldValue> for &'a i64 {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::I64(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected I64, got {}", Brief(&value))).into())
-            }
+impl_try_from! { [T: TryFrom<FieldValue, Error = BoxError>] FieldValue:
+    Vec<T>, "Array" { FieldValue::Array(v) => {
+        // An explicit loop keeps the exact capacity; a `Result` collect loses
+        // the size hint and regrows the vector.
+        let mut items = Vec::with_capacity(v.len());
+        for v in v {
+            items.push(v.try_into()?);
         }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for u64 {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::U64(v) => Ok(*v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected U64, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a u64 {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::U64(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected U64, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for f64 {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::F64(v) => Ok(*v),
-            // JSON integer for a float field (see `FieldType::validate`).
-            FieldValue::I64(v) => Ok(*v as f64),
-            FieldValue::U64(v) => Ok(*v as f64),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected F64, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for f32 {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::F32(v) => Ok(*v),
-            // Read-back shape: an F32 comes back as an F64 through generic
-            // CBOR or JSON (see `FieldType::validate` / `is_f32_read_back`).
-            FieldValue::F64(v) if is_f32_read_back(*v) => Ok(*v as f32),
-            // JSON integer for a float field, only when it is exact (see
-            // `FieldType::validate`).
-            FieldValue::I64(v) if exact_f32_from_integer(*v as i128).is_some() => Ok(*v as f32),
-            FieldValue::U64(v) if exact_f32_from_integer(*v as i128).is_some() => Ok(*v as f32),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected F32, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for Vec<u8> {
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Bytes(v) => Ok(v),
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Bytes, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a Vec<u8> {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Bytes(v) => Ok(v),
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Bytes, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a [u8] {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Bytes(v) => Ok(v),
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Bytes, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl<const N: usize> TryFrom<FieldValue> for [u8; N] {
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Bytes(v) => Ok(v.try_into().map_err(|v: Vec<u8>| {
-                SchemaError::FieldValue(format!("expected {N} bytes, got {}", v.len()))
-            })?),
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Bytes, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for String {
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Text(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Text, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a String {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Text(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Text, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a str {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Text(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Text, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for Json {
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Json(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Json, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a Json {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Json(v) => Ok(v),
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Json, got {}", Brief(&value))).into())
-            }
-        }
-    }
-}
-
-impl TryFrom<FieldValue> for Vec<bf16> {
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Vector(v) => Ok(v),
-            // Read-back shape: a Vector comes back as an Array of bf16 bit
-            // patterns through generic CBOR (see `FieldType::validate`).
-            FieldValue::Array(arr)
-                if arr
-                    .iter()
-                    .all(|v| matches!(v, FieldValue::U64(u) if *u <= u16::MAX as u64)) =>
-            {
-                Ok(arr
-                    .into_iter()
-                    .map(|v| match v {
-                        FieldValue::U64(u) => bf16::from_bits(u as u16),
-                        _ => unreachable!("checked above"),
-                    })
-                    .collect())
-            }
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Vector, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl<'a> TryFrom<&'a FieldValue> for &'a Vec<bf16> {
-    type Error = BoxError;
-
-    fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Vector(v) => Ok(v),
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Vector, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl<const N: usize> TryFrom<FieldValue> for [bf16; N] {
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Vector(v) => Ok(v.try_into().map_err(|v: Vec<bf16>| {
-                SchemaError::FieldValue(format!("expected {N} elements, got {}", v.len()))
-            })?),
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Vector, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
-}
-
-impl<T> TryFrom<FieldValue> for Vec<T>
-where
-    T: TryFrom<FieldValue, Error = BoxError>,
-{
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Array(arr) => {
-                let mut rt = Vec::with_capacity(arr.len());
-                for v in arr {
-                    rt.push(v.try_into()?);
-                }
-                Ok(rt)
-            }
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Array, got {}", Brief(&value))).into(),
-            ),
-        }
-    }
+        items
+    }, }
+    BTreeMap<FieldKey, T>, "Map" { FieldValue::Map(v) => {
+        v.into_iter().map(|(k, v)| Ok((k, v.try_into()?))).collect::<Result<_, BoxError>>()?
+    }, }
 }
 
 impl<'a, T> TryFrom<&'a FieldValue> for Vec<&'a T>
@@ -528,40 +322,25 @@ where
 
     fn try_from(value: &'a FieldValue) -> Result<Self, Self::Error> {
         match value {
-            FieldValue::Array(arr) => {
-                let mut rt = Vec::with_capacity(arr.len());
-                for v in arr {
-                    rt.push(v.try_into()?);
-                }
-                Ok(rt)
-            }
-            _ => Err(
-                SchemaError::FieldValue(format!("expected Array, got {}", Brief(&value))).into(),
-            ),
+            FieldValue::Array(v) => v.iter().map(TryInto::try_into).collect(),
+            _ => Err(expected("Array", value).into()),
         }
     }
 }
 
-impl<T> TryFrom<FieldValue> for BTreeMap<FieldKey, T>
-where
-    T: TryFrom<FieldValue, Error = BoxError>,
-{
-    type Error = BoxError;
-
-    fn try_from(value: FieldValue) -> Result<Self, Self::Error> {
-        match value {
-            FieldValue::Map(map) => {
-                let mut rt = BTreeMap::new();
-                for (k, v) in map {
-                    rt.insert(k, v.try_into()?);
-                }
-                Ok(rt)
-            }
-            _ => {
-                Err(SchemaError::FieldValue(format!("expected Map, got {}", Brief(&value))).into())
-            }
-        }
+/// The bf16 whose bit pattern `value` holds, the element shape of a Vector
+/// read back through generic CBOR.
+fn bf16_bits(value: &FieldValue) -> Option<bf16> {
+    match value {
+        FieldValue::U64(bits) => u16::try_from(*bits).ok().map(bf16::from_bits),
+        _ => None,
     }
+}
+
+fn sized<T, const N: usize>(values: Vec<T>, unit: &str) -> Result<[T; N], SchemaError> {
+    values.try_into().map_err(|values: Vec<T>| {
+        SchemaError::FieldValue(format!("expected {N} {unit}, got {}", values.len()))
+    })
 }
 
 impl fmt::Debug for FieldValue {
@@ -609,10 +388,7 @@ impl FieldValue {
     pub fn bool_from(value: Cbor) -> Result<Self, SchemaError> {
         match value {
             Cbor::Bool(b) => Ok(FieldValue::Bool(b)),
-            v => Err(SchemaError::FieldValue(format!(
-                "expected Bool, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("Bool", &v)),
         }
     }
 
@@ -630,10 +406,7 @@ impl FieldValue {
                     SchemaError::FieldValue(format!("expected I64, got {v:?}"))
                 })?))
             }
-            v => Err(SchemaError::FieldValue(format!(
-                "expected I64, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("I64", &v)),
         }
     }
 
@@ -651,10 +424,7 @@ impl FieldValue {
                     SchemaError::FieldValue(format!("expected U64, got {v:?}"))
                 })?))
             }
-            v => Err(SchemaError::FieldValue(format!(
-                "expected U64, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("U64", &v)),
         }
     }
 
@@ -673,10 +443,7 @@ impl FieldValue {
         match value {
             Cbor::Float(f) if !f.is_nan() => Ok(FieldValue::F64(f)),
             Cbor::Integer(i) => Ok(FieldValue::F64(integer_to_f64(i))),
-            v => Err(SchemaError::FieldValue(format!(
-                "expected F64, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("F64", &v)),
         }
     }
 
@@ -716,10 +483,7 @@ impl FieldValue {
                         ))
                     })
             }
-            v => Err(SchemaError::FieldValue(format!(
-                "expected F32, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("F32", &v)),
         }
     }
 
@@ -740,10 +504,7 @@ impl FieldValue {
         match value {
             Cbor::Bytes(b) => Ok(FieldValue::Bytes(b)),
             Cbor::Array(arr) => Ok(FieldValue::Bytes(u8_array_from(arr)?)),
-            v => Err(SchemaError::FieldValue(format!(
-                "expected Bytes, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("Bytes", &v)),
         }
     }
 
@@ -757,10 +518,7 @@ impl FieldValue {
     pub fn text_from(value: Cbor) -> Result<Self, SchemaError> {
         match value {
             Cbor::Text(t) => Ok(FieldValue::Text(t)),
-            v => Err(SchemaError::FieldValue(format!(
-                "expected Text, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("Text", &v)),
         }
     }
 
@@ -791,10 +549,7 @@ impl FieldValue {
                 }
                 Ok(FieldValue::Vector(vector))
             }
-            v => Err(SchemaError::FieldValue(format!(
-                "expected Vector, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("Vector", &v)),
         }
     }
 
@@ -812,10 +567,7 @@ impl FieldValue {
                     SchemaError::FieldValue(format!("expected u16, got {v:?}"))
                 })?))
             }
-            v => Err(SchemaError::FieldValue(format!(
-                "expected bf16, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("bf16", &v)),
         }
     }
 
@@ -841,45 +593,27 @@ impl FieldValue {
         check_conversion_depth(depth)?;
 
         match value {
-            // Explicit loops keep the exact capacity; a `Result` collect
-            // loses the size hint and regrows the vector.
-            Cbor::Array(values) => match types.len() {
-                0 => {
-                    let mut rt = Vec::with_capacity(values.len());
-                    for v in values {
-                        rt.push(FieldValue::try_from_at(v, depth + 1)?);
-                    }
-                    Ok(FieldValue::Array(rt))
+            Cbor::Array(values) => {
+                if types.len() > 1 && types.len() != values.len() {
+                    return Err(SchemaError::FieldValue(format!(
+                        "invalid array length, expected {}, got {}",
+                        types.len(),
+                        values.len()
+                    )));
                 }
-                1 => {
-                    let ft = &types[0];
-                    let mut rt = Vec::with_capacity(values.len());
-                    for v in values {
-                        rt.push(ft.extract_at(v, depth + 1)?);
-                    }
-                    Ok(FieldValue::Array(rt))
+                // An explicit loop keeps the exact capacity; a `Result`
+                // collect loses the size hint and regrows the vector.
+                let mut items = Vec::with_capacity(values.len());
+                for (i, v) in values.into_iter().enumerate() {
+                    items.push(match types {
+                        [] => FieldValue::try_from_at(v, depth + 1)?,
+                        [ft] => ft.extract_at(v, depth + 1)?,
+                        types => types[i].extract_at(v, depth + 1)?,
+                    });
                 }
-                _ => {
-                    if types.len() != values.len() {
-                        return Err(SchemaError::FieldValue(format!(
-                            "Invalid array length, expected {:?}, got {:?}",
-                            types.len(),
-                            values.len()
-                        )));
-                    }
-
-                    let mut rt: Vec<FieldValue> = Vec::with_capacity(types.len());
-                    for (ft, val) in types.iter().zip(values) {
-                        rt.push(ft.extract_at(val, depth + 1)?);
-                    }
-
-                    Ok(FieldValue::Array(rt))
-                }
-            },
-            v => Err(SchemaError::FieldValue(format!(
-                "expected Array, got {}",
-                Brief(&v)
-            ))),
+                Ok(FieldValue::Array(items))
+            }
+            v => Err(expected("Array", &v)),
         }
     }
 
@@ -909,29 +643,13 @@ impl FieldValue {
 
         match value {
             Cbor::Map(values) => {
-                let wildcard_map = as_wildcard_map(types);
-
+                let wildcard = as_wildcard_map(types);
                 let mut vals: BTreeMap<FieldKey, FieldValue> = BTreeMap::new();
                 for (k, v) in values {
-                    let k: FieldKey = k.try_into().map_err(|err| {
-                        SchemaError::FieldValue(format!("invalid map key: {err}"))
-                    })?;
-
-                    let v = if types.is_empty() {
-                        FieldValue::try_from_at(v, depth + 1)?
-                    } else if let Some((wildcard, ft)) = wildcard_map {
-                        // The sentinel pins the key variant too, otherwise a
-                        // `Map<Text, T>` could be filled with integer keys and
-                        // never read back into its declared Rust type.
-                        check_wildcard_key(&k, wildcard)?;
-                        ft.extract_at(v, depth + 1)?
-                    } else if let Some(ft) = types.get(&k) {
-                        ft.extract_at(v, depth + 1)?
-                    } else {
-                        return Err(SchemaError::FieldValue(format!(
-                            "invalid map key {}",
-                            Brief(&k)
-                        )));
+                    let k = FieldKey::from_cbor(k)?;
+                    let v = match map_value_type(types, wildcard, &k)? {
+                        Some(ft) => ft.extract_at(v, depth + 1)?,
+                        None => FieldValue::try_from_at(v, depth + 1)?,
                     };
 
                     match vals.entry(k) {
@@ -949,21 +667,10 @@ impl FieldValue {
 
                 // `extract` already guarantees that every present value conforms to
                 // its declared type, so only missing required keys remain to check.
-                if !types.is_empty() && wildcard_map.is_none() {
-                    for (k, ft) in types {
-                        if !vals.contains_key(k) && !ft.allows_null() {
-                            return Err(SchemaError::FieldValue(format!(
-                                "required map key {k:?} is missing"
-                            )));
-                        }
-                    }
-                }
+                check_required_keys(types, &vals)?;
                 Ok(FieldValue::Map(vals))
             }
-            v => Err(SchemaError::FieldValue(format!(
-                "expected Map, got {}",
-                Brief(&v)
-            ))),
+            v => Err(expected("Map", &v)),
         }
     }
 
@@ -1129,10 +836,10 @@ pub(super) fn u8_array_from(arr: Vec<Cbor>) -> Result<Vec<u8>, SchemaError> {
     let mut bytes = Vec::with_capacity(arr.len());
     for v in arr {
         match v {
-            Cbor::Integer(i) => bytes.push(u8::try_from(i).map_err(|v| {
+            Cbor::Integer(i) => bytes.push(u8::try_from(i).map_err(|_| {
                 SchemaError::FieldValue(format!(
                     "expected Bytes, got array element {} outside u8 range",
-                    Brief(&v)
+                    i128::from(i)
                 ))
             })?),
             v => {
@@ -1161,7 +868,7 @@ pub(super) fn integer_to_f64(i: cbor2::value::Integer) -> f64 {
 /// `16777217.0` are one value, and only `JSON.stringify` decides which one
 /// arrives. The `F64` shape of the same value is already gated by
 /// [`is_f32_read_back`], which rejects it for the same reason.
-pub(super) fn exact_f32_from_integer(v: i128) -> Option<f32> {
+pub(crate) fn exact_f32_from_integer(v: i128) -> Option<f32> {
     let f = v as f32;
     (f as i128 == v).then_some(f)
 }

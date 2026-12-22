@@ -1,5 +1,5 @@
 use anda_db_derive::FieldTyped;
-use anda_db_schema::{FieldKey, FieldType, Json};
+use anda_db_schema::{FieldKey, FieldType, FieldValue, Json};
 use half::bf16;
 use ic_auth_types::Xid;
 use serde::{Deserialize, Serialize};
@@ -302,4 +302,23 @@ fn qualified_paths_and_generic_structs_work() {
             .collect()
         )
     );
+}
+
+#[test]
+fn char_is_text_and_round_trips() {
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, FieldTyped)]
+    struct Grades {
+        grade: char,
+        counts: std::collections::BTreeMap<char, u64>,
+    }
+
+    let grades = Grades {
+        grade: '优',
+        counts: [('A', 3)].into(),
+    };
+    let ft = Grades::field_type();
+    let value = FieldValue::serialized(&grades, Some(&ft)).unwrap();
+    ft.validate(&value).unwrap();
+    assert_eq!(value.get_field_as::<str>(&"grade".into()), Some("优"));
+    assert_eq!(value.deserialized::<Grades>().unwrap(), grades);
 }

@@ -88,45 +88,14 @@ impl FieldType {
             }
             FieldType::Json => return Ok(FieldValue::Json(field_value_into_json(value, depth)?)),
             FieldType::Bytes if mode == ValueMode::Write => {
-                if let FieldValue::Array(values) = &value {
-                    let mut bytes = Vec::with_capacity(values.len());
-                    for value in values {
-                        let byte = match value {
-                            FieldValue::U64(byte) if *byte <= u8::MAX as u64 => *byte as u8,
-                            FieldValue::I64(byte) if (0..=i64::from(u8::MAX)).contains(byte) => {
-                                *byte as u8
-                            }
-                            // Preserve the CBOR adapter for other accepted
-                            // shapes, including JSON integer elements.
-                            _ => break,
-                        };
-                        bytes.push(byte);
-                    }
-                    if bytes.len() == values.len() {
-                        return Ok(FieldValue::Bytes(bytes));
-                    }
+                if let Some(bytes) = narrow_integers(&value) {
+                    return Ok(FieldValue::Bytes(bytes));
                 }
             }
             FieldType::Vector if mode == ValueMode::Write => {
-                if let FieldValue::Array(values) = &value {
-                    let mut vector = Vec::with_capacity(values.len());
-                    for value in values {
-                        let bits = match value {
-                            FieldValue::U64(bits) if *bits <= u16::MAX as u64 => *bits as u16,
-                            FieldValue::I64(bits) if (0..=i64::from(u16::MAX)).contains(bits) => {
-                                *bits as u16
-                            }
-                            // This path is only an allocation-saving shortcut
-                            // for the canonical integer representation. Other
-                            // inputs must retain the established CBOR coercion
-                            // below (for example `Json(Number(1))`).
-                            _ => break,
-                        };
-                        vector.push(bf16::from_bits(bits));
-                    }
-                    if vector.len() == values.len() {
-                        return Ok(FieldValue::Vector(vector));
-                    }
+                if let Some(bits) = narrow_integers(&value) {
+                    let vector = bits.into_iter().map(bf16::from_bits).collect();
+                    return Ok(FieldValue::Vector(vector));
                 }
             }
             FieldType::Array(types) if !types.is_empty() => {
@@ -156,13 +125,8 @@ impl FieldType {
                         values.retain(|key, _| types.contains_key(key));
                     }
                     for (key, value) in values.iter_mut() {
-                        let ft = if let Some((sentinel, ft)) = wildcard {
-                            check_wildcard_key(key, sentinel)?;
-                            ft
-                        } else {
-                            types.get(key).ok_or_else(|| {
-                                SchemaError::FieldValue(format!("invalid map key {}", Brief(key)))
-                            })?
+                        let Some(ft) = map_value_type(types, wildcard, key)? else {
+                            continue;
                         };
                         *value = ft.prepare(
                             std::mem::replace(value, FieldValue::Null),
@@ -170,15 +134,7 @@ impl FieldType {
                             mode,
                         )?;
                     }
-                    if wildcard.is_none() {
-                        for (key, ft) in types {
-                            if !ft.allows_null() && !values.contains_key(key) {
-                                return Err(SchemaError::FieldValue(format!(
-                                    "required map key {key:?} is missing"
-                                )));
-                            }
-                        }
-                    }
+                    check_required_keys(types, values)?;
                     return Ok(value);
                 }
             }
@@ -605,6 +561,25 @@ impl FieldType {
             (new, old) => new == old,
         }
     }
+}
+
+/// Converts an array of native integers, a shortcut past the CBOR coercion for
+/// the shape serde and JSON give `Bytes` and `Vector`. Any other element, such
+/// as `Json(Number(1))`, returns `None` and is left to that coercion.
+fn narrow_integers<T: TryFrom<u64>>(value: &FieldValue) -> Option<Vec<T>> {
+    let FieldValue::Array(values) = value else {
+        return None;
+    };
+    let mut items = Vec::with_capacity(values.len());
+    for value in values {
+        let v = match value {
+            FieldValue::U64(v) => *v,
+            FieldValue::I64(v) => u64::try_from(*v).ok()?,
+            _ => return None,
+        };
+        items.push(T::try_from(v).ok()?);
+    }
+    Some(items)
 }
 
 /// Returns `true` when `v` is a possible read-back shape of a stored `f32`

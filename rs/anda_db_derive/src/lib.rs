@@ -41,7 +41,7 @@ struct ReadmeExamples;
 ///   as `Array<T>`, `Option<T>`, `Map<String, T>`, `Map<Text, T>`,
 ///   `Map<I64, T>` and `Map<Bytes, T>` (where `T` is itself any supported
 ///   type, including nested wrappers). For a *value*, the Rust spellings
-///   (`String`, `str`, `u64`, `i32`, `f64`, `bool`, ...) are accepted as
+///   (`String`, `str`, `char`, `u64`, `i32`, `f64`, `bool`, ...) are accepted as
 ///   synonyms of the `FieldType` names; a *map key* stays limited to
 ///   `String` / `Text` / `Bytes` / `I64` plus `i8` ... `isize`, the only key
 ///   variants `FieldKey` has. `Option<Option<T>>` is rejected.
@@ -84,7 +84,7 @@ struct ReadmeExamples;
 ///
 /// When `#[field_type]` is absent, the type is inferred from the Rust type:
 ///
-/// - `String` / `&str` -> `Text`
+/// - `String` / `&str` / `char` -> `Text`
 /// - integers / floats / `bool` -> their numeric `FieldType`
 /// - `Vec<u8>`, `[u8; N]`, `Bytes`, `ByteBuf`, `ByteArray`, `*B64` -> `Bytes`
 ///   (for large payloads prefer `ByteBuf` / `ByteBufB64`: serde writes a

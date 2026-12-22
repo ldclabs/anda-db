@@ -594,7 +594,7 @@ extra: Option<HashMap<String, Value>>,
 | `i8` … `i64`, `isize`                                         | `I64`                                  |
 | `u8` … `u64`, `usize`                                         | `U64`                                  |
 | `f32` / `f64`                                                 | `F32` / `F64`                          |
-| `String`, `&str`                                              | `Text`                                 |
+| `String`, `&str`, `char`                                      | `Text`                                 |
 | `Vec<u8>`, `[u8; N]`, `Bytes`, `ByteArrayB64`, `ByteBufB64`   | `Bytes`                                |
 | `Vec<bf16>`, `[bf16; N]`                                      | `Vector`                               |
 | `serde_json::Value`                                           | `Json`                                 |
