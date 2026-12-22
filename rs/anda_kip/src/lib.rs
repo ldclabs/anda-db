@@ -24,9 +24,9 @@
 //! `pub` means API. Each module is re-exported wholesale at the crate root —
 //! except [`cognitive`] and [`timestamp`], which are addressed by module path,
 //! and `json`, which exports its three entry points — so an item is either
-//! part of the contract this crate keeps or it is `pub(crate)`; the nom combinators, the raw single-surface sub-parsers, the
-//! validation gates behind [`Operation::parse`] and the semantic checks the
-//! parsers apply are the latter. `tests/surface.rs` lists every public item
+//! part of the contract this crate keeps or it is `pub(crate)`; the lexer, the
+//! grammar rules, the validation gates behind [`Operation::parse`] and the
+//! semantic checks the parsers apply are the latter. `tests/surface.rs` lists every public item
 //! from the sources and compares the list with
 //! `tests/fixtures/public_surface.txt`, so widening or narrowing the surface
 //! is a change to that file, made on purpose.
@@ -40,7 +40,7 @@
 //! - [`ast`] — the executable AST, field-for-field compatible with the
 //!   reference toolkit `@ldclabs/kip-lang`, so a Rust engine and a TypeScript
 //!   one can be differentially tested against each other;
-//! - [`parser`] — nom parsers for the three surfaces, enforcing the
+//! - [`parser`] — parsers for the three surfaces, enforcing the
 //!   schema-independent rules as they parse;
 //! - [`semantics`] — the Core Package registries (§20.13) and the other rules
 //!   decidable without a Schema Environment;

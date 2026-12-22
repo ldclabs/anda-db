@@ -1,4 +1,4 @@
-//! # Nom-based parsers for KQL, KML and META
+//! # Parsers for KQL, KML and META
 //!
 //! The parser goes straight to the executable AST: the grammar's open-ended
 //! positions are closed as they are recognized, and the schema-independent
@@ -12,23 +12,17 @@
 //! - [`parse_meta`] — introspection, grounding, history and export;
 //! - [`parse_kip`] — any of the three, classified by what the text actually is.
 
-use nom::{
-    Parser,
-    branch::alt,
-    combinator::{all_consuming, map},
-    error::context,
-};
-use nom_language::error::VerboseError;
-
-use crate::ast::{Command, Json, KmlStatement, KqlQuery, MetaCommand};
-use crate::error::{KipError, format_nom_error};
+use crate::ast::{BoundValue, Command, Json, KmlStatement, KqlQuery, MetaCommand};
+use crate::error::KipError;
 
 mod common;
-mod json;
 mod kml;
 mod kql;
+mod lexer;
 mod meta;
 mod validation;
+
+use lexer::{Parsed, eat, fail, map, stopped, trivia};
 
 /// Maximum accepted length (in bytes) of a single KIP command string.
 ///
@@ -74,57 +68,29 @@ pub const MAX_KIP_BATCH_COMMANDS: usize = 256;
 /// assert!(matches!(meta, Command::Meta(_)));
 /// ```
 pub fn parse_kip(input: &str) -> Result<Command, KipError> {
-    // Fast-path keyword dispatch avoids allocating failed `VerboseError`
-    // traces for the other two surfaces on valid KML/META commands; any error
-    // falls through to the full `alt` so diagnostic output stays identical.
-    validate_parser_budget(input)?;
-    let trimmed = json::peek_after_ws(input);
-    let fast = if starts_with_keyword_ci(trimmed, "FIND") {
-        all_consuming(json::ws(map(kql::parse_kql_query, Command::Kql))).parse(input)
-    } else if starts_with_meta_keyword_ci(trimmed) {
-        all_consuming(json::ws(map(meta::parse_meta_command, Command::Meta))).parse(input)
-    } else {
-        all_consuming(json::ws(map(kml::parse_kml_statement, Command::Kml))).parse(input)
-    };
-    let command = match fast {
-        Ok((_, cmd)) => cmd,
-        Err(_) => {
-            let (_, cmd) = all_consuming(json::ws(context(
-                "a KIP command: FIND (KQL), a mutation (KML), or DESCRIBE/LIST/SEARCH/… (META)",
-                alt((
-                    map(kql::parse_kql_query, Command::Kql),
-                    map(kml::parse_kml_statement, Command::Kml),
-                    map(meta::parse_meta_command, Command::Meta),
-                )),
-            )))
-            .parse(input)
-            .map_err(|err| format_nom_error(input, err))?;
-            cmd
-        }
-    };
+    let command = parse_with(input, command)?;
     validate_shape(&command)?;
     Ok(command)
 }
 
-fn starts_with_keyword_ci(input: &str, keyword: &str) -> bool {
-    let bytes = input.as_bytes();
-    let kw = keyword.as_bytes();
-    if bytes.len() < kw.len() || !bytes[..kw.len()].eq_ignore_ascii_case(kw) {
-        return false;
+/// The opening keywords decide the surface: no command of one can be read as a
+/// command of another.
+fn command(input: &str) -> Parsed<'_, Command> {
+    if let Some(rest) = eat(input, &["FIND"]) {
+        return map(kql::query(rest), Command::Kql);
     }
-    bytes
-        .get(kw.len())
-        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-}
-
-fn starts_with_meta_keyword_ci(input: &str) -> bool {
-    const META_KEYWORDS: &[&str] = &[
-        "DESCRIBE", "LIST", "SEARCH", "VERIFY", "VALIDATE", "PREVIEW", "HISTORY", "CHANGES",
-        "EXPORT",
-    ];
-    META_KEYWORDS
-        .iter()
-        .any(|kw| starts_with_keyword_ci(input, kw))
+    if let Some(parsed) = kml::statement(input) {
+        return map(parsed, Command::Kml);
+    }
+    if let Some(parsed) = meta::command(input) {
+        return map(parsed, Command::Meta);
+    }
+    fail(
+        input,
+        "a KIP command: FIND (KQL); MUTATE, CREATE, UPSERT, ENSURE, ASSERT, UPDATE, TRANSITION, \
+         SET RETENTION, PURGE, MERGE or DEFINE (KML); or DESCRIBE, LIST, SEARCH, VERIFY, \
+         VALIDATE, PREVIEW, HISTORY, CHANGES or EXPORT CAPSULE (META)",
+    )
 }
 
 /// Re-runs every schema-independent rule the grammar enforces while parsing.
@@ -552,7 +518,10 @@ fn validate_meta_command(meta: &MetaCommand) -> Result<(), KipError> {
 /// assert_eq!(query.where_clauses.len(), 1);
 /// ```
 pub fn parse_kql(input: &str) -> Result<KqlQuery, KipError> {
-    let query = parse_with(input, kql::parse_kql_query)?;
+    let query = parse_with(input, |i| match eat(i, &["FIND"]) {
+        Some(rest) => kql::query(rest),
+        None => fail(i, "a KQL query: FIND( ... ) WHERE { ... }"),
+    })?;
     validate_query(&query)?;
     Ok(query)
 }
@@ -579,7 +548,15 @@ pub fn parse_kql(input: &str) -> Result<KqlQuery, KipError> {
 /// assert_eq!(statement.clauses.len(), 3);
 /// ```
 pub fn parse_kml(input: &str) -> Result<KmlStatement, KipError> {
-    let statement = parse_with(input, kml::parse_kml_statement)?;
+    let statement = parse_with(input, |i| {
+        kml::statement(i).unwrap_or_else(|| {
+            fail(
+                i,
+                "a KML statement: MUTATE { ... }, or one of CREATE, UPSERT, ENSURE, ASSERT, \
+                 UPDATE, TRANSITION, SET RETENTION, PURGE, MERGE and DEFINE",
+            )
+        })
+    })?;
     validate_statement(&statement)?;
     Ok(statement)
 }
@@ -594,7 +571,15 @@ pub fn parse_kml(input: &str) -> Result<KmlStatement, KipError> {
 /// let command = parse_meta("DESCRIBE PRIMER MODE \"compact\"").unwrap();
 /// ```
 pub fn parse_meta(input: &str) -> Result<MetaCommand, KipError> {
-    let command = parse_with(input, meta::parse_meta_command)?;
+    let command = parse_with(input, |i| {
+        meta::command(i).unwrap_or_else(|| {
+            fail(
+                i,
+                "a META command: DESCRIBE, LIST, SEARCH, VERIFY, VALIDATE, PREVIEW, HISTORY, \
+                 CHANGES or EXPORT CAPSULE",
+            )
+        })
+    })?;
     validate_meta_command(&command)?;
     Ok(command)
 }
@@ -613,24 +598,32 @@ pub fn parse_meta(input: &str) -> Result<MetaCommand, KipError> {
 /// assert_eq!(value["dosage"], 500);
 /// ```
 pub fn parse_json(input: &str) -> Result<Json, KipError> {
-    parse_with(input, json::json_value())
+    parse_with(input, |i| match common::bound_value(i)? {
+        (rest, BoundValue::Value(value)) => Ok((rest, value)),
+        _ => fail(i, "a JSON value, with no :parameter or ?handle in it"),
+    })
+    .map(Json::from)
 }
 
 /// Runs one surface parser over a whole input, under the parser budget.
 ///
 /// Every entry point shares this: the budget is checked before any parsing
-/// work happens, the parser must consume the whole input, and a nom failure is
-/// rendered with the line, column and snippet that locate it.
-fn parse_with<'a, O>(
+/// work happens, the parser must consume the whole input, and an error says
+/// where it is.
+fn parse_with<'a, T>(
     input: &'a str,
-    parser: impl Parser<&'a str, Output = O, Error = VerboseError<&'a str>>,
-) -> Result<O, KipError> {
+    parser: impl FnOnce(&'a str) -> Parsed<'a, T>,
+) -> Result<T, KipError> {
     validate_parser_budget(input)?;
-
-    let (_, value) = all_consuming(json::ws(parser))
-        .parse(input)
-        .map_err(|err| format_nom_error(input, err))?;
-    Ok(value)
+    parser(trivia(input))
+        .and_then(|(rest, value)| match trivia(rest) {
+            "" => Ok(value),
+            rest => Err(stopped(
+                rest,
+                "the end of the command (its clauses have a fixed order)",
+            )),
+        })
+        .map_err(|err| err.into_kip_error(input))
 }
 
 /// Rejects inputs that are too long or too deeply nested to parse safely.
@@ -744,7 +737,7 @@ pub fn quote_str(s: &str) -> String {
 /// assert_eq!(unquote_str("invalid"), None);
 /// ```
 pub fn unquote_str(s: &str) -> Option<String> {
-    match json::quoted_string(s) {
+    match lexer::quoted_string(s) {
         Ok(("", value)) => Some(value),
         _ => None,
     }
@@ -940,6 +933,136 @@ mod tests {
         assert!(validate_parser_budget(&escaped_newline).is_err());
     }
 
+    /// An error names what the grammar expected at the token to fix, and
+    /// nothing else: whoever reads it is usually a model about to retry.
+    #[test]
+    fn an_error_names_what_was_expected_where_the_text_went_wrong() {
+        for (source, column, expected, found) in [
+            // A filter's mistake is reported inside the filter.
+            (
+                "FIND(?x) WHERE { ?x {a: 1} FILTER(NOPE(?x)) }",
+                35,
+                "a registered filter function",
+                "NOPE",
+            ),
+            (
+                "FIND(?x) WHERE { ?x {a: 1} FILTER((?x.a > 1 && NOPE(?x))) }",
+                48,
+                "a registered filter function",
+                "NOPE",
+            ),
+            (
+                "FIND(?x) WHERE { ?x {a: 1} FILTER((?x.a + 2) > 1) }",
+                41,
+                "a comparison",
+                "+ 2",
+            ),
+            // A missing keyword is named.
+            ("FIND(?x) { ?x {a: 1} }", 10, "WHERE", "{ ?x"),
+            ("PREVIEW IMPORT CAPSULE :c :s", 27, "INTO", ":s"),
+            // So is an unknown target, a clause out of order, a missing end.
+            ("DESCRIBE NOTHING", 10, "PRIMER", "NOTHING"),
+            (
+                "FIND(?x) WHERE { ?x {a: 1} } LIMIT 5 ORDER BY ?x",
+                38,
+                "the end of the command",
+                "ORDER BY",
+            ),
+            (
+                "FIND(?x) WHERE { ?x {a: 1}",
+                27,
+                "`}`",
+                "the end of the input",
+            ),
+            ("FIND(?x) WHERE { ?x {a: 01} }", 25, "a JSON number", "01}"),
+            (
+                "CREATE CONCEPT ?c { SET ATTRIBUTES { a: 1 b: 2 } }",
+                43,
+                "`,` or `}`",
+                "b: 2",
+            ),
+            ("hello", 1, "a KIP command", "hello"),
+        ] {
+            let message = parse_kip(source).expect_err(source).message;
+            assert!(
+                message.contains(&format!("line 1, column {column}: expected")),
+                "{message}"
+            );
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains(found), "{message}");
+            assert!(!message.contains('\n'), "one error, one line: {message}");
+        }
+    }
+
+    /// The nesting budget has to hold on the smallest stack a host runs: a
+    /// Tokio worker's 2 MiB, in an unoptimized build.
+    #[test]
+    fn the_nesting_budget_fits_a_worker_stack() {
+        let nest = |open: &str, core: &str, close: &str, levels: usize| {
+            format!("{}{core}{}", open.repeat(levels), close.repeat(levels))
+        };
+        let pattern = "?x {a: 1}";
+        let max = MAX_KIP_NESTING_DEPTH;
+        let mut commands = Vec::new();
+        for keyword in ["NOT", "OPTIONAL", "UNION"] {
+            let body = nest(&format!("{keyword} {{ "), pattern, " }", max - 2);
+            commands.push(format!("FIND(?x) WHERE {{ {body} }}"));
+        }
+        for (open, core, close, wrappers) in [
+            ("{a: ", "1", "}", 1),
+            ("{a: [", "1", "]}", 1),
+            ("(:s, \"p\", ", ":o", ")", 24),
+        ] {
+            let brackets = open.matches(['{', '[', '(']).count();
+            let value = nest(open, core, close, (max - wrappers - 1) / brackets);
+            commands.push(format!("FIND(?x) WHERE {{ ?x {{v: {value}}} }}"));
+        }
+        for (open, close) in [("[", "]"), ("{a: ", "}")] {
+            let value = nest(open, ":p", close, max - 2);
+            commands.push(format!(
+                "CREATE CONCEPT ?c {{ SET ATTRIBUTES {{ v: {value} }} }}"
+            ));
+        }
+        let filter = nest("(", "?x.a == 1", ")", max - 2);
+        commands.push(format!("FIND(?x) WHERE {{ FILTER({filter}) ?x {{a: 1}} }}"));
+        let operand = nest("(", "?x.a", ")", max - 2);
+        commands.push(format!(
+            "FIND(?x) WHERE {{ FILTER({operand} == 1) ?x {{a: 1}} }}"
+        ));
+        let sum = nest("ADD(1, ", "?x.a", ")", max - 1);
+        commands.push(format!(
+            "UPDATE ?x SET ATTRIBUTES {{ v: {sum} }} WHERE {{ {pattern} }}"
+        ));
+
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                for command in commands {
+                    let parsed = parse_kip(&command).unwrap_or_else(|e| panic!("{command}: {e}"));
+                    // What an engine does with the tree nests as deep.
+                    assert_eq!(parsed.clone(), parsed);
+                    serde_json::to_string(&parsed).unwrap();
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_comma_separates_two_items() {
+        for (source, accepted) in [
+            ("[]", true),
+            ("[1,]", true),
+            ("{a: 1,}", true),
+            ("[,]", false),
+            ("{,}", false),
+            ("[1,,2]", false),
+        ] {
+            assert_eq!(parse_json(source).is_ok(), accepted, "{source}");
+        }
+    }
+
     #[test]
     fn errors_point_at_a_line_and_column() {
         let err = parse_kip("FIND(?x)\nWHERE {\n  ?x CONCEPT\n}").expect_err("incomplete pattern");
@@ -963,5 +1086,147 @@ mod tests {
             assert_eq!(unquote_str(&quote_str(raw)).as_deref(), Some(raw));
         }
         assert_eq!(unquote_str("invalid"), None);
+    }
+
+    #[test]
+    fn parses_model_written_json() {
+        let input = r#"
+        {
+            description: "Defines a class or category of Concept Nodes. It acts as a template for creating new concept instances. Every concept node in the graph must have a 'type' that points to a concept of this type.",
+            display_hint: "📦",
+            "instance_schema": { // line comments
+                "description": {
+                    type: "string",
+                    is_required: true,
+                    description: "A human-readable explanation of what this concept type represents."
+                },
+                "display_hint": {
+                    type: "string",
+                    is_required: false,
+                    description: "A suggested icon or visual cue for user interfaces (e.g., an emoji or icon name)."
+                },
+                "instance_schema": {
+                    type: "object",
+                    is_required: false,
+                    description: "A recommended schema defining the common and core attributes for instances of this concept type. It serves as a 'best practice' guideline for knowledge creation, not a rigid constraint. Keys are attribute names, values are objects defining 'type', 'is_required', and 'description'. Instances SHOULD include required attributes but MAY also include any other attribute not defined in this schema, allowing for knowledge to emerge and evolve freely."
+                },
+                "key_instances": {
+                    type: "array",
+                    item_type: "string",
+                    is_required: false,
+                    description: "A list of names of the most important or representative instances of this type, to help LLMs ground their queries.",
+                },
+            },
+            key_instances: [ "$ConceptType", "$PropositionType", "Domain", ],
+        }
+        "#;
+
+        let value = parse_json(input).unwrap();
+        assert_eq!(value["display_hint"], "📦");
+        assert_eq!(value["key_instances"][2], "Domain");
+        assert_eq!(
+            value["instance_schema"]["key_instances"]["item_type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn duplicate_object_keys_are_rejected() {
+        // Duplicate keys are almost always an LLM generation error; failing
+        // loudly beats silently keeping the last value.
+        assert!(parse_json(r#"{ a: 1, a: 2 }"#).is_err());
+        assert!(parse_json(r#"{ "a": 1, a: 2 }"#).is_err());
+        // Nested objects are checked as well.
+        assert!(parse_json(r#"{ a: { b: 1, b: 2 } }"#).is_err());
+        // Same key at different nesting levels is fine.
+        assert!(parse_json(r#"{ a: { a: 1 }, b: { a: 2 } }"#).is_ok());
+    }
+
+    #[test]
+    fn a_duplicate_key_is_reported_where_it_repeats() {
+        // At the first *duplicated* occurrence, in its own spelling, whatever
+        // object holds it — not at the start of the object.
+        for (source, duplicate) in [
+            (r#"{ a: 1, a: 2 }"#, "a: 2 }"),
+            (r#"{ "a": 1, a: 2 }"#, "a: 2 }"),
+            (r#"{ a: { b: 1, b: 2 } }"#, "b: 2 } }"),
+            (r#"{ k: 1, k: 2, k: 3 }"#, "k: 2, k: 3 }"),
+        ] {
+            let message = parse_json(source).unwrap_err().message;
+            assert!(message.contains("keys are unique"), "{message}");
+            assert!(
+                message.contains(&format!("found {duplicate:?}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_unicode_escape_takes_four_hex_digits() {
+        // `u16::from_str_radix` accepts a leading `+`, so `\u+041` used to
+        // decode to "A"; JSON requires exactly four hex DIGITS.
+        assert_eq!(unquote_str(r#""\u+041""#), None);
+        assert_eq!(unquote_str(r#""\u-041""#), None);
+        assert_eq!(unquote_str(r#""\u 041""#), None);
+        // Valid escapes (including surrogate pairs) still decode.
+        assert_eq!(unquote_str(r#""A""#), Some("A".to_string()));
+        assert_eq!(unquote_str(r#""😀""#), Some("😀".to_string()));
+    }
+
+    #[test]
+    fn a_truncated_escape_reports_a_location() {
+        let err = parse_json(r#""\u12""#).unwrap_err();
+        assert!(err.message.contains("line 1, column 2"), "{err}");
+        assert!(err.message.contains("four hex digits"), "{err}");
+    }
+
+    #[test]
+    fn an_out_of_range_integer_literal_is_rejected() {
+        // serde_json (without `arbitrary_precision`) degrades an out-of-range
+        // integer to f64, storing 1.8446744073709552e19 — a DIFFERENT number —
+        // and re-serializing it in exponent form, so EXPORT no longer
+        // round-trips the literal.
+        assert!(parse_json("18446744073709551617").is_err());
+        assert!(parse_json("-9223372036854775809").is_err());
+
+        // In a statement the error is anchored at the offending literal.
+        let err = parse_kml(
+            r#"CREATE CONCEPT ?c { TYPE "T" SET ATTRIBUTES { n: 18446744073709551617 } }"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("line 1, column 50"),
+            "error should point at the literal: {}",
+            err.message
+        );
+
+        // All spellings use the safe binary64 integral range (§9.3).
+        for source in [
+            "18446744073709551615",
+            "-9223372036854775808",
+            "1.8446744073709552e19",
+            "1e400",
+            "9007199254740992.0",
+            "1e-400",
+        ] {
+            assert!(parse_json(source).is_err(), "{source}");
+        }
+        assert_eq!(
+            parse_json("9007199254740991").unwrap(),
+            Json::from(9_007_199_254_740_991u64)
+        );
+        // `-0` has no fraction or exponent, so it is the integer 0.
+        assert_eq!(parse_json("-0").unwrap(), Json::from(0));
+    }
+
+    #[test]
+    fn json_literals_are_case_sensitive() {
+        // "The KIP protocol is case-sensitive" (§2.8.2).
+        assert!(parse_json("TRUE").is_err());
+        assert!(parse_json("FaLsE").is_err());
+        assert!(parse_json("NULL").is_err());
+        assert_eq!(parse_json("true").unwrap(), Json::Bool(true));
+        assert_eq!(parse_json("false").unwrap(), Json::Bool(false));
+        assert_eq!(parse_json("null").unwrap(), Json::Null);
     }
 }

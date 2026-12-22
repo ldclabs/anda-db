@@ -1,4 +1,4 @@
-//! Lexical layer and the rules the three KIP 2.0 grammars share.
+//! The rules the three KIP 2.0 grammars share.
 //!
 //! Two rules deliberately diverge between the surfaces, and both divergences
 //! are owned by KQL (see the EBNF preambles):
@@ -11,32 +11,21 @@
 //! Both are threaded through as [`Flavor`] rather than duplicated, so the rest
 //! of the shared grammar has exactly one definition.
 
-use nom::{
-    Parser,
-    branch::alt,
-    bytes::complete::{tag, tag_no_case},
-    character::complete::{anychar, char, multispace1},
-    combinator::{cut, map, not, opt, peek, value, verify},
-    error::context,
-    multi::{many0, separated_list0, separated_list1},
-    sequence::{delimited, preceded, separated_pair, terminated},
-};
-use nom_language::error::{VerboseError, VerboseErrorKind};
 use std::collections::BTreeSet;
 
 use super::MAX_KIP_NESTING_DEPTH;
-use super::json::{identifier as json_identifier, parse_number, skip_ws_and_comments};
-use crate::ast::{
-    Assignments, BoundObject, BoundValue, DotPathVar, ElementRef, FilterExpression, FilterFunction,
-    FilterOperand, HopRange, KipValue, MatchValue, MutationValue, Number, ObjectMatcher, PathStep,
-    PredAtom, PredPathAtom, PredTerm, PropositionMatcher, PropositionTriple, Scalar, SearchPattern,
-    SearchTarget, SymbolRef, Term, UpdateExpr, UpdateFunction, WhereClause,
+use super::lexer::{
+    Parsed, SyntaxError, TrailingComma, at_boundary, block, eat, eat_one_of, expecting, fail,
+    first, identifier, list, literal, map, number, opt_after, quoted_string, stopped, symbol,
+    trivia,
 };
-
-pub(crate) use super::json::{quoted_string, ws};
-
-/// The parser's result type over `&str` with source-anchored errors.
-pub(crate) type VResult<'a, T> = nom::IResult<&'a str, T, VerboseError<&'a str>>;
+use crate::ast::{
+    Assignments, BeliefTarget, BoundObject, BoundValue, ComparisonOperator, DotPathVar, ElementRef,
+    FilterExpression, FilterFunction, FilterOperand, HopRange, KipValue, LogicalOperator,
+    MatchValue, MutationValue, Number, ObjectMatcher, PathStep, PredAtom, PredPathAtom, PredTerm,
+    PropositionMatcher, PropositionTriple, Scalar, SearchPattern, SearchTarget, SymbolRef, Term,
+    UpdateExpr, UpdateFunction, WhereClause,
+};
 
 /// Which surface a shared rule is being parsed for.
 ///
@@ -116,116 +105,94 @@ pub(crate) fn key_fault<'k>(
 }
 
 // ---------------------------------------------------------------------------
-// Failure helpers
+// Atoms
 // ---------------------------------------------------------------------------
 
-/// Aborts the parse at `input` with a static explanation.
-///
-/// `Failure` rather than `Error`: these are rule violations, not a wrong branch
-/// of an `alt`, so backtracking into a worse-fitting rule would only bury the
-/// real diagnosis.
-pub(crate) fn fail<'a, T>(input: &'a str, ctx: &'static str) -> VResult<'a, T> {
-    Err(nom::Err::Failure(VerboseError {
-        errors: vec![(input, VerboseErrorKind::Context(ctx))],
-    }))
-}
-
-// ---------------------------------------------------------------------------
-// Keywords
-// ---------------------------------------------------------------------------
-
-/// Asserts that the input is at a keyword boundary, consuming nothing.
-///
-/// A keyword ends where the next token begins, so it must not be glued to an
-/// identifier character (`FIND` must not match the prefix of `FINDX`), to a
-/// variable (`INTO?b`), or to a quoted string (`WITH TYPE"Drug"`) — each of
-/// those is two tokens in the grammar.
-pub(crate) fn word_boundary<'a>() -> impl Parser<&'a str, Output = (), Error = VerboseError<&'a str>>
-{
-    not(verify(anychar, |c: &char| {
-        c.is_alphanumeric() || matches!(c, '_' | '?' | '"')
-    }))
-}
-
-/// Matches one protocol keyword, ASCII case-insensitively, at a word boundary.
-///
-/// KIP 2.0 keywords are case-insensitive with uppercase as the canonical
-/// rendering, and they are *contextual*: `by`, `mode`, `key`, `name`, `type` and
-/// `status` all appear as ordinary field names in the Spec's own examples. That
-/// falls out of scannerless parsing — a keyword is only a keyword where a rule
-/// asks for one.
-pub(crate) fn word<'a>(
-    w: &'static str,
-) -> impl Parser<&'a str, Output = &'a str, Error = VerboseError<&'a str>> {
-    terminated(tag_no_case(w), word_boundary())
-}
-
-/// Consumes at least one whitespace character or a line comment, then any
-/// further trivia.
-fn trivia1(input: &str) -> VResult<'_, ()> {
-    let (rest, _) = alt((map(multispace1, |_| ()), map(peek(tag("//")), |_| ()))).parse(input)?;
-    skip_ws_and_comments(rest)
-}
-
-/// Matches a sequence of keywords separated by mandatory whitespace or comments,
-/// e.g. `ORDER BY`, `LIST STRUCTURAL FIELDS`.
-pub(crate) fn words<'a>(
-    kws: &'static [&'static str],
-) -> impl Parser<&'a str, Output = (), Error = VerboseError<&'a str>> {
-    move |mut input: &'a str| {
-        for (idx, w) in kws.iter().enumerate() {
-            if idx > 0 {
-                // Between two keywords a separator is mandatory, but a comment
-                // counts as one: `DESCRIBE // why\n PRIMER` is one command.
-                let (rest, _) = trivia1(input)?;
-                input = rest;
-            }
-            let (rest, _) = tag_no_case(*w).parse(input)?;
-            input = rest;
-        }
-        let (input, _) = word_boundary().parse(input)?;
-        Ok((input, ()))
+/// `variable = "?", identifier` — returns the bare name, without the sigil.
+pub(crate) fn variable(input: &str) -> Parsed<'_, String> {
+    match input.strip_prefix('?') {
+        Some(name) => map(identifier(name), str::to_string),
+        None => fail(input, "a variable such as ?name"),
     }
 }
 
-/// Runs `f` only when the keyword sequence is present, consuming neither on miss.
-pub(crate) fn opt_after<'a, O, F>(
-    kws: &'static [&'static str],
-    f: F,
-) -> impl Parser<&'a str, Output = Option<O>, Error = VerboseError<&'a str>>
-where
-    F: Parser<&'a str, Output = O, Error = VerboseError<&'a str>>,
-{
-    opt(preceded(ws(words(kws)), cut(f)))
+/// `parameter = ":", identifier` — returns the bare name, without the sigil.
+pub(crate) fn parameter(input: &str) -> Parsed<'_, String> {
+    match input.strip_prefix(':') {
+        Some(name) => map(identifier(name), str::to_string),
+        None => fail(input, "a parameter such as :name"),
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Blocks
-// ---------------------------------------------------------------------------
-
-/// Parses `{ f }`.
-pub(crate) fn braced<'a, O, F>(
-    f: F,
-) -> impl Parser<&'a str, Output = O, Error = VerboseError<&'a str>>
-where
-    F: Parser<&'a str, Output = O, Error = VerboseError<&'a str>>,
-{
-    delimited(ws(char('{')), f, ws(char('}')))
+/// `field_name = identifier | string_literal`
+pub(crate) fn field_name(input: &str) -> Parsed<'_, String> {
+    match first(input) {
+        b'"' => quoted_string(input),
+        _ => expecting(
+            "a field name",
+            input,
+            map(identifier(input), str::to_string),
+        ),
+    }
 }
 
-/// Parses `( f )`.
-pub(crate) fn parenthesized<'a, O, F>(
-    f: F,
-) -> impl Parser<&'a str, Output = O, Error = VerboseError<&'a str>>
-where
-    F: Parser<&'a str, Output = O, Error = VerboseError<&'a str>>,
-{
-    delimited(ws(char('(')), f, ws(char(')')))
+/// `scalar_value` / `scalar_or_parameter` / `meta_value` = `parameter | literal`
+pub(crate) fn scalar(input: &str) -> Parsed<'_, Scalar> {
+    match first(input) {
+        b':' => map(parameter(input), Scalar::Param),
+        _ => map(literal(input, "a literal or a :parameter"), Scalar::Literal),
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Lexical atoms
-// ---------------------------------------------------------------------------
+/// `schema_symbol = string_literal | parameter`
+pub(crate) fn symbol_ref(input: &str) -> Parsed<'_, SymbolRef> {
+    match first(input) {
+        b'"' => map(quoted_string(input), SymbolRef::Name),
+        b':' => map(parameter(input), SymbolRef::Param),
+        _ => fail(input, "a quoted schema symbol or a :parameter"),
+    }
+}
+
+/// `target_ref = variable | parameter | string_literal`
+pub(crate) fn element_ref(input: &str) -> Parsed<'_, ElementRef> {
+    match first(input) {
+        b'?' => map(variable(input), ElementRef::Handle),
+        b':' => map(parameter(input), ElementRef::Param),
+        b'"' => map(quoted_string(input), ElementRef::Id),
+        _ => fail(input, "a ?handle, a :parameter or a quoted element id"),
+    }
+}
+
+/// `field_access = variable, { field_step }`, whose steps are glued to it.
+pub(crate) fn dot_path_var(input: &str) -> Parsed<'_, DotPathVar> {
+    let (mut rest, var) = variable(input)?;
+    let mut path = Vec::new();
+    loop {
+        if let Some(name) = rest.strip_prefix('.') {
+            let (next, name) = expecting("a field name after `.`", name, identifier(name))?;
+            path.push(PathStep::Field(name.to_string()));
+            rest = next;
+        } else if let Some(key) = rest.strip_prefix('[') {
+            let (next, key) = quoted_string(trivia(key))?;
+            path.push(PathStep::Key(key));
+            // Not `symbol`: white space after the step would let a separate
+            // `[list]` be read as one more of them.
+            rest = match trivia(next).strip_prefix(']') {
+                Some(next) => next,
+                None => return fail(trivia(next), "`]` after the quoted key"),
+            };
+        } else {
+            return Ok((rest, DotPathVar { var, path }));
+        }
+    }
+}
+
+/// The name and the `(` of a function call, when one comes next.
+fn call(input: &str) -> Option<(&str, &str)> {
+    let (rest, name) = identifier(input).ok()?;
+    let arguments = trivia(rest);
+    arguments.starts_with('(').then_some((arguments, name))
+}
 
 /// Looks a registered function name up, ASCII case-insensitively and without
 /// allocating: function names are keywords, and keywords are case-insensitive.
@@ -236,120 +203,80 @@ pub(crate) fn named<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
         .map(|(_, value)| *value)
 }
 
-/// `identifier = identifier_start, { identifier_continue }`
-pub(crate) fn identifier(input: &str) -> VResult<'_, &str> {
-    context(
-        "an identifier (a letter or underscore, then letters, digits, underscores)",
-        json_identifier(),
-    )
-    .parse(input)
-}
+// ---------------------------------------------------------------------------
+// Keyed blocks
+// ---------------------------------------------------------------------------
 
-/// `variable = "?", identifier` — returns the bare name, without the sigil.
-pub(crate) fn variable(input: &str) -> VResult<'_, String> {
-    context(
-        "a variable such as ?name",
-        map(preceded(char('?'), cut(identifier)), |s| s.to_string()),
-    )
-    .parse(input)
-}
-
-/// `parameter = ":", identifier` — returns the bare name, without the sigil.
-pub(crate) fn parameter(input: &str) -> VResult<'_, String> {
-    context(
-        "a parameter such as :name",
-        map(preceded(char(':'), cut(identifier)), |s| s.to_string()),
-    )
-    .parse(input)
-}
-
-/// `field_name = identifier | string_literal`
-pub(crate) fn field_name(input: &str) -> VResult<'_, String> {
-    alt((quoted_string, map(identifier, |s| s.to_string()))).parse(input)
-}
-
-/// `literal = string | number | boolean | null`
+/// `"{" [ field_name ":" value { "," field_name ":" value } ] "}"`
 ///
-/// `true` / `false` / `null` are JSON literals, not protocol keywords, so unlike
-/// keywords they stay case-sensitive.
-pub(crate) fn literal(input: &str) -> VResult<'_, KipValue> {
-    context(
-        "a literal: a string, a number, true, false or null",
-        alt((
-            value(KipValue::Null, terminated(tag("null"), word_boundary())),
-            value(
-                KipValue::Bool(true),
-                terminated(tag("true"), word_boundary()),
-            ),
-            value(
-                KipValue::Bool(false),
-                terminated(tag("false"), word_boundary()),
-            ),
-            map(quoted_string, KipValue::String),
-            map(parse_number, KipValue::Number),
-        )),
+/// No key repeats, and a `writable` block names no engine-owned field — not
+/// only inside `UPDATE`, but wherever a block assigns.
+fn members<'a, T>(
+    input: &'a str,
+    writable: bool,
+    value: impl Fn(&'a str) -> Parsed<'a, T>,
+) -> Parsed<'a, Vec<(String, T)>> {
+    let (rest, members) = list(input, ('{', '}'), TrailingComma::Allowed, |at| {
+        let (rest, name) = field_name(at)?;
+        let (rest, ()) = symbol(rest, ':')?;
+        let (rest, value) = value(rest)?;
+        Ok((rest, (at, (name, value))))
+    })?;
+    check_keys(
+        members.iter().map(|(at, (name, _))| (*at, name.as_str())),
+        writable,
+    )?;
+    Ok((
+        rest,
+        members.into_iter().map(|(_, member)| member).collect(),
+    ))
+}
+
+/// Refuses the first key that breaks a block's rule, where it is written.
+fn check_keys<'a, 'k>(
+    keys: impl Iterator<Item = (&'a str, &'k str)> + Clone,
+    writable: bool,
+) -> Result<(), SyntaxError<'a>> {
+    let Some((index, fault)) = key_fault(keys.clone().map(|(_, name)| name), writable) else {
+        return Ok(());
+    };
+    let at = keys.map(|(at, _)| at).nth(index).unwrap_or_default();
+    Err(stopped(
+        at,
+        match fault {
+            KeyFault::Protected => PROTECTED_FIELD_MESSAGE,
+            KeyFault::Duplicate => "a key that this block does not already hold (keys are unique)",
+        },
+    ))
+}
+
+/// `assignment_object = "{" [ assignment_member { "," assignment_member } ] "}"`
+pub(crate) fn assignments(input: &str) -> Parsed<'_, Assignments> {
+    members(input, true, mutation_value)
+}
+
+/// `unset_field_set = "{" [ unset_field { "," unset_field } ] "}"`
+pub(crate) fn unset_field_set(input: &str) -> Parsed<'_, Vec<String>> {
+    let (rest, fields) = list(input, ('{', '}'), TrailingComma::Allowed, |at| {
+        map(field_name(at), |name| (at, name))
+    })?;
+    check_keys(fields.iter().map(|(at, name)| (*at, name.as_str())), true)?;
+    Ok((rest, fields.into_iter().map(|(_, name)| name).collect()))
+}
+
+/// `object_literal` in a position that wants a keyed block, e.g. `WITH {...}`.
+pub(crate) fn bound_object(input: &str) -> Parsed<'_, BoundObject> {
+    map(members(input, false, bound_value), |members| {
+        members.into_iter().collect()
+    })
+}
+
+/// `object_pattern = "{" [ pattern_member { "," pattern_member } ] "}"`
+pub(crate) fn object_matcher(input: &str, flavor: Flavor) -> Parsed<'_, ObjectMatcher> {
+    map(
+        members(input, false, |i| match_value(i, flavor)),
+        |members| members.into_iter().collect(),
     )
-    .parse(input)
-}
-
-/// `scalar_value` / `scalar_or_parameter` / `meta_value` = `parameter | literal`
-pub(crate) fn scalar(input: &str) -> VResult<'_, Scalar> {
-    context(
-        "a literal or a :parameter",
-        alt((map(parameter, Scalar::Param), map(literal, Scalar::Literal))),
-    )
-    .parse(input)
-}
-
-/// `schema_symbol = string_literal | parameter`
-pub(crate) fn symbol_ref(input: &str) -> VResult<'_, SymbolRef> {
-    context(
-        "a quoted schema symbol or a :parameter",
-        alt((
-            map(quoted_string, SymbolRef::Name),
-            map(parameter, SymbolRef::Param),
-        )),
-    )
-    .parse(input)
-}
-
-/// `target_ref = variable | parameter | string_literal`
-pub(crate) fn element_ref(input: &str) -> VResult<'_, ElementRef> {
-    context(
-        "a ?handle, a :parameter or a quoted element id",
-        alt((
-            map(variable, ElementRef::Handle),
-            map(parameter, ElementRef::Param),
-            map(quoted_string, ElementRef::Id),
-        )),
-    )
-    .parse(input)
-}
-
-/// `handle = variable`
-pub(crate) fn handle(input: &str) -> VResult<'_, String> {
-    variable(input)
-}
-
-/// `field_access = variable, { field_step }`
-pub(crate) fn dot_path_var(input: &str) -> VResult<'_, DotPathVar> {
-    let (input, var) = variable(input)?;
-    let (input, path) = many0(alt((
-        map(preceded(char('.'), cut(identifier)), |s| {
-            PathStep::Field(s.to_string())
-        }),
-        map(
-            delimited(char('['), cut(ws(quoted_string)), cut(char(']'))),
-            PathStep::Key,
-        ),
-    )))
-    .parse(input)?;
-
-    // `?var.` is a truncated path, not a variable followed by a stray dot.
-    if input.starts_with('.') {
-        return fail(input, "a field name after `.`");
-    }
-    Ok((input, DotPathVar { var, path }))
 }
 
 // ---------------------------------------------------------------------------
@@ -357,46 +284,40 @@ pub(crate) fn dot_path_var(input: &str) -> VResult<'_, DotPathVar> {
 // ---------------------------------------------------------------------------
 
 /// `predicate_atom = string_literal | parameter | variable`
-pub(crate) fn pred_atom(input: &str) -> VResult<'_, PredAtom> {
-    context(
-        "a quoted predicate, a :parameter or a ?variable",
-        alt((
-            map(quoted_string, PredAtom::Literal),
-            map(parameter, PredAtom::Param),
-            map(variable, PredAtom::Variable),
-        )),
-    )
-    .parse(input)
+pub(crate) fn pred_atom(input: &str) -> Parsed<'_, PredAtom> {
+    match first(input) {
+        b'"' => map(quoted_string(input), PredAtom::Literal),
+        b':' => map(parameter(input), PredAtom::Param),
+        b'?' => map(variable(input), PredAtom::Variable),
+        _ => fail(input, "a quoted predicate, a :parameter or a ?variable"),
+    }
 }
 
 /// `path_quantifier = "{" unsigned [ "," [ unsigned ] ] "}"`
-fn path_quantifier(input: &str) -> VResult<'_, HopRange> {
-    let (input, _) = char('{').parse(input)?;
-    let (input, min) = cut(ws(unsigned_integer)).parse(input)?;
-    let (input, comma) = opt(ws(char(','))).parse(input)?;
-    let (input, max) = if comma.is_some() {
-        let (input, max) = opt(ws(unsigned_integer)).parse(input)?;
-        (input, max)
-    } else {
-        (input, Some(min))
+fn path_quantifier(input: &str) -> Parsed<'_, HopRange> {
+    let (input, ()) = symbol(input, '{')?;
+    let (rest, min) = unsigned_integer(input)?;
+    let rest = trivia(rest);
+    let (rest, max) = match rest.strip_prefix(',').map(trivia) {
+        None => (rest, Some(min)),
+        Some(open) if open.starts_with('}') => (open, None),
+        Some(bounded) => map(unsigned_integer(bounded), Some)?,
     };
-    let (input, _) = cut(ws(char('}'))).parse(input)?;
-
-    if let Some(max) = max
-        && max < min
-    {
+    if max.is_some_and(|max| max < min) {
         return fail(
             input,
             "a hop quantifier whose maximum is at least its minimum",
         );
     }
-    Ok((input, HopRange { min, max }))
+    let (rest, ()) = symbol(rest, '}')?;
+    Ok((rest, HopRange { min, max }))
 }
 
-fn unsigned_integer(input: &str) -> VResult<'_, u32> {
-    let (rest, number) = parse_number(input)?;
-    match number.as_u64() {
-        Some(n) if n <= u32::MAX as u64 => Ok((rest, n as u32)),
+fn unsigned_integer(input: &str) -> Parsed<'_, u32> {
+    match number(input) {
+        Ok((rest, hops)) if hops.as_u64().is_some_and(|n| n <= u64::from(u32::MAX)) => {
+            Ok((rest, hops.as_u64().unwrap_or_default() as u32))
+        }
         _ => fail(input, "a non-negative whole number of hops"),
     }
 }
@@ -405,25 +326,30 @@ fn unsigned_integer(input: &str) -> VResult<'_, u32> {
 ///
 /// Collapses to [`PredTerm::Atom`] when a single unquantified atom was written,
 /// which is the only shape KML and META accept.
-fn raw_predicate(input: &str) -> VResult<'_, PredTerm> {
-    let (input, atoms) = separated_list1(
-        ws(char('|')),
-        (pred_atom, opt(path_quantifier)).map(|(predicate, hops)| PredPathAtom { predicate, hops }),
-    )
-    .parse(input)?;
-
-    if atoms.len() == 1 && atoms[0].hops.is_none() {
-        let only = atoms.into_iter().next().expect("one atom");
-        return Ok((input, PredTerm::Atom(only.predicate)));
+fn predicate_term(input: &str, flavor: Flavor) -> Parsed<'_, PredTerm> {
+    if !flavor.raw_paths() {
+        return map(pred_atom(input), PredTerm::Atom);
     }
-    Ok((input, PredTerm::Path(atoms)))
-}
-
-fn predicate_term(input: &str, flavor: Flavor) -> VResult<'_, PredTerm> {
-    if flavor.raw_paths() {
-        raw_predicate(input)
-    } else {
-        map(pred_atom, PredTerm::Atom).parse(input)
+    let mut atoms = Vec::new();
+    let mut input = input;
+    loop {
+        let (mut rest, predicate) = pred_atom(input)?;
+        let mut hops = None;
+        // A quantifier is glued to its predicate.
+        if rest.starts_with('{') {
+            let (next, range) = path_quantifier(rest)?;
+            rest = next;
+            hops = Some(range);
+        }
+        if let Some(next) = trivia(rest).strip_prefix('|') {
+            atoms.push(PredPathAtom { predicate, hops });
+            input = trivia(next);
+        } else if atoms.is_empty() && hops.is_none() {
+            return Ok((rest, PredTerm::Atom(predicate)));
+        } else {
+            atoms.push(PredPathAtom { predicate, hops });
+            return Ok((rest, PredTerm::Path(atoms)));
+        }
     }
 }
 
@@ -435,30 +361,28 @@ fn predicate_term(input: &str, flavor: Flavor) -> VResult<'_, PredTerm> {
 ///
 /// `id` is spelled lowercase: it is an ordinary identifier in the grammar, not a
 /// protocol keyword, so unlike keywords it is case-sensitive.
-fn id_key(input: &str) -> VResult<'_, ()> {
-    let (rest, _) = ws(terminated(tag("id"), word_boundary())).parse(input)?;
-    let (rest, _) = ws(char(':')).parse(rest)?;
-    Ok((rest, ()))
+fn id_key(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix("id").filter(|rest| at_boundary(rest))?;
+    trivia(rest).strip_prefix(':').map(trivia)
 }
 
 /// `proposition_tuple = "(" term "," predicate "," term ")" | "(" "id" ":" scalar ")"`
-pub(crate) fn proposition_matcher(input: &str, flavor: Flavor) -> VResult<'_, PropositionMatcher> {
-    let (input, _) = ws(char('(')).parse(input)?;
+pub(crate) fn proposition_matcher(input: &str, flavor: Flavor) -> Parsed<'_, PropositionMatcher> {
+    let (input, ()) = symbol(input, '(')?;
 
     // `(id: ...)` and `(subject, ...)` are told apart by the literal `id:`.
-    if let Ok((rest, _)) = id_key(input) {
-        let (rest, id) = cut(ws(scalar)).parse(rest)?;
-        let (rest, _) = cut(ws(char(')'))).parse(rest)?;
-        return Ok((rest, PropositionMatcher::Id(id)));
+    if let Some(input) = id_key(input) {
+        let (input, id) = scalar(input)?;
+        let (input, ()) = symbol(input, ')')?;
+        return Ok((input, PropositionMatcher::Id(id)));
     }
 
-    let (input, subject) = cut(ws(|i| proposition_subject(i, flavor))).parse(input)?;
-    let (input, _) = cut(ws(char(','))).parse(input)?;
-    let (input, predicate) = cut(ws(|i| predicate_term(i, flavor))).parse(input)?;
-    let (input, _) = cut(ws(char(','))).parse(input)?;
-    let (input, object) = cut(ws(|i| term(i, flavor))).parse(input)?;
-    let (input, _) = cut(ws(char(')'))).parse(input)?;
-
+    let (input, subject) = proposition_subject(input, flavor)?;
+    let (input, ()) = symbol(input, ',')?;
+    let (input, predicate) = predicate_term(input, flavor)?;
+    let (input, ()) = symbol(input, ',')?;
+    let (input, object) = term(input, flavor)?;
+    let (input, ()) = symbol(input, ')')?;
     Ok((
         input,
         PropositionMatcher::Tuple(PropositionTriple {
@@ -470,88 +394,62 @@ pub(crate) fn proposition_matcher(input: &str, flavor: Flavor) -> VResult<'_, Pr
 }
 
 /// `term = variable | parameter | literal | object_pattern | proposition_tuple`
-pub(crate) fn term(input: &str, flavor: Flavor) -> VResult<'_, Term> {
-    alt((
-        map(variable, Term::Variable),
-        map(parameter, Term::Param),
-        map(literal, Term::Literal),
-        map(|i| object_matcher(i, flavor), Term::Match),
-        map(
-            |i| proposition_matcher(i, flavor),
-            |matcher| Term::Proposition(Box::new(matcher)),
+pub(crate) fn term(input: &str, flavor: Flavor) -> Parsed<'_, Term> {
+    match first(input) {
+        b'?' => map(variable(input), Term::Variable),
+        b':' => map(parameter(input), Term::Param),
+        b'{' => map(object_matcher(input, flavor), Term::Match),
+        b'(' => map(proposition_matcher(input, flavor), |matcher| {
+            Term::Proposition(Box::new(matcher))
+        }),
+        _ => map(
+            literal(
+                input,
+                "a term: a ?variable, a :parameter, a literal, an {object pattern} or a (subject, \
+             predicate, object) tuple",
+            ),
+            Term::Literal,
         ),
-    ))
-    .parse(input)
+    }
 }
 
 /// A Proposition subject is always an Element reference, never a Literal.
-pub(crate) fn proposition_subject(input: &str, flavor: Flavor) -> VResult<'_, Term> {
-    let (rest, subject) = term(input, flavor)?;
-    if matches!(subject, Term::Literal(_)) {
-        return fail(
+pub(crate) fn proposition_subject(input: &str, flavor: Flavor) -> Parsed<'_, Term> {
+    match term(input, flavor)? {
+        (_, Term::Literal(_)) => fail(
             input,
             "a Proposition subject that is a local Element reference, never a Literal",
-        );
-    }
-    Ok((rest, subject))
-}
-
-/// `object_pattern = "{" [ pattern_member { "," pattern_member } ] "}"`
-pub(crate) fn object_matcher(input: &str, flavor: Flavor) -> VResult<'_, ObjectMatcher> {
-    let (rest, entries) = delimited(
-        ws(char('{')),
-        terminated(
-            separated_list0(
-                ws(char(',')),
-                separated_pair(
-                    ws(spanned(field_name)),
-                    cut(ws(char(':'))),
-                    cut(ws(|i| match_value(i, flavor))),
-                ),
-            ),
-            opt(ws(char(','))),
         ),
-        ws(char('}')),
-    )
-    .parse(input)?;
-
-    let mut matcher = ObjectMatcher::new();
-    for ((position, key), value) in entries {
-        if matcher.insert(key, value).is_some() {
-            return fail(
-                position,
-                "a match field that is not already set in this block",
-            );
-        }
+        subject => Ok(subject),
     }
-    Ok((rest, matcher))
 }
 
 /// `pattern_value = variable | parameter | literal | array_pattern | object_pattern | proposition_tuple`
-fn match_value(input: &str, flavor: Flavor) -> VResult<'_, MatchValue> {
-    alt((
-        map(variable, MatchValue::Variable),
-        map(parameter, MatchValue::Param),
-        map(literal, MatchValue::Literal),
-        map(
-            delimited(
-                ws(char('[')),
-                terminated(
-                    separated_list0(ws(char(',')), ws(|i| match_value(i, flavor))),
-                    opt(ws(char(','))),
-                ),
-                ws(char(']')),
-            ),
+fn match_value(input: &str, flavor: Flavor) -> Parsed<'_, MatchValue> {
+    match first(input) {
+        b'?' => map(variable(input), MatchValue::Variable),
+        b':' => map(parameter(input), MatchValue::Param),
+        b'[' => map(
+            list(input, ('[', ']'), TrailingComma::Allowed, |i| {
+                match_value(i, flavor)
+            }),
             MatchValue::Array,
         ),
-        map(|i| object_matcher(i, flavor), MatchValue::Match),
-        map(|i| proposition_matcher(i, flavor), MatchValue::Proposition),
-    ))
-    .parse(input)
+        b'{' => map(object_matcher(input, flavor), MatchValue::Match),
+        b'(' => map(proposition_matcher(input, flavor), MatchValue::Proposition),
+        _ => map(
+            literal(
+                input,
+                "a pattern value: a ?variable, a :parameter, a literal, an [array], an {object \
+             pattern} or a (subject, predicate, object) tuple",
+            ),
+            MatchValue::Literal,
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Data values, assignments and update expressions
+// Data values and update expressions
 // ---------------------------------------------------------------------------
 
 /// `data_value` — anything that may still carry unbound parameters.
@@ -559,248 +457,133 @@ fn match_value(input: &str, flavor: Flavor) -> VResult<'_, MatchValue> {
 /// A bare `?x` is a **handle** here: in a value position a variable names an
 /// element the plan created. `?x.field` is a read of that element's own field,
 /// which is a different thing and keeps its path.
-pub(crate) fn bound_value(input: &str) -> VResult<'_, BoundValue> {
-    alt((
-        map(parameter, BoundValue::Param),
-        map(dot_path_var, |path| {
+pub(crate) fn bound_value(input: &str) -> Parsed<'_, BoundValue> {
+    match first(input) {
+        b':' => map(parameter(input), BoundValue::Param),
+        b'?' => map(dot_path_var(input), |path| {
             if path.path.is_empty() {
                 BoundValue::Handle(path.var)
             } else {
                 BoundValue::Variable(path)
             }
         }),
-        map(literal, BoundValue::Value),
-        bound_array,
-        bound_object_value,
-    ))
-    .parse(input)
-}
-
-fn bound_array(input: &str) -> VResult<'_, BoundValue> {
-    let (rest, items) = delimited(
-        ws(char('[')),
-        terminated(
-            separated_list0(ws(char(',')), ws(bound_value)),
-            opt(ws(char(','))),
+        b'[' => map(
+            list(input, ('[', ']'), TrailingComma::Allowed, bound_value),
+            collapse_array,
         ),
-        ws(char(']')),
-    )
-    .parse(input)?;
-    Ok((rest, collapse_array(items)))
-}
-
-fn bound_object_value(input: &str) -> VResult<'_, BoundValue> {
-    let (rest, entries) = bound_entries(input)?;
-    Ok((rest, collapse_object(entries)))
-}
-
-fn bound_entries(input: &str) -> VResult<'_, Vec<(String, BoundValue)>> {
-    let (rest, entries) = delimited(
-        ws(char('{')),
-        terminated(
-            separated_list0(
-                ws(char(',')),
-                separated_pair(
-                    ws(spanned(field_name)),
-                    cut(ws(char(':'))),
-                    cut(ws(bound_value)),
-                ),
+        b'{' => map(members(input, false, bound_value), collapse_object),
+        _ => map(
+            literal(
+                input,
+                "a value: a literal, a :parameter, a ?handle, an [array] or an {object}",
             ),
-            opt(ws(char(','))),
+            BoundValue::Value,
         ),
-        ws(char('}')),
-    )
-    .parse(input)?;
-
-    if let Some((index, _)) = key_fault(entries.iter().map(|((_, key), _)| key.as_str()), false) {
-        return fail(
-            entries[index].0.0,
-            "a key that is not already set in this object",
-        );
     }
-    Ok((
-        rest,
-        entries
-            .into_iter()
-            .map(|((_, key), value)| (key, value))
-            .collect(),
-    ))
 }
 
-/// `object_literal` in a position that wants a keyed block, e.g. `WITH {...}`.
-pub(crate) fn bound_object(input: &str) -> VResult<'_, BoundObject> {
-    let (rest, entries) = bound_entries(input)?;
-    Ok((rest, entries.into_iter().collect()))
+fn into_literal(value: BoundValue) -> Option<KipValue> {
+    match value {
+        BoundValue::Value(value) => Some(value),
+        _ => None,
+    }
 }
 
 /// Collapses a fully literal array so an engine with nothing to bind never
 /// walks a binding tree.
 fn collapse_array(items: Vec<BoundValue>) -> BoundValue {
-    if items.iter().all(|v| matches!(v, BoundValue::Value(_))) {
-        BoundValue::Value(KipValue::Array(
-            items
-                .into_iter()
-                .map(|v| match v {
-                    BoundValue::Value(value) => value,
-                    _ => unreachable!("checked above"),
-                })
-                .collect(),
-        ))
-    } else {
-        BoundValue::Array(items)
+    if items.iter().any(|v| !matches!(v, BoundValue::Value(_))) {
+        return BoundValue::Array(items);
     }
+    let literals = items.into_iter().filter_map(into_literal);
+    BoundValue::Value(KipValue::Array(literals.collect()))
 }
 
 fn collapse_object(entries: Vec<(String, BoundValue)>) -> BoundValue {
     if entries
         .iter()
-        .all(|(_, v)| matches!(v, BoundValue::Value(_)))
+        .any(|(_, v)| !matches!(v, BoundValue::Value(_)))
     {
-        BoundValue::Value(KipValue::Object(
-            entries
-                .into_iter()
-                .map(|(k, v)| match v {
-                    BoundValue::Value(value) => (k, value),
-                    _ => unreachable!("checked above"),
-                })
-                .collect(),
-        ))
-    } else {
-        BoundValue::Object(entries)
+        return BoundValue::Object(entries);
     }
+    let literals = entries
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, into_literal(value)?)));
+    BoundValue::Value(KipValue::Object(literals.collect()))
 }
 
 /// `mutation_value` — a `data_value`, or a deterministic update expression.
-pub(crate) fn mutation_value(input: &str) -> VResult<'_, MutationValue> {
-    alt((
-        map(update_function_call, MutationValue::Expr),
-        map(bound_value, MutationValue::from),
-    ))
-    .parse(input)
+pub(crate) fn mutation_value(input: &str) -> Parsed<'_, MutationValue> {
+    if call(input).is_some() {
+        return map(update_function_call(input), MutationValue::Expr);
+    }
+    map(bound_value(input), MutationValue::from)
 }
 
 /// A call to one of the registered update functions (Spec §59).
-fn update_function_call(input: &str) -> VResult<'_, UpdateExpr> {
+fn update_function_call(input: &str) -> Parsed<'_, UpdateExpr> {
     const UPDATE_FUNCTIONS: &[(&str, UpdateFunction)] = &[
         ("ADD", UpdateFunction::Add),
         ("MUL", UpdateFunction::Mul),
         ("CLAMP", UpdateFunction::Clamp),
         ("COALESCE", UpdateFunction::Coalesce),
     ];
-    let (rest, name) = terminated(identifier, peek(ws(char('(')))).parse(input)?;
-    let Some(func) = named(UPDATE_FUNCTIONS, name) else {
+    let Some((rest, func)) =
+        call(input).and_then(|(rest, name)| Some((rest, named(UPDATE_FUNCTIONS, name)?)))
+    else {
         return fail(
             input,
             "a registered update function: ADD, MUL, CLAMP or COALESCE",
         );
     };
-    let (rest, args) = cut(parenthesized(terminated(
-        separated_list0(ws(char(',')), ws(update_expr)),
-        opt(ws(char(','))),
-    )))
-    .parse(rest)?;
-
+    let (rest, args) = list(rest, ('(', ')'), TrailingComma::Allowed, update_expr)?;
     if args.len() != func.arity() {
-        return fail(input, "an update function called with its declared arity");
+        return fail(
+            input,
+            "an update function called with its declared arity: two arguments, or three for CLAMP",
+        );
     }
     Ok((rest, UpdateExpr::Function { func, args }))
 }
 
 /// An update expression may read only the element being updated; which element
 /// that is depends on the statement, so the check happens once the whole
-/// `UPDATE` is known (see `kml::validate`).
-pub(crate) fn update_expr(input: &str) -> VResult<'_, UpdateExpr> {
-    alt((
-        update_function_call,
-        map(parameter, UpdateExpr::Param),
-        map(negative_number, UpdateExpr::Number),
-        map(dot_path_var, UpdateExpr::Variable),
-    ))
-    .parse(input)
+/// `UPDATE` is known (see `kml::guard_update`).
+fn update_expr(input: &str) -> Parsed<'_, UpdateExpr> {
+    match first(input) {
+        b':' => map(parameter(input), UpdateExpr::Param),
+        b'?' => map(dot_path_var(input), UpdateExpr::Variable),
+        b'-' | b'0'..=b'9' => map(signed_number(input), UpdateExpr::Number),
+        _ if call(input).is_some() => update_function_call(input),
+        _ => fail(
+            input,
+            "a number, a :parameter, a field of the target such as ?x.attributes.n, or an update \
+             function call",
+        ),
+    }
+}
+
+/// Whether a `-` stands on its own instead of starting a number.
+fn is_unary_minus(input: &str) -> bool {
+    matches!(input.as_bytes(), [b'-', next, ..] if !next.is_ascii_digit()) || input == "-"
 }
 
 /// A number, with the unary-minus spelling folded into the literal.
-fn negative_number(input: &str) -> VResult<'_, Number> {
-    alt((parse_number, preceded(ws(char('-')), cut(negated_number)))).parse(input)
-}
-
-/// `parse_number` has already refused every integer outside ±(2^53 − 1)
-/// and every non-finite value, so both kinds of number negate exactly.
-fn negated_number(input: &str) -> VResult<'_, Number> {
-    let (rest, number) = parse_number(input)?;
-    let negated = match number.as_i64() {
-        Some(n) => Number::from(-n),
-        None => match number.as_f64().and_then(|f| Number::from_f64(-f)) {
-            Some(n) => n,
-            None => return fail(input, "a finite number"),
-        },
+fn signed_number(input: &str) -> Parsed<'_, Number> {
+    if !is_unary_minus(input) {
+        return number(input);
+    }
+    let (rest, operand) = number(trivia(&input[1..]))?;
+    // `number` admits only finite values and whole ones within ±(2^53 − 1),
+    // so both kinds negate exactly.
+    let negated = match operand.as_i64() {
+        Some(n) => Some(Number::from(-n)),
+        None => operand.as_f64().and_then(|f| Number::from_f64(-f)),
     };
-    Ok((rest, negated))
-}
-
-/// `assignment_object = "{" [ assignment_member { "," assignment_member } ] "}"`
-///
-/// Rejects duplicate keys and engine-owned field names wherever assignments
-/// appear, not only inside `UPDATE`.
-pub(crate) fn assignments(input: &str) -> VResult<'_, Assignments> {
-    let (rest, entries) = delimited(
-        ws(char('{')),
-        terminated(
-            separated_list0(
-                ws(char(',')),
-                separated_pair(
-                    ws(spanned(field_name)),
-                    cut(ws(char(':'))),
-                    cut(ws(mutation_value)),
-                ),
-            ),
-            opt(ws(char(','))),
-        ),
-        ws(char('}')),
-    )
-    .parse(input)?;
-
-    if let Some((index, fault)) = key_fault(entries.iter().map(|((_, key), _)| key.as_str()), true)
-    {
-        return fail(
-            entries[index].0.0,
-            match fault {
-                KeyFault::Protected => PROTECTED_FIELD_MESSAGE,
-                KeyFault::Duplicate => "a field that is not already assigned in this block",
-            },
-        );
+    match negated {
+        Some(negated) => Ok((rest, negated)),
+        None => fail(input, "a finite number"),
     }
-    Ok((
-        rest,
-        entries
-            .into_iter()
-            .map(|((_, key), value)| (key, value))
-            .collect(),
-    ))
-}
-
-/// `unset_field_set = "{" [ unset_field { "," unset_field } ] "}"`
-pub(crate) fn unset_field_set(input: &str) -> VResult<'_, Vec<String>> {
-    let (rest, entries) = delimited(
-        ws(char('{')),
-        terminated(
-            separated_list0(ws(char(',')), ws(spanned(field_name))),
-            opt(ws(char(','))),
-        ),
-        ws(char('}')),
-    )
-    .parse(input)?;
-
-    if let Some((index, fault)) = key_fault(entries.iter().map(|(_, key)| key.as_str()), true) {
-        return fail(
-            entries[index].0,
-            match fault {
-                KeyFault::Protected => PROTECTED_FIELD_MESSAGE,
-                KeyFault::Duplicate => "a field that is not already listed in this block",
-            },
-        );
-    }
-    Ok((rest, entries.into_iter().map(|(_, key)| key).collect()))
 }
 
 // ---------------------------------------------------------------------------
@@ -820,93 +603,94 @@ const FILTER_TOO_DEEP: &str = "a filter expression within the nesting budget: `!
 /// and, for the iterative `&&`/`||` chains, the recursive `Drop` of the tree
 /// they build — exhausts the stack, which aborts the process rather than
 /// failing the one request.
-pub(crate) fn filter_expression(input: &str) -> VResult<'_, FilterExpression> {
-    filter_or(input, 0)
+pub(crate) fn filter_expression(input: &str) -> Parsed<'_, FilterExpression> {
+    filter_chain(input, 0, LogicalOperator::Or)
 }
 
-fn filter_or(input: &str, depth: usize) -> VResult<'_, FilterExpression> {
-    let (mut rest, mut left) = filter_and(input, depth)?;
+/// `||` over `&&` over single conditions, each chain leaning left.
+fn filter_chain(
+    input: &str,
+    depth: usize,
+    operator: LogicalOperator,
+) -> Parsed<'_, FilterExpression> {
+    let symbol = match operator {
+        LogicalOperator::Or => "||",
+        LogicalOperator::And => "&&",
+    };
+    let operand = |input| match operator {
+        LogicalOperator::Or => filter_chain(input, depth, LogicalOperator::And),
+        LogicalOperator::And => filter_unary(input, depth),
+    };
+    let (mut rest, mut left) = operand(input)?;
     let mut terms = depth;
-    loop {
-        match ws(tag("||")).parse(rest) {
-            Ok((next, _)) => {
-                terms += 1;
-                if terms > MAX_KIP_NESTING_DEPTH {
-                    return fail(next, FILTER_TOO_DEEP);
-                }
-                let (next, right) = cut(|i| filter_and(i, depth)).parse(next)?;
-                left = FilterExpression::Logical {
-                    left: Box::new(left),
-                    operator: crate::ast::LogicalOperator::Or,
-                    right: Box::new(right),
-                };
-                rest = next;
-            }
-            Err(_) => return Ok((rest, left)),
+    while let Some(next) = trivia(rest).strip_prefix(symbol) {
+        terms += 1;
+        if terms > MAX_KIP_NESTING_DEPTH {
+            return fail(next, FILTER_TOO_DEEP);
         }
+        let (next, right) = operand(trivia(next))?;
+        left = FilterExpression::Logical {
+            left: Box::new(left),
+            operator,
+            right: Box::new(right),
+        };
+        rest = next;
     }
+    Ok((rest, left))
 }
 
-fn filter_and(input: &str, depth: usize) -> VResult<'_, FilterExpression> {
-    let (mut rest, mut left) = filter_unary(input, depth)?;
-    let mut terms = depth;
-    loop {
-        match ws(tag("&&")).parse(rest) {
-            Ok((next, _)) => {
-                terms += 1;
-                if terms > MAX_KIP_NESTING_DEPTH {
-                    return fail(next, FILTER_TOO_DEEP);
-                }
-                let (next, right) = cut(|i| filter_unary(i, depth)).parse(next)?;
-                left = FilterExpression::Logical {
-                    left: Box::new(left),
-                    operator: crate::ast::LogicalOperator::And,
-                    right: Box::new(right),
-                };
-                rest = next;
-            }
-            Err(_) => return Ok((rest, left)),
-        }
-    }
-}
-
-fn filter_unary(input: &str, depth: usize) -> VResult<'_, FilterExpression> {
-    if let Ok((rest, _)) = ws(char::<&str, VerboseError<&str>>('!')).parse(input) {
-        // `!=` is one token; `!` here is negation, so refuse to split it.
-        if !rest.starts_with('=') {
-            if depth >= MAX_KIP_NESTING_DEPTH {
-                return fail(input, FILTER_TOO_DEEP);
-            }
-            let (rest, inner) = cut(|i| filter_unary(i, depth + 1)).parse(rest)?;
-            return Ok((rest, FilterExpression::Not(Box::new(inner))));
-        }
-    }
-    filter_primary(input, depth)
-}
-
-fn filter_primary(input: &str, depth: usize) -> VResult<'_, FilterExpression> {
+fn filter_unary(input: &str, depth: usize) -> Parsed<'_, FilterExpression> {
     if depth >= MAX_KIP_NESTING_DEPTH {
         return fail(input, FILTER_TOO_DEEP);
     }
-
-    // A parenthesized filter regroups; a parenthesized *operand* is handled by
-    // `filter_operand`, so try the grouping reading first and fall through.
-    if let Ok((rest, inner)) = parenthesized(|i| filter_or(i, depth + 1)).parse(input) {
-        return Ok((rest, inner));
+    if let Some(rest) = input.strip_prefix('!') {
+        return map(filter_unary(trivia(rest), depth + 1), |inner| {
+            FilterExpression::Not(Box::new(inner))
+        });
     }
-
-    if let Ok((rest, call)) = filter_function_call(input, depth) {
-        return Ok((rest, call));
+    if call(input).is_some() {
+        return filter_function_call(input, depth);
     }
+    if !input.starts_with('(') {
+        return filter_comparison(input, depth);
+    }
+    // The one place the next token does not decide: `(` regroups conditions or
+    // wraps one operand, and only what follows tells. Reading an operand again
+    // is linear, so nested groups stay cheap.
+    let group = || {
+        let (rest, ()) = symbol(input, '(')?;
+        let (rest, inner) = filter_chain(rest, depth + 1, LogicalOperator::Or)?;
+        let (rest, ()) = symbol(rest, ')')?;
+        Ok((rest, inner))
+    };
+    group().or_else(|err: SyntaxError<'_>| {
+        filter_comparison(input, depth).map_err(|other| err.or_further(other))
+    })
+}
 
+/// `operand comparison_operator operand`
+fn filter_comparison(input: &str, depth: usize) -> Parsed<'_, FilterExpression> {
+    // Longer spellings first: `<=` is not `<` and a stray `=`.
+    const OPERATORS: [(&str, ComparisonOperator); 6] = [
+        ("==", ComparisonOperator::Equal),
+        ("!=", ComparisonOperator::NotEqual),
+        ("<=", ComparisonOperator::LessEqual),
+        (">=", ComparisonOperator::GreaterEqual),
+        ("<", ComparisonOperator::LessThan),
+        (">", ComparisonOperator::GreaterThan),
+    ];
     let (rest, left) = filter_operand(input, depth)?;
-    let Ok((rest, operator)) = ws(comparison_operator).parse(rest) else {
+    let rest = trivia(rest);
+    let Some((rest, operator)) = OPERATORS
+        .iter()
+        .find_map(|(symbol, operator)| Some((rest.strip_prefix(symbol)?, *operator)))
+    else {
         return fail(
-            input,
-            "a comparison, a logical combination, a negation or a filter function call",
+            rest,
+            "a comparison: ==, !=, <, <=, > or >= after the first operand",
         );
     };
-    let (rest, right) = cut(ws(|i| filter_operand(i, depth))).parse(rest)?;
+    let (rest, right) = filter_operand(trivia(rest), depth)?;
     Ok((
         rest,
         FilterExpression::Comparison {
@@ -917,20 +701,7 @@ fn filter_primary(input: &str, depth: usize) -> VResult<'_, FilterExpression> {
     ))
 }
 
-fn comparison_operator(input: &str) -> VResult<'_, crate::ast::ComparisonOperator> {
-    use crate::ast::ComparisonOperator::*;
-    alt((
-        value(Equal, tag("==")),
-        value(NotEqual, tag("!=")),
-        value(LessEqual, tag("<=")),
-        value(GreaterEqual, tag(">=")),
-        value(LessThan, tag("<")),
-        value(GreaterThan, tag(">")),
-    ))
-    .parse(input)
-}
-
-fn filter_function_call(input: &str, depth: usize) -> VResult<'_, FilterExpression> {
+fn filter_function_call(input: &str, depth: usize) -> Parsed<'_, FilterExpression> {
     const FILTER_FUNCTIONS: &[(&str, FilterFunction)] = &[
         ("CONTAINS", FilterFunction::Contains),
         ("STARTS_WITH", FilterFunction::StartsWith),
@@ -944,58 +715,63 @@ fn filter_function_call(input: &str, depth: usize) -> VResult<'_, FilterExpressi
         ("IS_KIND", FilterFunction::IsKind),
         ("LITERAL_TYPE", FilterFunction::LiteralType),
     ];
-    let (rest, name) = terminated(identifier, peek(ws(char('(')))).parse(input)?;
-    let Some(func) = named(FILTER_FUNCTIONS, name) else {
-        return fail(input, "a registered KIP filter function");
+    let Some((rest, func)) =
+        call(input).and_then(|(rest, name)| Some((rest, named(FILTER_FUNCTIONS, name)?)))
+    else {
+        return fail(
+            input,
+            "a registered filter function: CONTAINS, STARTS_WITH, ENDS_WITH, REGEX, IN, IS_NULL, \
+             IS_NOT_NULL, IS_LITERAL, IS_ELEMENT, IS_KIND or LITERAL_TYPE",
+        );
     };
-    let (rest, args) = cut(parenthesized(terminated(
-        separated_list0(ws(char(',')), ws(|i| filter_operand(i, depth + 1))),
-        opt(ws(char(','))),
-    )))
-    .parse(rest)?;
-    Ok((rest, FilterExpression::Function { func, args }))
+    map(
+        list(rest, ('(', ')'), TrailingComma::Allowed, |i| {
+            filter_operand(i, depth + 1)
+        }),
+        |args| FilterExpression::Function { func, args },
+    )
 }
 
 /// One side of a comparison, or one argument of a filter function.
-fn filter_operand(input: &str, depth: usize) -> VResult<'_, FilterOperand> {
+fn filter_operand(input: &str, depth: usize) -> Parsed<'_, FilterOperand> {
     if depth >= MAX_KIP_NESTING_DEPTH {
         return fail(input, FILTER_TOO_DEEP);
     }
-    alt((
-        map(parameter, FilterOperand::Param),
-        map(dot_path_var, FilterOperand::Variable),
-        map(literal, FilterOperand::Literal),
-        |i| filter_list(i, depth),
-        map(
-            preceded(ws(char('-')), cut(|i| filter_operand(i, depth + 1))),
-            |operand| FilterOperand::Negate(Box::new(operand)),
+    match first(input) {
+        b':' => map(parameter(input), FilterOperand::Param),
+        b'?' => map(dot_path_var(input), FilterOperand::Variable),
+        // A trailing comma is legal in a JSON-value position but not here: a
+        // filter list is an operand list, and only the source says which was
+        // written.
+        b'[' => map(
+            list(input, ('[', ']'), TrailingComma::Refused, |i| {
+                filter_operand(i, depth + 1)
+            }),
+            FilterOperand::List,
         ),
-        map(bound_object_literal_only, FilterOperand::Literal),
-        parenthesized(|i| filter_operand(i, depth + 1)),
-    ))
-    .parse(input)
-}
-
-/// A bracketed operand list, e.g. the second argument of `IN`.
-///
-/// A trailing comma is legal in a JSON-value position but not here: a filter
-/// list is an operand list, and only the source says which was written.
-fn filter_list(input: &str, depth: usize) -> VResult<'_, FilterOperand> {
-    let (rest, items) = delimited(
-        ws(char('[')),
-        separated_list0(ws(char(',')), ws(|i| filter_operand(i, depth + 1))),
-        ws(char(']')),
-    )
-    .parse(input)?;
-    Ok((rest, FilterOperand::List(items)))
-}
-
-/// An object literal used as a filter operand, which must be wholly literal.
-fn bound_object_literal_only(input: &str) -> VResult<'_, KipValue> {
-    let (rest, object) = bound_object_value(input)?;
-    match object {
-        BoundValue::Value(value) => Ok((rest, value)),
-        _ => fail(input, "a filter operand with no unbound parameters"),
+        b'{' => match bound_value(input)? {
+            (rest, BoundValue::Value(value)) => Ok((rest, FilterOperand::Literal(value))),
+            _ => fail(input, "a filter operand with no unbound parameters"),
+        },
+        b'(' => {
+            let (rest, ()) = symbol(input, '(')?;
+            let (rest, operand) = filter_operand(rest, depth + 1)?;
+            let (rest, ()) = symbol(rest, ')')?;
+            Ok((rest, operand))
+        }
+        b'-' if is_unary_minus(input) => {
+            map(filter_operand(trivia(&input[1..]), depth + 1), |operand| {
+                FilterOperand::Negate(Box::new(operand))
+            })
+        }
+        _ => map(
+            literal(
+                input,
+                "a filter operand: a ?variable or one of its fields, a :parameter, a literal or a \
+             [list]",
+            ),
+            FilterOperand::Literal,
+        ),
     }
 }
 
@@ -1004,112 +780,83 @@ fn bound_object_literal_only(input: &str) -> VResult<'_, KipValue> {
 // ---------------------------------------------------------------------------
 
 /// `where_block = "{" { where_clause } "}"`
-pub(crate) fn where_block(input: &str, flavor: Flavor) -> VResult<'_, Vec<WhereClause>> {
-    braced(many0(ws(|i| where_clause(i, flavor)))).parse(input)
+pub(crate) fn where_block(input: &str, flavor: Flavor) -> Parsed<'_, Vec<WhereClause>> {
+    block(input, |i| where_clause(i, flavor))
 }
 
-fn where_clause(input: &str, flavor: Flavor) -> VResult<'_, WhereClause> {
-    alt((
-        // Keyword-led clauses first: they are unambiguous and give the best
-        // errors when the body is wrong.
-        preceded(
-            ws(word("FILTER")),
-            cut(map(parenthesized(filter_expression), |expression| {
-                WhereClause::Filter { expression }
-            })),
-        ),
-        preceded(
-            ws(word("NOT")),
-            cut(map(|i| where_block(i, flavor), WhereClause::Not)),
-        ),
-        preceded(
-            ws(word("OPTIONAL")),
-            cut(map(|i| where_block(i, flavor), WhereClause::Optional)),
-        ),
-        preceded(
-            ws(word("UNION")),
-            cut(map(|i| where_block(i, flavor), WhereClause::Union)),
-        ),
-        |i| variable_led_clause(i, flavor),
-        // No variable: `PROPOSITION (...)`, `STRUCTURAL (...)`, or a bare tuple.
-        preceded(
-            ws(word("PROPOSITION")),
-            cut(map(
-                |i| proposition_matcher(i, flavor),
-                |matcher| WhereClause::Proposition {
-                    variable: None,
-                    matcher,
-                },
-            )),
-        ),
-        preceded(
-            ws(word("STRUCTURAL")),
-            cut(map(
-                |i| structural_tuple(i, flavor),
-                |(subject, field, object)| WhereClause::Structural {
-                    variable: None,
-                    subject,
-                    field,
-                    object,
-                },
-            )),
-        ),
-        map(
-            |i| proposition_matcher(i, flavor),
-            |matcher| WhereClause::Proposition {
-                variable: None,
-                matcher,
-            },
-        ),
-    ))
-    .parse(input)
+fn where_clause(input: &str, flavor: Flavor) -> Parsed<'_, WhereClause> {
+    type Nested = fn(Vec<WhereClause>) -> WhereClause;
+    const NESTED: &[(&[&str], Nested)] = &[
+        (&["NOT"], WhereClause::Not),
+        (&["OPTIONAL"], WhereClause::Optional),
+        (&["UNION"], WhereClause::Union),
+    ];
+    match first(input) {
+        b'?' => {
+            let (rest, name) = variable(input)?;
+            return bound_clause(trivia(rest), name, flavor);
+        }
+        b'(' => return proposition_clause(input, None, flavor),
+        _ => {}
+    }
+    if let Some((rest, build)) = eat_one_of(input, NESTED) {
+        return map(where_block(rest, flavor), build);
+    }
+    if let Some(rest) = eat(input, &["FILTER"]) {
+        return filter_clause(rest);
+    }
+    if let Some(rest) = eat(input, &["PROPOSITION"]) {
+        return proposition_clause(rest, None, flavor);
+    }
+    if let Some(rest) = eat(input, &["STRUCTURAL"]) {
+        return structural_clause(rest, None, flavor);
+    }
+    fail(
+        input,
+        "a pattern — ?x {...}, ?x KIND {...} or (subject, \"predicate\", object) — or FILTER, \
+         NOT, OPTIONAL, UNION, PROPOSITION, STRUCTURAL, or `}`",
+    )
 }
 
-fn variable_led_clause(input: &str, flavor: Flavor) -> VResult<'_, WhereClause> {
-    let (rest, var) = ws(variable).parse(input)?;
-
-    // `?v CONCEPT {...}`, `?v ASSERTION {...}`, `?v EVIDENCE {...}` and
-    // `?v ACTIVITY {...}`: one keyword, one object matcher, one clause kind.
-    // `?v {...}` with no keyword is a Concept pattern too (Spec §43.1) — the
-    // keyword is optional exactly there — and that form is read last.
+/// What follows the `?v` a pattern binds.
+///
+/// `?v {...}` with no keyword is a Concept pattern too (Spec §43.1): the
+/// keyword is optional exactly there.
+fn bound_clause(input: &str, variable: String, flavor: Flavor) -> Parsed<'_, WhereClause> {
     type Keyed = fn(String, ObjectMatcher) -> WhereClause;
-    const KEYED: [(&str, Keyed); 4] = [
-        ("CONCEPT", |variable, matcher| WhereClause::Concept {
+    const CONCEPT: Keyed = |variable, matcher| WhereClause::Concept { variable, matcher };
+    const KEYED: &[(&[&str], Keyed)] = &[
+        (&["CONCEPT"], CONCEPT),
+        (&["ASSERTION"], |variable, matcher| WhereClause::Assertion {
             variable,
             matcher,
         }),
-        ("ASSERTION", |variable, matcher| WhereClause::Assertion {
+        (&["EVIDENCE"], |variable, matcher| WhereClause::Evidence {
             variable,
             matcher,
         }),
-        ("EVIDENCE", |variable, matcher| WhereClause::Evidence {
-            variable,
-            matcher,
-        }),
-        ("ACTIVITY", |variable, matcher| WhereClause::Activity {
+        (&["ACTIVITY"], |variable, matcher| WhereClause::Activity {
             variable,
             matcher,
         }),
     ];
-    for (keyword, build) in KEYED {
-        if let Ok((rest, _)) = ws(word(keyword)).parse(rest) {
-            let (rest, matcher) = cut(ws(|i| object_matcher(i, flavor))).parse(rest)?;
-            return Ok((rest, build(var, matcher)));
-        }
+    let keyed = match first(input) {
+        b'{' => Some((input, CONCEPT)),
+        b'(' => return proposition_clause(input, Some(variable), flavor),
+        _ => eat_one_of(input, KEYED),
+    };
+    if let Some((rest, build)) = keyed {
+        return map(object_matcher(rest, flavor), |matcher| {
+            build(variable, matcher)
+        });
     }
-    if let Ok((rest, _)) = ws(word("STRUCTURAL")).parse(rest) {
-        let (rest, (subject, field, object)) = cut(|i| structural_tuple(i, flavor)).parse(rest)?;
-        return Ok((
-            rest,
-            WhereClause::Structural {
-                variable: Some(var),
-                subject,
-                field,
-                object,
-            },
-        ));
+    if let Some(rest) = eat(input, &["PROPOSITION"]) {
+        return proposition_clause(rest, Some(variable), flavor);
     }
-    if let Ok((rest, _)) = ws(word("SEARCH")).parse(rest) {
+    if let Some(rest) = eat(input, &["STRUCTURAL"]) {
+        return structural_clause(rest, Some(variable), flavor);
+    }
+    if let Some(rest) = eat(input, &["SEARCH"]) {
         if flavor != Flavor::Kql {
             return fail(
                 input,
@@ -1117,10 +864,9 @@ fn variable_led_clause(input: &str, flavor: Flavor) -> VResult<'_, WhereClause> 
                  export targets",
             );
         }
-        let (rest, pattern) = cut(|i| search_pattern(i, var.clone())).parse(rest)?;
-        return Ok((rest, WhereClause::Search(pattern)));
+        return map(search_pattern(rest, variable), WhereClause::Search);
     }
-    if let Ok((rest, _)) = ws(word("BELIEF")).parse(rest) {
+    if let Some(rest) = eat(input, &["BELIEF"]) {
         if flavor != Flavor::Kql {
             return fail(
                 input,
@@ -1128,76 +874,72 @@ fn variable_led_clause(input: &str, flavor: Flavor) -> VResult<'_, WhereClause> 
                  target or an export selector",
             );
         }
-        if let Ok((rest, _)) = ws(word("SLOT")).parse(rest) {
-            let (rest, (subject, predicate)) = cut(parenthesized(separated_pair(
-                ws(|i| proposition_subject(i, flavor)),
-                ws(char(',')),
-                ws(pred_atom),
-            )))
-            .parse(rest)?;
-            return Ok((
-                rest,
-                WhereClause::BeliefSlot {
-                    variable: var,
-                    subject,
-                    predicate,
-                },
-            ));
-        }
-        let (rest, target) = cut(|i| belief_target(i, flavor)).parse(rest)?;
-        return Ok((
-            rest,
-            WhereClause::Belief {
-                variable: var,
-                target,
-            },
-        ));
+        return belief_clause(rest, variable, flavor);
     }
-    if let Ok((rest, _)) = ws(word("PROPOSITION")).parse(rest) {
-        let (rest, matcher) = cut(ws(|i| proposition_matcher(i, flavor))).parse(rest)?;
-        return Ok((
-            rest,
-            WhereClause::Proposition {
-                variable: Some(var),
-                matcher,
-            },
-        ));
-    }
+    fail(
+        input,
+        "what the variable binds: {...}, (subject, \"predicate\", object), or CONCEPT, \
+         ASSERTION, EVIDENCE, ACTIVITY, PROPOSITION, STRUCTURAL, SEARCH or BELIEF",
+    )
+}
 
-    // No kind keyword: the bracket decides, and once it has decided the body is
-    // committed — backtracking here would report "expected (" for a malformed
-    // Concept block, which points at the wrong mistake.
-    let (rest, _) = skip_ws_and_comments(rest)?;
-    if rest.starts_with('{') {
-        let (rest, matcher) = cut(ws(|i| object_matcher(i, flavor))).parse(rest)?;
-        return Ok((
-            rest,
-            WhereClause::Concept {
-                variable: var,
-                matcher,
-            },
-        ));
-    }
-    let (rest, matcher) = ws(|i| proposition_matcher(i, flavor)).parse(rest)?;
+fn filter_clause(input: &str) -> Parsed<'_, WhereClause> {
+    let (rest, ()) = symbol(input, '(')?;
+    let (rest, expression) = filter_expression(rest)?;
+    let (rest, ()) = symbol(rest, ')')?;
+    Ok((rest, WhereClause::Filter { expression }))
+}
+
+fn proposition_clause(
+    input: &str,
+    variable: Option<String>,
+    flavor: Flavor,
+) -> Parsed<'_, WhereClause> {
+    map(proposition_matcher(input, flavor), |matcher| {
+        WhereClause::Proposition { variable, matcher }
+    })
+}
+
+/// `STRUCTURAL (source, "field", target)`, after the keyword.
+fn structural_clause(
+    input: &str,
+    variable: Option<String>,
+    flavor: Flavor,
+) -> Parsed<'_, WhereClause> {
+    let (rest, ()) = symbol(input, '(')?;
+    let (rest, subject) = term(rest, flavor)?;
+    let (rest, ()) = symbol(rest, ',')?;
+    let (rest, field) = symbol_ref(rest)?;
+    let (rest, ()) = symbol(rest, ',')?;
+    let (rest, object) = term(rest, flavor)?;
+    let (rest, ()) = symbol(rest, ')')?;
     Ok((
         rest,
-        WhereClause::Proposition {
-            variable: Some(var),
-            matcher,
+        WhereClause::Structural {
+            variable,
+            subject,
+            field,
+            object,
         },
     ))
 }
 
 /// The kind word after `SEARCH`, shared by the META statement and the pattern.
-pub(crate) fn search_target(input: &str) -> VResult<'_, SearchTarget> {
-    ws(alt((
-        value(SearchTarget::Concept, word("CONCEPT")),
-        value(SearchTarget::Proposition, word("PROPOSITION")),
-        value(SearchTarget::Assertion, word("ASSERTION")),
-        value(SearchTarget::Evidence, word("EVIDENCE")),
-        value(SearchTarget::Activity, word("ACTIVITY")),
-    )))
-    .parse(input)
+pub(crate) fn search_target(input: &str) -> Parsed<'_, SearchTarget> {
+    const TARGETS: &[(&[&str], SearchTarget)] = &[
+        (&["CONCEPT"], SearchTarget::Concept),
+        (&["PROPOSITION"], SearchTarget::Proposition),
+        (&["ASSERTION"], SearchTarget::Assertion),
+        (&["EVIDENCE"], SearchTarget::Evidence),
+        (&["ACTIVITY"], SearchTarget::Activity),
+    ];
+    match eat_one_of(input, TARGETS) {
+        Some(target) => Ok(target),
+        None => fail(
+            input,
+            "what to search: CONCEPT, PROPOSITION, ASSERTION, EVIDENCE or ACTIVITY",
+        ),
+    }
 }
 
 /// `WITH TYPE`, `WITH PREDICATE`, `MODE`, `THRESHOLD`, in grammar order.
@@ -1209,28 +951,28 @@ pub(crate) type SearchModifiers = (
 );
 
 /// The optional modifiers shared by the META `SEARCH` and the Search Pattern.
-pub(crate) fn search_modifiers(input: &str) -> VResult<'_, SearchModifiers> {
-    let (input, with_type) = opt_after(&["WITH", "TYPE"], ws(scalar)).parse(input)?;
-    let (input, with_predicate) = opt_after(&["WITH", "PREDICATE"], ws(scalar)).parse(input)?;
-    let (input, mode) = opt_after(&["MODE"], ws(scalar)).parse(input)?;
-    let (input, threshold) = opt_after(&["THRESHOLD"], ws(scalar)).parse(input)?;
+pub(crate) fn search_modifiers(input: &str) -> Parsed<'_, SearchModifiers> {
+    let (input, with_type) = opt_after(input, &["WITH", "TYPE"], scalar)?;
+    let (input, with_predicate) = opt_after(input, &["WITH", "PREDICATE"], scalar)?;
+    let (input, mode) = opt_after(input, &["MODE"], scalar)?;
+    let (input, threshold) = opt_after(input, &["THRESHOLD"], scalar)?;
     Ok((input, (with_type, with_predicate, mode, threshold)))
 }
 
 /// `?x SEARCH <KIND> <term> [modifiers] LIMIT <k>` after the `SEARCH` word
 /// (Spec §43.8). The LIMIT bounds the candidate set and is required; the
 /// pattern takes no CURSOR and no AS OF, which belong to the enclosing FIND.
-fn search_pattern(input: &str, variable: String) -> VResult<'_, SearchPattern> {
+fn search_pattern(input: &str, variable: String) -> Parsed<'_, SearchPattern> {
     let (input, target) = search_target(input)?;
-    let (input, term) = ws(scalar).parse(input)?;
+    let (input, term) = scalar(input)?;
     let (input, (with_type, with_predicate, mode, threshold)) = search_modifiers(input)?;
-    let Ok((input, _)) = ws(word("LIMIT")).parse(input) else {
+    let Some(input) = eat(input, &["LIMIT"]) else {
         return fail(
-            input,
+            trivia(input),
             "LIMIT: a Search Pattern requires LIMIT, which bounds the candidate set",
         );
     };
-    let (input, limit) = ws(scalar).parse(input)?;
+    let (input, limit) = scalar(input)?;
     Ok((
         input,
         SearchPattern {
@@ -1246,51 +988,53 @@ fn search_pattern(input: &str, variable: String) -> VResult<'_, SearchPattern> {
     ))
 }
 
-fn structural_tuple(input: &str, flavor: Flavor) -> VResult<'_, (Term, SymbolRef, Term)> {
-    parenthesized((
-        ws(|i| term(i, flavor)),
-        preceded(ws(char(',')), ws(symbol_ref)),
-        preceded(ws(char(',')), ws(|i| term(i, flavor))),
+/// `BELIEF <target>` or `BELIEF SLOT (subject, predicate)`, after `BELIEF`.
+fn belief_clause(input: &str, variable: String, flavor: Flavor) -> Parsed<'_, WhereClause> {
+    let Some(input) = eat(input, &["SLOT"]) else {
+        return map(belief_target(input, flavor), |target| WhereClause::Belief {
+            variable,
+            target,
+        });
+    };
+    let (rest, ()) = symbol(input, '(')?;
+    let (rest, subject) = proposition_subject(rest, flavor)?;
+    let (rest, ()) = symbol(rest, ',')?;
+    let (rest, predicate) = pred_atom(rest)?;
+    let (rest, ()) = symbol(rest, ')')?;
+    Ok((
+        rest,
+        WhereClause::BeliefSlot {
+            variable,
+            subject,
+            predicate,
+        },
     ))
-    .parse(input)
 }
 
 /// The operand of a `BELIEF`, which is the Proposition expression slot.
-fn belief_target(input: &str, flavor: Flavor) -> VResult<'_, crate::ast::BeliefTarget> {
-    use crate::ast::BeliefTarget;
-
-    let (rest, _) = ws(char('(')).parse(input)?;
-
-    if let Ok((rest, _)) = id_key(rest) {
-        let (rest, id) = cut(ws(scalar)).parse(rest)?;
-        let (rest, _) = cut(ws(char(')'))).parse(rest)?;
-        return Ok((rest, BeliefTarget::Id(id)));
-    }
-
+fn belief_target(input: &str, flavor: Flavor) -> Parsed<'_, BeliefTarget> {
     // `BELIEF (?p)` names an already-bound Proposition; the closing paren is
     // what tells it apart from a tuple whose subject happens to be a variable.
-    if let Ok((rest, var)) = terminated(ws(variable), peek(ws(char(')')))).parse(rest) {
-        let (rest, _) = cut(ws(char(')'))).parse(rest)?;
-        return Ok((rest, BeliefTarget::Proposition(var)));
+    let (inner, ()) = symbol(input, '(')?;
+    if inner.starts_with('?') {
+        let (rest, name) = variable(inner)?;
+        if let Some(rest) = trivia(rest).strip_prefix(')') {
+            return Ok((rest, BeliefTarget::Proposition(name)));
+        }
     }
-
-    let (rest, subject) = cut(ws(|i| proposition_subject(i, flavor))).parse(rest)?;
-    let (rest, _) = cut(ws(char(','))).parse(rest)?;
-    // Projection must not propagate belief along a path (Spec §45), so the
-    // predicate here is always exact, even inside KQL.
-    let (rest, predicate) = cut(ws(pred_atom)).parse(rest)?;
-    let (rest, _) = cut(ws(char(','))).parse(rest)?;
-    let (rest, object) = cut(ws(|i| term(i, flavor))).parse(rest)?;
-    let (rest, _) = cut(ws(char(')'))).parse(rest)?;
-
-    Ok((
-        rest,
-        BeliefTarget::Tuple(PropositionTriple {
-            subject,
-            predicate: PredTerm::Atom(predicate),
-            object,
-        }),
-    ))
+    let (rest, matcher) = proposition_matcher(input, flavor)?;
+    match matcher {
+        PropositionMatcher::Id(id) => Ok((rest, BeliefTarget::Id(id))),
+        PropositionMatcher::Tuple(triple) if matches!(triple.predicate, PredTerm::Atom(_)) => {
+            Ok((rest, BeliefTarget::Tuple(triple)))
+        }
+        // Projection must not propagate belief along a path (Spec §45), so the
+        // predicate here is always exact, even inside KQL.
+        PropositionMatcher::Tuple(_) => fail(
+            inner,
+            "a BELIEF tuple with one exact predicate: belief does not propagate along a path",
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1523,44 +1267,29 @@ fn collect_bound_value_paths<'a>(value: &'a BoundValue, out: &mut Vec<&'a DotPat
     }
 }
 
-// ---------------------------------------------------------------------------
-// Small utilities
-// ---------------------------------------------------------------------------
-
-/// Wraps a parser so it also yields the input slice where its match starts,
-/// which is what anchors a duplicate-key error at the offending key.
-pub(crate) fn spanned<'a, O, F>(
-    mut f: F,
-) -> impl Parser<&'a str, Output = (&'a str, O), Error = VerboseError<&'a str>>
-where
-    F: Parser<&'a str, Output = O, Error = VerboseError<&'a str>>,
-{
-    move |input: &'a str| {
-        let (rest, value) = f.parse(input)?;
-        Ok((rest, (input, value)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parse<T>(f: impl Fn(&str) -> VResult<'_, T>, input: &str) -> T {
-        let (rest, value) = f(input).unwrap_or_else(|e| panic!("failed to parse {input:?}: {e}"));
+    fn parse<T>(f: impl Fn(&str) -> Parsed<'_, T>, input: &str) -> T {
+        let (rest, value) = f(input).unwrap_or_else(|e| panic!("failed to parse {input:?}: {e:?}"));
         assert!(rest.trim().is_empty(), "unconsumed input {rest:?}");
         value
     }
 
     #[test]
     fn keywords_are_case_insensitive_but_literals_are_not() {
-        assert!(word("FIND").parse("find(").is_ok());
-        assert!(word("FIND").parse("FiNd(").is_ok());
+        assert!(eat("find(", &["FIND"]).is_some());
+        assert!(eat("FiNd(", &["FIND"]).is_some());
         // Glued to an identifier character it is not a keyword at all.
-        assert!(word("FIND").parse("FINDX").is_err());
+        assert!(eat("FINDX", &["FIND"]).is_none());
 
-        assert_eq!(parse(literal, "true"), KipValue::Bool(true));
-        assert!(literal("TRUE").is_err());
-        assert!(literal("Null").is_err());
+        assert_eq!(
+            parse(|i| literal(i, "a literal"), "true"),
+            KipValue::Bool(true)
+        );
+        assert!(literal("TRUE", "a literal").is_err());
+        assert!(literal("Null", "a literal").is_err());
     }
 
     #[test]
@@ -1895,11 +1624,8 @@ mod tests {
 
     #[test]
     fn comments_separate_keywords() {
-        assert!(
-            words(&["ORDER", "BY"])
-                .parse("ORDER // pick one\n BY")
-                .is_ok()
-        );
-        assert!(words(&["ORDER", "BY"]).parse("ORDERBY").is_err());
+        let by = &["ORDER", "BY"];
+        assert!(eat("ORDER // pick one\n BY", by).is_some());
+        assert!(eat("ORDERBY", by).is_none());
     }
 }

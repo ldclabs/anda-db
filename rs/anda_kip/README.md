@@ -38,7 +38,7 @@ erase the audit trail.
 
 ## What this crate provides
 
-- **`parser`** — nom parsers for KQL, KML and META, implementing the three
+- **`parser`** — parsers for KQL, KML and META, implementing the three
   KIP 2.0 EBNF grammars, with the schema-independent rules enforced as they
   parse: `ASSERT` desugaring, identity selectors, immutable epistemic payload,
   handle resolution, protected engine fields;

@@ -30,8 +30,40 @@ pub(crate) fn validate_number(number: &Number) -> Result<(), KipError> {
 
 /// Validate the source token before serde or an adapter discards its digits.
 pub fn portable_number(source: &str) -> Result<Number, String> {
-    serde_json::from_str::<Number>(source).map_err(|_| "invalid JSON number syntax".to_string())?;
-    normalized(safe_value(source)?).ok_or_else(|| "non-finite JSON number".into())
+    if number_length(source.as_bytes()) != Some(source.len()) {
+        return Err("invalid JSON number syntax".into());
+    }
+    decode_number(source)
+}
+
+/// The value of a token whose syntax [`number_length`] has accepted.
+pub(crate) fn decode_number(token: &str) -> Result<Number, String> {
+    normalized(safe_value(token)?).ok_or_else(|| "non-finite JSON number".into())
+}
+
+/// How many bytes the JSON number at the start of `source` takes, or `None`
+/// when what stands there is not one: `+1`, `.5`, `01`, `1.` and `1e` are not.
+pub(crate) fn number_length(source: &[u8]) -> Option<usize> {
+    let digits = |from: usize| {
+        let count = source[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        (count > 0).then_some(from + count)
+    };
+    let start = usize::from(source.first() == Some(&b'-'));
+    let mut end = digits(start)?;
+    if source[start] == b'0' && end > start + 1 {
+        return None;
+    }
+    if source.get(end) == Some(&b'.') {
+        end = digits(end + 1)?;
+    }
+    if matches!(source.get(end), Some(b'e' | b'E')) {
+        let signed = matches!(source.get(end + 1), Some(b'+' | b'-'));
+        end = digits(end + 1 + usize::from(signed))?;
+    }
+    Some(end)
 }
 
 /// The binary64 a number token denotes, when kip-jcs-safe-v1 admits it: finite,

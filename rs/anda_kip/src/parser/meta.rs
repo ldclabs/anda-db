@@ -4,127 +4,116 @@
 //! META is semantically read-only: syntax acceptance never implies access, and
 //! nothing here can change durable state.
 
-use nom::{
-    Parser,
-    branch::alt,
-    combinator::{cut, map, opt, value},
-    sequence::preceded,
-};
-
 use super::common::{
-    Flavor, VResult, bound_object, element_ref, fail, opt_after, scalar, search_modifiers,
-    search_target, where_block, word, words, ws,
+    Flavor, bound_object, element_ref, scalar, search_modifiers, search_target, where_block,
 };
 use super::kql::as_of_clause;
+use super::lexer::{Parsed, eat, eat_one_of, fail, map, opt_after, trivia, words};
 use crate::ast::{
     ChangesCommand, DescribeTarget, ExportCapsuleCommand, HistoryCommand, ListCommand, ListTarget,
     MetaCommand, PreviewCommand, Scalar, SearchCommand, ValidateCommand, ValidateTarget,
     VerifyTarget,
 };
 
-/// Parses one META command.
-pub(crate) fn parse_meta_command(input: &str) -> VResult<'_, MetaCommand> {
-    alt((
-        map(describe, MetaCommand::Describe),
-        map(list, MetaCommand::List),
-        map(search, MetaCommand::Search),
-        verify,
-        map(validate, MetaCommand::Validate),
-        map(preview, MetaCommand::Preview),
-        map(history, MetaCommand::History),
-        map(changes, MetaCommand::Changes),
-        map(export_capsule, MetaCommand::ExportCapsule),
-    ))
-    .parse(input)
+/// Every META command: its opening keywords, and the rule for what follows.
+type Rule = for<'a> fn(&'a str) -> Parsed<'a, MetaCommand>;
+const COMMANDS: &[(&[&str], Rule)] = &[
+    (&["DESCRIBE"], |i| map(describe(i), MetaCommand::Describe)),
+    (&["LIST"], |i| map(list(i), MetaCommand::List)),
+    (&["SEARCH"], |i| map(search(i), MetaCommand::Search)),
+    (&["VERIFY"], verify),
+    (&["VALIDATE"], |i| map(validate(i), MetaCommand::Validate)),
+    (&["PREVIEW"], |i| map(preview(i), MetaCommand::Preview)),
+    (&["HISTORY"], |i| map(history(i), MetaCommand::History)),
+    (&["CHANGES"], |i| map(changes(i), MetaCommand::Changes)),
+    (&["EXPORT", "CAPSULE"], |i| {
+        map(export_capsule(i), MetaCommand::ExportCapsule)
+    }),
+];
+
+/// The META command `input` opens with, or `None` when it opens with none.
+pub(crate) fn command(input: &str) -> Option<Parsed<'_, MetaCommand>> {
+    let (rest, rule) = eat_one_of(input, COMMANDS)?;
+    Some(rule(rest))
+}
+
+/// `[ value ]` where nothing else may follow the command.
+fn last_scalar(input: &str) -> Parsed<'_, Option<Scalar>> {
+    match trivia(input) {
+        "" => Ok(("", None)),
+        input => map(scalar(input), Some),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // DESCRIBE
 // ---------------------------------------------------------------------------
 
-fn describe(input: &str) -> VResult<'_, DescribeTarget> {
-    let (input, _) = ws(word("DESCRIBE")).parse(input)?;
-    cut(alt((
-        // Multi-word targets first: `SCHEMA ENVIRONMENT` and `STRUCTURAL FIELD`
-        // would otherwise be read as a one-word target with a stray operand.
-        map(
-            preceded(ws(words(&["SCHEMA", "ENVIRONMENT"])), opt(ws(as_of_clause))),
-            |as_of| DescribeTarget::SchemaEnvironment { as_of },
-        ),
-        map(
-            preceded(ws(words(&["STRUCTURAL", "FIELD"])), cut(ws(scalar))),
-            DescribeTarget::StructuralField,
-        ),
-        map(
-            preceded(ws(words(&["EPISTEMIC", "POLICY"])), opt(ws(scalar))),
-            |value| DescribeTarget::EpistemicPolicy { value },
-        ),
-        map(
-            preceded(ws(word("PRIMER")), opt_after(&["MODE"], ws(scalar))),
-            |mode| DescribeTarget::Primer { mode },
-        ),
-        value(DescribeTarget::Protocol, ws(word("PROTOCOL"))),
-        value(DescribeTarget::Capabilities, ws(word("CAPABILITIES"))),
-        map(preceded(ws(word("SPACE")), opt(ws(scalar))), |value| {
-            DescribeTarget::Space { value }
+fn describe(input: &str) -> Parsed<'_, DescribeTarget> {
+    type Target = for<'a> fn(&'a str) -> Parsed<'a, DescribeTarget>;
+    const TARGETS: &[(&[&str], Target)] = &[
+        (&["SCHEMA", "ENVIRONMENT"], |i| {
+            map(as_of_clause(i), |as_of| DescribeTarget::SchemaEnvironment {
+                as_of,
+            })
         }),
-        map(
-            preceded(ws(word("PACKAGE")), cut(ws(scalar))),
-            DescribeTarget::Package,
-        ),
-        map(
-            preceded(ws(word("TYPE")), cut(ws(scalar))),
-            DescribeTarget::Type,
-        ),
-        map(
-            preceded(ws(word("PREDICATE")), cut(ws(scalar))),
-            DescribeTarget::Predicate,
-        ),
-        map(
-            preceded(ws(word("FACET")), cut(ws(scalar))),
-            DescribeTarget::Facet,
-        ),
-        map(
-            preceded(
-                ws(word("COMPATIBILITY")),
-                cut((
-                    preceded(ws(word("FROM")), cut(ws(scalar))),
-                    preceded(ws(word("TO")), cut(ws(scalar))),
-                )),
-            ),
-            |(from, to)| DescribeTarget::Compatibility { from, to },
-        ),
-        map(
-            preceded(ws(word("ERROR")), cut(ws(scalar))),
-            DescribeTarget::Error,
-        ),
-        describe_transaction,
-        describe_snapshot,
-        map(
-            preceded(ws(word("CAPSULE")), cut(ws(scalar))),
-            DescribeTarget::Capsule,
-        ),
-        map(preceded(ws(word("TRUST")), opt(ws(scalar))), |value| {
-            DescribeTarget::Trust { value }
+        (&["STRUCTURAL", "FIELD"], |i| {
+            map(scalar(i), DescribeTarget::StructuralField)
         }),
-        map(
-            preceded(ws(word("ACCESS")), opt_after(&["WITH"], ws(bound_object))),
-            |with| DescribeTarget::Access { with },
+        (&["EPISTEMIC", "POLICY"], |i| {
+            map(last_scalar(i), |value| DescribeTarget::EpistemicPolicy {
+                value,
+            })
+        }),
+        (&["PRIMER"], |i| {
+            map(opt_after(i, &["MODE"], scalar), |mode| {
+                DescribeTarget::Primer { mode }
+            })
+        }),
+        (&["PROTOCOL"], |i| Ok((i, DescribeTarget::Protocol))),
+        (&["CAPABILITIES"], |i| Ok((i, DescribeTarget::Capabilities))),
+        (&["SPACE"], |i| {
+            map(last_scalar(i), |value| DescribeTarget::Space { value })
+        }),
+        (&["PACKAGE"], |i| map(scalar(i), DescribeTarget::Package)),
+        (&["TYPE"], |i| map(scalar(i), DescribeTarget::Type)),
+        (&["PREDICATE"], |i| {
+            map(scalar(i), DescribeTarget::Predicate)
+        }),
+        (&["FACET"], |i| map(scalar(i), DescribeTarget::Facet)),
+        (&["COMPATIBILITY"], |i| {
+            let (i, ()) = words(i, &["FROM"])?;
+            let (i, from) = scalar(i)?;
+            let (i, ()) = words(i, &["TO"])?;
+            map(scalar(i), |to| DescribeTarget::Compatibility { from, to })
+        }),
+        (&["ERROR"], |i| map(scalar(i), DescribeTarget::Error)),
+        (&["TRANSACTION"], |i| {
+            match eat(i, &["BY", "IDEMPOTENCY", "KEY"]) {
+                Some(i) => map(scalar(i), DescribeTarget::TransactionByIdempotencyKey),
+                None => map(scalar(i), DescribeTarget::Transaction),
+            }
+        }),
+        (&["SNAPSHOT"], describe_snapshot),
+        (&["CAPSULE"], |i| map(scalar(i), DescribeTarget::Capsule)),
+        (&["TRUST"], |i| {
+            map(last_scalar(i), |value| DescribeTarget::Trust { value })
+        }),
+        (&["ACCESS"], |i| {
+            map(opt_after(i, &["WITH"], bound_object), |with| {
+                DescribeTarget::Access { with }
+            })
+        }),
+    ];
+    match eat_one_of(input, TARGETS) {
+        Some((rest, target)) => target(rest),
+        None => fail(
+            input,
+            "what to describe: PRIMER, PROTOCOL, CAPABILITIES, SPACE, SCHEMA ENVIRONMENT, \
+             PACKAGE, TYPE, PREDICATE, STRUCTURAL FIELD, FACET, COMPATIBILITY, EPISTEMIC POLICY, \
+             ERROR, TRANSACTION, SNAPSHOT, CAPSULE, TRUST or ACCESS",
         ),
-    )))
-    .parse(input)
-}
-
-fn describe_transaction(input: &str) -> VResult<'_, DescribeTarget> {
-    let (input, _) = ws(word("TRANSACTION")).parse(input)?;
-    cut(alt((
-        map(
-            preceded(ws(words(&["BY", "IDEMPOTENCY", "KEY"])), cut(ws(scalar))),
-            DescribeTarget::TransactionByIdempotencyKey,
-        ),
-        map(ws(scalar), DescribeTarget::Transaction),
-    )))
-    .parse(input)
+    }
 }
 
 /// `DESCRIBE SNAPSHOT [AS OF SEQ :s | AT TIME :t]` — the snapshot coordinate.
@@ -133,12 +122,11 @@ fn describe_transaction(input: &str) -> VResult<'_, DescribeTarget> {
 /// addressing: it resolves an instant to the last sequence committed at or
 /// before it, and the answer names that sequence, so a later `AS OF SEQ` reads
 /// exactly what was described (§68).
-fn describe_snapshot(input: &str) -> VResult<'_, DescribeTarget> {
-    let (input, _) = ws(word("SNAPSHOT")).parse(input)?;
-    let (input, as_of) = opt(ws(as_of_clause)).parse(input)?;
+fn describe_snapshot(input: &str) -> Parsed<'_, DescribeTarget> {
+    let (input, as_of) = as_of_clause(input)?;
     let (input, at_time) = match as_of {
         Some(_) => (input, None),
-        None => opt_after(&["AT", "TIME"], ws(scalar)).parse(input)?,
+        None => opt_after(input, &["AT", "TIME"], scalar)?,
     };
     Ok((input, DescribeTarget::Snapshot { as_of, at_time }))
 }
@@ -147,82 +135,47 @@ fn describe_snapshot(input: &str) -> VResult<'_, DescribeTarget> {
 // LIST
 // ---------------------------------------------------------------------------
 
-/// The operands a `LIST` target clause may carry.
-///
-/// Most targets carry none, and two carry one each: `SCHEMA PACKAGES` takes a
-/// `STATUS`, `DEPENDENTS` takes the traversal root and an optional `DEPTH`.
-/// Collected in one value so the branches that take nothing say so once
-/// instead of spelling out a `None` per operand any target ever gained.
-#[derive(Default)]
-struct ListOperands {
-    status: Option<Scalar>,
-    element: Option<Scalar>,
-    depth: Option<Scalar>,
-}
-
-/// A target with no operands of its own.
-fn bare(target: ListTarget) -> (ListTarget, ListOperands) {
-    (target, ListOperands::default())
-}
-
-fn list(input: &str) -> VResult<'_, ListCommand> {
-    let (input, _) = ws(word("LIST")).parse(input)?;
-    let (input, (target, operands)) = cut(alt((
-        map(
-            preceded(
-                ws(words(&["SCHEMA", "PACKAGES"])),
-                opt_after(&["STATUS"], ws(scalar)),
-            ),
-            |status| {
-                (
-                    ListTarget::SchemaPackages,
-                    ListOperands {
-                        status,
-                        ..Default::default()
-                    },
-                )
-            },
-        ),
-        map(ws(words(&["STRUCTURAL", "FIELDS"])), |_| {
-            bare(ListTarget::StructuralFields)
-        }),
-        map(ws(words(&["EPISTEMIC", "POLICIES"])), |_| {
-            bare(ListTarget::EpistemicPolicies)
-        }),
-        // §63.5: the element operand is required — a dependents closure with
-        // no root is not a shorter question, it is a different one — and the
-        // DEPTH bound is optional, defaulting to 1 in the engine.
-        map(
-            preceded(
-                ws(word("DEPENDENTS")),
-                cut((ws(scalar), opt_after(&["DEPTH"], ws(scalar)))),
-            ),
-            |(element, depth)| {
-                (
-                    ListTarget::Dependents,
-                    ListOperands {
-                        element: Some(element),
-                        depth,
-                        ..Default::default()
-                    },
-                )
-            },
-        ),
-        map(ws(word("SPACES")), |_| bare(ListTarget::Spaces)),
-        map(ws(word("TYPES")), |_| bare(ListTarget::Types)),
-        map(ws(word("PREDICATES")), |_| bare(ListTarget::Predicates)),
-        map(ws(word("FACETS")), |_| bare(ListTarget::Facets)),
-    )))
-    .parse(input)?;
-
+fn list(input: &str) -> Parsed<'_, ListCommand> {
+    const TARGETS: &[(&[&str], ListTarget)] = &[
+        (&["SCHEMA", "PACKAGES"], ListTarget::SchemaPackages),
+        (&["STRUCTURAL", "FIELDS"], ListTarget::StructuralFields),
+        (&["EPISTEMIC", "POLICIES"], ListTarget::EpistemicPolicies),
+        (&["DEPENDENTS"], ListTarget::Dependents),
+        (&["SPACES"], ListTarget::Spaces),
+        (&["TYPES"], ListTarget::Types),
+        (&["PREDICATES"], ListTarget::Predicates),
+        (&["FACETS"], ListTarget::Facets),
+    ];
+    let Some((input, target)) = eat_one_of(input, TARGETS) else {
+        return fail(
+            input,
+            "what to list: SPACES, SCHEMA PACKAGES, TYPES, PREDICATES, STRUCTURAL FIELDS, \
+             FACETS, EPISTEMIC POLICIES or DEPENDENTS",
+        );
+    };
+    let (input, status) = match target {
+        ListTarget::SchemaPackages => opt_after(input, &["STATUS"], scalar)?,
+        _ => (input, None),
+    };
+    // §63.5: the element operand is required — a dependents closure with no
+    // root is not a shorter question, it is a different one — and the DEPTH
+    // bound is optional, defaulting to 1 in the engine.
+    let (input, element, depth) = match target {
+        ListTarget::Dependents => {
+            let (input, element) = scalar(input)?;
+            let (input, depth) = opt_after(input, &["DEPTH"], scalar)?;
+            (input, Some(element), depth)
+        }
+        _ => (input, None, None),
+    };
     let (input, (limit, cursor)) = paging(input)?;
     Ok((
         input,
         ListCommand {
             target,
-            status: operands.status,
-            element: operands.element,
-            depth: operands.depth,
+            status,
+            element,
+            depth,
             limit,
             cursor,
         },
@@ -230,9 +183,9 @@ fn list(input: &str) -> VResult<'_, ListCommand> {
 }
 
 /// `paging_clauses = LIMIT v [ CURSOR v ] | CURSOR v`
-fn paging(input: &str) -> VResult<'_, (Option<Scalar>, Option<Scalar>)> {
-    let (input, limit) = opt_after(&["LIMIT"], ws(scalar)).parse(input)?;
-    let (input, cursor) = opt_after(&["CURSOR"], ws(scalar)).parse(input)?;
+fn paging(input: &str) -> Parsed<'_, (Option<Scalar>, Option<Scalar>)> {
+    let (input, limit) = opt_after(input, &["LIMIT"], scalar)?;
+    let (input, cursor) = opt_after(input, &["CURSOR"], scalar)?;
     Ok((input, (limit, cursor)))
 }
 
@@ -240,13 +193,11 @@ fn paging(input: &str) -> VResult<'_, (Option<Scalar>, Option<Scalar>)> {
 // SEARCH
 // ---------------------------------------------------------------------------
 
-fn search(input: &str) -> VResult<'_, SearchCommand> {
-    let (input, _) = ws(word("SEARCH")).parse(input)?;
-    let (input, target) = cut(search_target).parse(input)?;
-
-    let (input, term) = cut(ws(scalar)).parse(input)?;
+fn search(input: &str) -> Parsed<'_, SearchCommand> {
+    let (input, target) = search_target(input)?;
+    let (input, term) = scalar(input)?;
     let (input, (with_type, with_predicate, mode, threshold)) = search_modifiers(input)?;
-    let (input, as_of_seq) = opt_after(&["AS", "OF", "SEQ"], ws(scalar)).parse(input)?;
+    let (input, as_of_seq) = opt_after(input, &["AS", "OF", "SEQ"], scalar)?;
     let (input, (limit, cursor)) = paging(input)?;
 
     Ok((
@@ -269,30 +220,34 @@ fn search(input: &str) -> VResult<'_, SearchCommand> {
 // VERIFY / VALIDATE / PREVIEW
 // ---------------------------------------------------------------------------
 
-fn verify(input: &str) -> VResult<'_, MetaCommand> {
-    let (input, _) = ws(word("VERIFY")).parse(input)?;
-    let (input, target) = cut(ws(alt((
-        value(VerifyTarget::SchemaPackage, words(&["SCHEMA", "PACKAGE"])),
-        value(VerifyTarget::Capsule, map(word("CAPSULE"), |_| ())),
-        value(VerifyTarget::Receipt, map(word("RECEIPT"), |_| ())),
-    ))))
-    .parse(input)?;
-    let (input, value) = cut(ws(scalar)).parse(input)?;
-    Ok((input, MetaCommand::Verify { target, value }))
+fn verify(input: &str) -> Parsed<'_, MetaCommand> {
+    const TARGETS: &[(&[&str], VerifyTarget)] = &[
+        (&["SCHEMA", "PACKAGE"], VerifyTarget::SchemaPackage),
+        (&["CAPSULE"], VerifyTarget::Capsule),
+        (&["RECEIPT"], VerifyTarget::Receipt),
+    ];
+    let Some((input, target)) = eat_one_of(input, TARGETS) else {
+        return fail(input, "what to verify: SCHEMA PACKAGE, CAPSULE or RECEIPT");
+    };
+    map(scalar(input), |value| MetaCommand::Verify { target, value })
 }
 
-fn validate(input: &str) -> VResult<'_, ValidateCommand> {
-    let (input, _) = ws(word("VALIDATE")).parse(input)?;
-    let (input, target) = cut(ws(alt((
-        value(ValidateTarget::SchemaPackage, words(&["SCHEMA", "PACKAGE"])),
-        value(ValidateTarget::ImportPlan, words(&["IMPORT", "PLAN"])),
-        value(ValidateTarget::Kql, map(word("KQL"), |_| ())),
-        value(ValidateTarget::Kml, map(word("KML"), |_| ())),
-        value(ValidateTarget::Capsule, map(word("CAPSULE"), |_| ())),
-    ))))
-    .parse(input)?;
-    let (input, value) = cut(ws(scalar)).parse(input)?;
-    let (input, options) = opt_after(&["WITH"], ws(bound_object)).parse(input)?;
+fn validate(input: &str) -> Parsed<'_, ValidateCommand> {
+    const TARGETS: &[(&[&str], ValidateTarget)] = &[
+        (&["SCHEMA", "PACKAGE"], ValidateTarget::SchemaPackage),
+        (&["IMPORT", "PLAN"], ValidateTarget::ImportPlan),
+        (&["KQL"], ValidateTarget::Kql),
+        (&["KML"], ValidateTarget::Kml),
+        (&["CAPSULE"], ValidateTarget::Capsule),
+    ];
+    let Some((input, target)) = eat_one_of(input, TARGETS) else {
+        return fail(
+            input,
+            "what to validate: KQL, KML, SCHEMA PACKAGE, CAPSULE or IMPORT PLAN",
+        );
+    };
+    let (input, value) = scalar(input)?;
+    let (input, options) = opt_after(input, &["WITH"], bound_object)?;
     Ok((
         input,
         ValidateCommand {
@@ -303,115 +258,90 @@ fn validate(input: &str) -> VResult<'_, ValidateCommand> {
     ))
 }
 
-fn preview(input: &str) -> VResult<'_, PreviewCommand> {
-    let (input, _) = ws(word("PREVIEW")).parse(input)?;
-    cut(alt((
-        map(
-            preceded(
-                ws(words(&["IMPORT", "CAPSULE"])),
-                cut((ws(scalar), preceded(ws(word("INTO")), cut(ws(scalar))))),
-            ),
-            |(capsule, into)| PreviewCommand::ImportCapsule { capsule, into },
-        ),
-        map(
-            preceded(ws(word("KML")), cut(ws(scalar))),
-            PreviewCommand::Kml,
-        ),
-    )))
-    .parse(input)
+fn preview(input: &str) -> Parsed<'_, PreviewCommand> {
+    if let Some(input) = eat(input, &["KML"]) {
+        return map(scalar(input), PreviewCommand::Kml);
+    }
+    let Some(input) = eat(input, &["IMPORT", "CAPSULE"]) else {
+        return fail(input, "what to preview: KML or IMPORT CAPSULE");
+    };
+    let (input, capsule) = scalar(input)?;
+    let (input, ()) = words(input, &["INTO"])?;
+    map(scalar(input), |into| PreviewCommand::ImportCapsule {
+        capsule,
+        into,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // HISTORY / CHANGES
 // ---------------------------------------------------------------------------
 
-fn history(input: &str) -> VResult<'_, HistoryCommand> {
-    let (input, _) = ws(word("HISTORY")).parse(input)?;
-
-    if let Ok((input, _)) = ws(word("SPACE")).parse(input) {
-        let (input, (from_seq, to_seq, limit, cursor)) = history_range(input)?;
-        return Ok((
-            input,
-            HistoryCommand::Space {
+fn history(input: &str) -> Parsed<'_, HistoryCommand> {
+    let (input, element) = match eat(input, &["SPACE"]) {
+        Some(input) => (input, None),
+        None => match eat(input, &["ELEMENT"]) {
+            Some(input) => map(scalar(input), Some)?,
+            None => return fail(input, "whose history: ELEMENT or SPACE"),
+        },
+    };
+    let (input, from_seq) = opt_after(input, &["FROM", "SEQ"], scalar)?;
+    let (input, to_seq) = opt_after(input, &["TO", "SEQ"], scalar)?;
+    let (input, (limit, cursor)) = paging(input)?;
+    Ok((
+        input,
+        match element {
+            Some(value) => HistoryCommand::Element {
+                value,
                 from_seq,
                 to_seq,
                 limit,
                 cursor,
             },
-        ));
-    }
-
-    let (input, _) = cut(ws(word("ELEMENT"))).parse(input)?;
-    let (input, value) = cut(ws(scalar)).parse(input)?;
-    let (input, (from_seq, to_seq, limit, cursor)) = history_range(input)?;
-    Ok((
-        input,
-        HistoryCommand::Element {
-            value,
-            from_seq,
-            to_seq,
-            limit,
-            cursor,
+            None => HistoryCommand::Space {
+                from_seq,
+                to_seq,
+                limit,
+                cursor,
+            },
         },
     ))
 }
 
-type HistoryRange = (
-    Option<Scalar>,
-    Option<Scalar>,
-    Option<Scalar>,
-    Option<Scalar>,
-);
-
-fn history_range(input: &str) -> VResult<'_, HistoryRange> {
-    let (input, from_seq) = opt_after(&["FROM", "SEQ"], ws(scalar)).parse(input)?;
-    let (input, to_seq) = opt_after(&["TO", "SEQ"], ws(scalar)).parse(input)?;
-    let (input, (limit, cursor)) = paging(input)?;
-    Ok((input, (from_seq, to_seq, limit, cursor)))
-}
-
-fn changes(input: &str) -> VResult<'_, ChangesCommand> {
-    let (input, _) = ws(word("CHANGES")).parse(input)?;
-    cut(alt((
-        map(
-            (
-                preceded(ws(words(&["AFTER", "SEQ"])), cut(ws(scalar))),
-                opt_after(&["LIMIT"], ws(scalar)),
-            ),
-            |(seq, limit)| ChangesCommand::AfterSeq { seq, limit },
-        ),
-        map(
-            (
-                preceded(ws(word("SINCE")), cut(ws(scalar))),
-                opt_after(&["LIMIT"], ws(scalar)),
-            ),
-            |(cursor, limit)| ChangesCommand::Since { cursor, limit },
-        ),
-    )))
-    .parse(input)
+fn changes(input: &str) -> Parsed<'_, ChangesCommand> {
+    if let Some(input) = eat(input, &["AFTER", "SEQ"]) {
+        let (input, seq) = scalar(input)?;
+        return map(opt_after(input, &["LIMIT"], scalar), |limit| {
+            ChangesCommand::AfterSeq { seq, limit }
+        });
+    }
+    let Some(input) = eat(input, &["SINCE"]) else {
+        return fail(input, "where the changes start: AFTER SEQ or SINCE");
+    };
+    let (input, cursor) = scalar(input)?;
+    map(opt_after(input, &["LIMIT"], scalar), |limit| {
+        ChangesCommand::Since { cursor, limit }
+    })
 }
 
 // ---------------------------------------------------------------------------
 // EXPORT CAPSULE
 // ---------------------------------------------------------------------------
 
-fn export_capsule(input: &str) -> VResult<'_, ExportCapsuleCommand> {
-    let (input, _) = ws(words(&["EXPORT", "CAPSULE"])).parse(input)?;
-    let (input, target) = cut(ws(element_ref)).parse(input)?;
-    let (input, _) = cut(ws(word("WHERE"))).parse(input)?;
+fn export_capsule(input: &str) -> Parsed<'_, ExportCapsuleCommand> {
+    let (input, target) = element_ref(input)?;
+    let (at, ()) = words(input, &["WHERE"])?;
     // BELIEF stays an interpretation primitive, not an export selector, so the
     // selection uses the raw pattern flavor.
-    let (input, where_clauses) = cut(|i| where_block(i, Flavor::Exact)).parse(input)?;
-    let (input, options) = opt_after(&["WITH"], ws(bound_object)).parse(input)?;
-    let (input, as_of) = opt(ws(as_of_clause)).parse(input)?;
-
+    let (input, where_clauses) = where_block(at, Flavor::Exact)?;
     if where_clauses.is_empty() {
         return fail(
-            input,
+            at,
             "at least one selection pattern: an unbounded EXPORT is not a Capsule",
         );
     }
-
+    let (input, options) = opt_after(input, &["WITH"], bound_object)?;
+    let (input, as_of) = as_of_clause(input)?;
     Ok((
         input,
         ExportCapsuleCommand {
@@ -427,12 +357,10 @@ fn export_capsule(input: &str) -> VResult<'_, ExportCapsuleCommand> {
 mod tests {
     use super::*;
     use crate::ast::AsOf;
+    use crate::parse_meta;
 
     fn meta(input: &str) -> MetaCommand {
-        let (rest, command) =
-            parse_meta_command(input).unwrap_or_else(|e| panic!("failed to parse {input:?}: {e}"));
-        assert!(rest.trim().is_empty(), "unconsumed input {rest:?}");
-        command
+        parse_meta(input).unwrap_or_else(|e| panic!("failed to parse {input:?}: {e}"))
     }
 
     #[test]
@@ -451,12 +379,12 @@ mod tests {
     fn the_execution_context_and_projection_capability_have_no_statement() {
         // Spec §63.3: the resolved execution context is part of DESCRIBE
         // PRIMER, projection capability part of DESCRIBE CAPABILITIES.
-        assert!(parse_meta_command("DESCRIBE EXECUTION CONTEXT").is_err());
-        assert!(parse_meta_command("DESCRIBE PROJECTION CAPABILITY").is_err());
+        assert!(parse_meta("DESCRIBE EXECUTION CONTEXT").is_err());
+        assert!(parse_meta("DESCRIBE PROJECTION CAPABILITY").is_err());
         // And the SNAPSHOT token statement is gone: a coordinate is described,
         // not issued (§68).
-        assert!(crate::parse_meta("SNAPSHOT").is_err());
-        assert!(crate::parse_meta("SNAPSHOT AS OF SEQ 3").is_err());
+        assert!(parse_meta("SNAPSHOT").is_err());
+        assert!(parse_meta("SNAPSHOT AS OF SEQ 3").is_err());
     }
 
     #[test]
@@ -537,8 +465,8 @@ mod tests {
     fn list_dependents_without_a_root_is_refused() {
         // A dependents closure with no root is not a shorter question; it is a
         // different one, and answering it with the whole Space would be wrong.
-        assert!(crate::parse_meta("LIST DEPENDENTS").is_err());
-        assert!(crate::parse_meta("LIST DEPENDENTS LIMIT 10").is_err());
+        assert!(parse_meta("LIST DEPENDENTS").is_err());
+        assert!(parse_meta("LIST DEPENDENTS LIMIT 10").is_err());
     }
 
     #[test]
@@ -609,7 +537,7 @@ mod tests {
             meta(r#"PREVIEW IMPORT CAPSULE :c INTO "space-1""#),
             MetaCommand::Preview(PreviewCommand::ImportCapsule { .. })
         ));
-        assert!(parse_meta_command(r#"PREVIEW MERGE :a INTO :b"#).is_err());
+        assert!(parse_meta(r#"PREVIEW MERGE :a INTO :b"#).is_err());
     }
 
     #[test]
@@ -658,11 +586,9 @@ mod tests {
             })
         ));
         // The removed axes are not a second spelling of AT TIME.
-        assert!(
-            crate::parse_meta(r#"DESCRIBE SNAPSHOT AS OF TIME "2026-01-01T00:00:00Z""#).is_err()
-        );
-        assert!(crate::parse_meta(r#"DESCRIBE SNAPSHOT AS OF TX "tx-1""#).is_err());
-        assert!(crate::parse_meta(r#"DESCRIBE SNAPSHOT AS OF SEQ 1 AT TIME :t"#).is_err());
+        assert!(parse_meta(r#"DESCRIBE SNAPSHOT AS OF TIME "2026-01-01T00:00:00Z""#).is_err());
+        assert!(parse_meta(r#"DESCRIBE SNAPSHOT AS OF TX "tx-1""#).is_err());
+        assert!(parse_meta(r#"DESCRIBE SNAPSHOT AS OF SEQ 1 AT TIME :t"#).is_err());
     }
 
     #[test]
@@ -676,8 +602,8 @@ mod tests {
         assert!(command.options.is_some());
         assert!(command.as_of.is_some());
 
-        assert!(parse_meta_command(r#"EXPORT CAPSULE :out WHERE { ?b BELIEF (?p) }"#).is_err());
-        assert!(parse_meta_command(r#"EXPORT CAPSULE :out WHERE { }"#).is_err());
+        assert!(parse_meta(r#"EXPORT CAPSULE :out WHERE { ?b BELIEF (?p) }"#).is_err());
+        assert!(parse_meta(r#"EXPORT CAPSULE :out WHERE { }"#).is_err());
     }
 
     #[test]

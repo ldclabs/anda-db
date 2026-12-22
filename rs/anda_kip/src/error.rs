@@ -14,7 +14,6 @@
 //! narrow it on a specific response; it MUST NOT widen it into claiming a
 //! failed write never happened.
 
-use nom_language::error::{VerboseError, VerboseErrorKind};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, str::FromStr};
 use thiserror::Error;
@@ -740,50 +739,22 @@ impl Display for ErrorObject {
     }
 }
 
-/// Formats a nom parsing error into a [`KipError`] with source context.
-pub(crate) fn format_nom_error(input: &str, err: nom::Err<VerboseError<&str>>) -> KipError {
-    let message = match err {
-        nom::Err::Incomplete(needed) => {
-            format!("parse incomplete, need more input: {needed:?}")
-        }
-        nom::Err::Error(ve) | nom::Err::Failure(ve) => format_verbose_error(input, ve),
+/// A syntax error at byte `offset` of `input`: where it is, what the grammar
+/// expected there, and what it found instead.
+pub(crate) fn syntax_error_at(input: &str, offset: usize, expected: impl Display) -> KipError {
+    let (line, column) = line_column(input, offset);
+    let rest = &input[offset..];
+    let found = match snippet_at(rest) {
+        _ if rest.is_empty() => "the end of the input".to_string(),
+        snippet if snippet.is_empty() => "a line break".to_string(),
+        snippet => format!("{snippet:?}"),
     };
-    KipError::invalid_syntax(message)
+    KipError::invalid_syntax(format!(
+        "at line {line}, column {column}: expected {expected}, found {found}"
+    ))
 }
 
-fn format_verbose_error(input: &str, ve: VerboseError<&str>) -> String {
-    let mut msg = String::new();
-    for (i, (substring, kind)) in ve.errors.iter().enumerate() {
-        let offset = input.len() - substring.len();
-        let (line, column) = line_column(input, offset);
-        let snippet = snippet_at(substring);
-
-        if i > 0 {
-            msg.push_str("\n  ");
-        }
-        match kind {
-            VerboseErrorKind::Context(ctx) => {
-                msg.push_str(&format!("at line {line}, column {column}: expected {ctx}"));
-            }
-            VerboseErrorKind::Char(c) => {
-                msg.push_str(&format!("at line {line}, column {column}: expected {c:?}"));
-            }
-            VerboseErrorKind::Nom(e) => {
-                msg.push_str(&format!("at line {line}, column {column}: {e:?}"));
-            }
-        }
-        if !snippet.is_empty() {
-            msg.push_str(&format!(", found {snippet:?}"));
-        }
-    }
-    if msg.is_empty() {
-        "the input is not a valid KIP command".to_string()
-    } else {
-        msg
-    }
-}
-
-/// 1-based line and column of a byte offset in `input`.
+/// The one-based line and column of a byte offset, in characters.
 fn line_column(input: &str, offset: usize) -> (usize, usize) {
     let offset = offset.min(input.len());
     let consumed = &input[..offset];

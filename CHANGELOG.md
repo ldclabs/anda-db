@@ -218,6 +218,21 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   `tests/serde_equivalence.rs`. Converting `Json`, untyped and small struct or
   enum values measured up to about 20% slower (at most 2.6 µs per value in the
   benchmark); typed writes are unchanged and vectors are faster at `"z"`.
+- `anda_kip`: rewritten parsers, without `nom`. The next keyword or character
+  decides the rule, so nothing is tried and undone. Measured on an Apple M1 Pro
+  at `opt-level = 3`, as old to new:
+  - a 59-byte and a 306-byte `FIND`: 3.0 to 0.9 µs, 11.9 to 3.3 µs
+  - a 475-byte `MUTATE`: 22.6 to 6.2 µs; one of 2,000 mutations: 4.3 to 0.9 ms
+  - a 1,536-number array: 765 to 115 µs
+- `anda_kip`: a syntax error is one line that says where the text went wrong,
+  what the grammar expected there and what it found. Mistakes inside a `FILTER`,
+  such as an unknown function, used to be reported at its opening parenthesis,
+  and a missing keyword as `Tag`.
+- `anda_kip`: commands nested up to the documented 64 levels parse on a 2 MiB
+  thread stack in debug builds; 44 nested `WHERE` blocks used to overflow it.
+- `anda_kip`: rejects two spellings the grammar and the TypeScript parser never
+  had: a list or object that holds only a comma (`{,}`, `[,]`), and a space
+  other than ASCII between `CREATE` and `EVIDENCE`, `ASSERTION` or `ACTIVITY`.
 
 - `anda_object_store`: an object of at most 16 KiB is stored inside its metadata
   document, so a put is one backend write instead of a payload write, a metadata

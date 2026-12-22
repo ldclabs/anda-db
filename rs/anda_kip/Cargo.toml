@@ -24,8 +24,6 @@ async-trait = { workspace = true }
 jiff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-nom = { workspace = true }
-nom-language = { workspace = true }
 thiserror = { workspace = true }
 
 [[bin]]

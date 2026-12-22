@@ -3,45 +3,31 @@
 //! KQL reads raw cognitive state by default. `BELIEF` is the only clause that
 //! interprets it, and it is a read-only Projection: never a mutation target.
 
-use nom::{
-    Parser,
-    branch::alt,
-    character::complete::char,
-    combinator::{cut, map, opt, value},
-    multi::separated_list1,
-};
-
-use super::common::{
-    Flavor, VResult, bound_object, dot_path_var, fail, identifier, named, opt_after, parenthesized,
-    scalar, where_block, word, words, ws,
+use super::common::{Flavor, bound_object, dot_path_var, named, scalar, where_block};
+use super::lexer::{
+    Parsed, TrailingComma, eat, eat_one_of, expecting, fail, first, identifier, list, map,
+    opt_after, symbol, trivia, words,
 };
 use crate::ast::{
     AggregationFunction, AsOf, DotPathVar, FindClause, FindExpression, KqlQuery, OrderByItem,
     OrderDirection,
 };
 
-/// Parses a whole `FIND ... WHERE ...` query.
-pub(crate) fn parse_kql_query(input: &str) -> VResult<'_, KqlQuery> {
-    let (input, _) = ws(word("FIND")).parse(input)?;
-    let (input, expressions) = cut(parenthesized(separated_list1(
-        ws(char(',')),
-        ws(find_expression),
-    )))
-    .parse(input)?;
+/// Parses a whole `FIND ... WHERE ...` query, after the `FIND` word.
+pub(crate) fn query(input: &str) -> Parsed<'_, KqlQuery> {
+    let (rest, expressions) = list(input, ('(', ')'), TrailingComma::Refused, find_expression)?;
+    if expressions.is_empty() {
+        return fail(input, "at least one projection in FIND( ... )");
+    }
+    let (input, ()) = words(rest, &["WHERE"])?;
+    let (input, where_clauses) = where_block(input, Flavor::Kql)?;
 
-    let (input, _) = cut(ws(word("WHERE"))).parse(input)?;
-    let (input, where_clauses) = cut(|i| where_block(i, Flavor::Kql)).parse(input)?;
-
-    let (input, as_of) = opt(ws(as_of_clause)).parse(input)?;
-    let (input, for_time) = opt_after(&["FOR", "TIME"], ws(scalar)).parse(input)?;
-    let (input, epistemic) = opt_after(&["WITH", "EPISTEMIC"], ws(bound_object)).parse(input)?;
-    let (input, order_by) = opt_after(
-        &["ORDER", "BY"],
-        separated_list1(ws(char(',')), ws(order_item)),
-    )
-    .parse(input)?;
-    let (input, limit) = opt_after(&["LIMIT"], ws(scalar)).parse(input)?;
-    let (input, cursor) = opt_after(&["CURSOR"], ws(scalar)).parse(input)?;
+    let (input, as_of) = as_of_clause(input)?;
+    let (input, for_time) = opt_after(input, &["FOR", "TIME"], scalar)?;
+    let (input, epistemic) = opt_after(input, &["WITH", "EPISTEMIC"], bound_object)?;
+    let (input, order_by) = opt_after(input, &["ORDER", "BY"], order_items)?;
+    let (input, limit) = opt_after(input, &["LIMIT"], scalar)?;
+    let (input, cursor) = opt_after(input, &["CURSOR"], scalar)?;
 
     Ok((
         input,
@@ -58,23 +44,25 @@ pub(crate) fn parse_kql_query(input: &str) -> VResult<'_, KqlQuery> {
     ))
 }
 
-/// `AS OF SEQ ...` — the cognitive history the read runs against (Spec §48.1).
+/// `[ AS OF SEQ ... ]` — the cognitive history the read runs against (Spec §48.1).
 ///
 /// The sequence is the only historical axis: a transaction id or a wall-clock
 /// instant is resolved to one first (`DESCRIBE TRANSACTION`, `DESCRIBE SNAPSHOT
 /// AT TIME`), so the read itself names the coordinate it ran against. Shared
 /// with META, which uses the same clause on `DESCRIBE SNAPSHOT`, `DESCRIBE
 /// SCHEMA ENVIRONMENT` and `EXPORT CAPSULE`.
-pub(crate) fn as_of_clause(input: &str) -> VResult<'_, AsOf> {
-    let (after, _) = ws(words(&["AS", "OF"])).parse(input)?;
-    let Ok((after, _)) = ws(word("SEQ")).parse(after) else {
-        return fail(
-            after,
+pub(crate) fn as_of_clause(input: &str) -> Parsed<'_, Option<AsOf>> {
+    let Some(input) = eat(input, &["AS", "OF"]) else {
+        return Ok((input, None));
+    };
+    match eat(input, &["SEQ"]) {
+        Some(input) => map(scalar(input), |seq| Some(AsOf::Seq(seq))),
+        None => fail(
+            input,
             "SEQ: AS OF SEQ is the only historical axis — resolve a transaction id through \
              DESCRIBE TRANSACTION and an instant through DESCRIBE SNAPSHOT AT TIME",
-        );
-    };
-    map(cut(ws(scalar)), AsOf::Seq).parse(after)
+        ),
+    }
 }
 
 /// `projection_expression = aggregate_expression | expression`
@@ -84,19 +72,41 @@ pub(crate) fn as_of_clause(input: &str) -> VResult<'_, AsOf> {
 /// `ORDER BY` name the same columns, so they read them with the same rule.
 fn projection_expression(
     input: &str,
-) -> VResult<'_, (DotPathVar, Option<AggregationFunction>, bool)> {
-    alt((
-        map(aggregate_call, |(func, distinct, var)| {
-            (var, Some(func), distinct)
-        }),
-        map(dot_path_var, |var| (var, None, false)),
-    ))
-    .parse(input)
+) -> Parsed<'_, (DotPathVar, Option<AggregationFunction>, bool)> {
+    const AGGREGATES: &[(&str, AggregationFunction)] = &[
+        ("COUNT", AggregationFunction::Count),
+        ("SUM", AggregationFunction::Sum),
+        ("AVG", AggregationFunction::Avg),
+        ("MIN", AggregationFunction::Min),
+        ("MAX", AggregationFunction::Max),
+    ];
+    if first(input) == b'?' {
+        return map(dot_path_var(input), |var| (var, None, false));
+    }
+    let aggregate = identifier(input)
+        .ok()
+        .and_then(|(rest, name)| Some((rest, named(AGGREGATES, name)?)));
+    let Some((rest, func)) = aggregate else {
+        return fail(
+            input,
+            "a ?variable, one of its fields, or an aggregate over one: COUNT, SUM, AVG, MIN or MAX",
+        );
+    };
+    let (rest, ()) = symbol(rest, '(')?;
+    let distinct = eat(rest, &["DISTINCT"]);
+    let argument = distinct.unwrap_or(rest);
+    let (rest, var) = expecting(
+        "the aggregated ?variable or field",
+        argument,
+        dot_path_var(argument),
+    )?;
+    let (rest, ()) = symbol(rest, ')')?;
+    Ok((rest, (var, Some(func), distinct.is_some())))
 }
 
-fn find_expression(input: &str) -> VResult<'_, FindExpression> {
+fn find_expression(input: &str) -> Parsed<'_, FindExpression> {
     map(
-        projection_expression,
+        projection_expression(input),
         |(var, aggregation, distinct)| match aggregation {
             Some(func) => FindExpression::Aggregation {
                 func,
@@ -106,60 +116,49 @@ fn find_expression(input: &str) -> VResult<'_, FindExpression> {
             None => FindExpression::Variable(var),
         },
     )
-    .parse(input)
+}
+
+/// `order_item { "," order_item }`
+fn order_items(input: &str) -> Parsed<'_, Vec<OrderByItem>> {
+    let mut items = Vec::new();
+    let mut input = input;
+    loop {
+        let (rest, item) = order_item(input)?;
+        items.push(item);
+        match trivia(rest).strip_prefix(',') {
+            Some(next) => input = trivia(next),
+            None => return Ok((rest, items)),
+        }
+    }
 }
 
 /// `order_item = projection_expression [ "ASC" | "DESC" ]`
-fn order_item(input: &str) -> VResult<'_, OrderByItem> {
-    let (input, (variable, aggregation, distinct)) = projection_expression(input)?;
-    let (input, direction) = opt(ws(alt((
-        value(OrderDirection::Asc, word("ASC")),
-        value(OrderDirection::Desc, word("DESC")),
-    ))))
-    .parse(input)?;
-
+fn order_item(input: &str) -> Parsed<'_, OrderByItem> {
+    const DIRECTIONS: &[(&[&str], OrderDirection)] = &[
+        (&["ASC"], OrderDirection::Asc),
+        (&["DESC"], OrderDirection::Desc),
+    ];
+    let (rest, (variable, aggregation, distinct)) = projection_expression(input)?;
+    let (rest, direction) = eat_one_of(rest, DIRECTIONS).unwrap_or((rest, OrderDirection::Asc));
     Ok((
-        input,
+        rest,
         OrderByItem {
             variable,
-            direction: direction.unwrap_or_default(),
+            direction,
             aggregation,
             distinct,
         },
     ))
 }
 
-/// `aggregate_expression = aggregate_name "(" [ "DISTINCT" ] expression ")"`
-fn aggregate_call(input: &str) -> VResult<'_, (AggregationFunction, bool, DotPathVar)> {
-    const AGGREGATES: &[(&str, AggregationFunction)] = &[
-        ("COUNT", AggregationFunction::Count),
-        ("SUM", AggregationFunction::Sum),
-        ("AVG", AggregationFunction::Avg),
-        ("MIN", AggregationFunction::Min),
-        ("MAX", AggregationFunction::Max),
-    ];
-    let (rest, name) = identifier(input)?;
-    let Some(func) = named(AGGREGATES, name) else {
-        return fail(input, "an aggregate: COUNT, SUM, AVG, MIN or MAX");
-    };
-    let (rest, (distinct, var)) = cut(parenthesized((
-        map(opt(ws(word("DISTINCT"))), |d| d.is_some()),
-        ws(dot_path_var),
-    )))
-    .parse(rest)?;
-    Ok((rest, (func, distinct, var)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ast::{Scalar, WhereClause};
+    use crate::parse_kql;
 
     fn kql(input: &str) -> KqlQuery {
-        let (rest, query) =
-            parse_kql_query(input).unwrap_or_else(|e| panic!("failed to parse:\n{input}\n{e}"));
-        assert!(rest.trim().is_empty(), "unconsumed input {rest:?}");
-        query
+        parse_kql(input).unwrap_or_else(|e| panic!("failed to parse:\n{input}\n{e}"))
     }
 
     #[test]
@@ -222,7 +221,7 @@ mod tests {
             r#"FIND(?x) WHERE { ?x {type: "T"} } AS OF TX "tx-1""#,
             r#"FIND(?x) WHERE { ?x {type: "T"} } AS OF TIME "2026-01-01T00:00:00Z""#,
         ] {
-            let err = crate::parse_kql(source).expect_err("not a history axis");
+            let err = parse_kql(source).expect_err("not a history axis");
             assert!(err.message.contains("SEQ"), "{err}");
         }
     }
@@ -231,11 +230,10 @@ mod tests {
     fn a_malformed_aggregate_is_reported_where_it_breaks() {
         // The projection is committed once the aggregate's name is read, so
         // the error points inside the call rather than at a missing `?var`.
-        let err = crate::parse_kql(r#"FIND(COUNT(?x.)) WHERE { ?x {a: 1} }"#)
-            .expect_err("truncated path");
+        let err = parse_kql(r#"FIND(COUNT(?x.)) WHERE { ?x {a: 1} }"#).expect_err("truncated path");
         assert!(err.message.contains("column 15"), "{err}");
         assert!(!err.message.contains("a variable such as"), "{err}");
-        assert!(crate::parse_kql(r#"find(count(?x)) where { ?x {a: 1} }"#).is_ok());
+        assert!(parse_kql(r#"find(count(?x)) where { ?x {a: 1} }"#).is_ok());
     }
 
     #[test]
@@ -247,9 +245,9 @@ mod tests {
 
     #[test]
     fn a_projection_must_name_a_column() {
-        assert!(parse_kql_query(r#"FIND("literal") WHERE { ?x {a: 1} }"#).is_err());
-        assert!(parse_kql_query(r#"FIND(1 + 1) WHERE { ?x {a: 1} }"#).is_err());
-        assert!(parse_kql_query(r#"FIND() WHERE { ?x {a: 1} }"#).is_err());
+        assert!(parse_kql(r#"FIND("literal") WHERE { ?x {a: 1} }"#).is_err());
+        assert!(parse_kql(r#"FIND(1 + 1) WHERE { ?x {a: 1} }"#).is_err());
+        assert!(parse_kql(r#"FIND() WHERE { ?x {a: 1} }"#).is_err());
     }
 
     #[test]

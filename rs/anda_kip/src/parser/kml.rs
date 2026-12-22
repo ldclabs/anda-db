@@ -8,30 +8,25 @@
 //! - the mutation guards run, so a command that would ask an engine to rewrite
 //!   immutable epistemic payload is rejected before it reaches one.
 
-use nom::{
-    Parser,
-    branch::alt,
-    character::complete::char,
-    combinator::{cut, map, opt, value},
-    multi::many0,
-    sequence::preceded,
-};
 use std::collections::BTreeSet;
 
 use super::common::{
-    Flavor, KeyFault, VResult, assignments, bound_object, braced, collect_bound_object_handles,
+    Flavor, KeyFault, assignments, bound_object, collect_bound_object_handles,
     collect_mutation_value_handles, collect_mutation_value_paths, collect_where_variables,
-    element_ref, fail, handle, key_fault, mutation_value, object_matcher, opt_after, parenthesized,
-    proposition_matcher, quoted_string, scalar, spanned, symbol_ref, unset_field_set, where_block,
-    word, words, ws,
+    element_ref, key_fault, mutation_value, object_matcher, proposition_matcher, scalar,
+    symbol_ref, unset_field_set, variable, where_block,
+};
+use super::lexer::{
+    Parsed, block, eat, eat_one_of, fail, first, map, opt_after, quoted_string, symbol, trivia,
+    words,
 };
 use crate::ast::{
     Assignments, BoundValue, ConceptCreate, ConceptUpsert, DefineCommand, DefineKind, DotPathVar,
     ElementRef, EnsureProposition, ExpectVersion, FacetAssignment, FacetUnset, KipValue,
     KmlStatement, MatchValue, MergeConcept, MutationClause, MutationValue, ObjectMatcher, PredAtom,
-    PropositionMatcher, PropositionTriple, RecordCreate, Scalar, SetRetention, StructuralEdge,
-    StructuralRemoval, SymbolRef, Term, Transition, UpdateAction, UpdateExpr, UpdateStatement,
-    VersionPlane, WhereClause, transition_state,
+    PredTerm, PropositionMatcher, PurgePayloadStatement, PurgeStatement, RecordCreate, Scalar,
+    SetRetention, StructuralEdge, StructuralRemoval, SymbolRef, Term, Transition, UpdateAction,
+    UpdateExpr, UpdateStatement, VersionPlane, WhereClause, transition_state,
 };
 use crate::error::KipError;
 
@@ -64,241 +59,217 @@ const EVIDENCE_IMMUTABLE: &[&str] = &[
 /// A Proposition tuple is immutable after creation (Spec §12.5).
 const PROPOSITION_IMMUTABLE: &[&str] = &["subject", "predicate", "object"];
 
-/// Parses a KML statement: a `MUTATE` block, or a single mutation that is still
-/// a one-clause transaction.
-pub(crate) fn parse_kml_statement(input: &str) -> VResult<'_, KmlStatement> {
+/// Every mutation that is one clause: its opening keywords, and the rule for
+/// what follows. `ASSERT` is not here because it stands for several clauses.
+type Rule<T> = for<'a> fn(&'a str) -> Parsed<'a, T>;
+const MUTATIONS: &[(&[&str], Rule<MutationClause>)] = &[
+    (&["CREATE", "CONCEPT"], |i| {
+        map(create_concept(i), MutationClause::CreateConcept)
+    }),
+    (&["CREATE", "EVIDENCE"], |i| {
+        map(create_record(i), MutationClause::CreateEvidence)
+    }),
+    (&["CREATE", "ASSERTION"], |i| {
+        map(create_record(i), MutationClause::CreateAssertion)
+    }),
+    (&["CREATE", "ACTIVITY"], |i| {
+        map(create_record(i), MutationClause::CreateActivity)
+    }),
+    (&["UPSERT", "CONCEPT"], |i| {
+        map(upsert_concept(i), MutationClause::UpsertConcept)
+    }),
+    (&["ENSURE", "PROPOSITION"], |i| {
+        map(ensure_proposition(i), MutationClause::EnsureProposition)
+    }),
+    (&["UPDATE"], |i| {
+        map(update_statement(i), MutationClause::Update)
+    }),
+    (&["TRANSITION"], |i| {
+        map(transition_statement(i), MutationClause::Transition)
+    }),
+    (&["SET", "RETENTION"], |i| {
+        map(set_retention(i), MutationClause::SetRetention)
+    }),
+    // Before `PURGE`, whose target `PAYLOAD` would otherwise be read as.
+    (&["PURGE", "PAYLOAD"], |i| {
+        map(purge_payload_statement(i), MutationClause::PurgePayload)
+    }),
+    (&["PURGE"], |i| {
+        map(purge_statement(i), MutationClause::Purge)
+    }),
+    (&["MERGE", "CONCEPT"], |i| {
+        map(merge_concept(i), MutationClause::MergeConcept)
+    }),
+];
+
+/// The KML statement `input` opens with — a `MUTATE` block, a single mutation
+/// that is still a one-clause transaction, or a `DEFINE` — or `None` when it
+/// opens with none.
+pub(crate) fn statement(input: &str) -> Option<Parsed<'_, KmlStatement>> {
     // DEFINE changes the Schema Environment every later clause resolves
     // against, so it is a statement of its own (Spec §20.16).
-    if let Ok((rest, _)) = ws(word("DEFINE")).parse(input) {
-        let (rest, define) = cut(define_body).parse(rest)?;
-        return Ok((
-            rest,
-            KmlStatement {
-                explicit_transaction: false,
-                clauses: vec![MutationClause::Define(define)],
-            },
-        ));
-    }
-    if let Ok((rest, _)) = ws(word("MUTATE")).parse(input) {
-        let (rest, groups) = cut(braced(many0(ws(mutation_clause)))).parse(rest)?;
-        if groups.is_empty() {
-            return fail(input, "at least one mutation inside MUTATE { ... }");
-        }
-        let clauses = flatten(groups);
-        return Ok((
-            rest,
-            KmlStatement {
-                explicit_transaction: true,
-                clauses,
-            },
-        ));
-    }
-
-    let (rest, group) = ws(mutation_clause).parse(input)?;
-    Ok((
-        rest,
-        KmlStatement {
+    if let Some(rest) = eat(input, &["DEFINE"]) {
+        return Some(map(define(rest), |define| KmlStatement {
             explicit_transaction: false,
-            clauses: flatten(vec![group]),
-        },
-    ))
-}
-
-/// Only ASSERT needs deferred lowering to assign its synthetic handle.
-enum ClauseGroup {
-    Single(MutationClause),
-    Assert {
-        written_handle: Option<String>,
-        triple: (Term, PredAtom, Term),
-        members: Box<AssertMembers>,
-        superseding: Option<ElementRef>,
-    },
-}
-
-fn flatten(groups: Vec<ClauseGroup>) -> Vec<MutationClause> {
-    let mut clauses = Vec::with_capacity(groups.len());
-    for (seq, group) in groups.into_iter().enumerate() {
-        match group {
-            ClauseGroup::Single(clause) => clauses.push(clause),
-            ClauseGroup::Assert {
-                written_handle,
-                triple,
-                members,
-                superseding,
-            } => {
-                // `#` cannot occur in a source identifier; seq separates the
-                // generated handles of otherwise anonymous ASSERT clauses.
-                let assertion_handle = written_handle.unwrap_or_else(|| format!("#assert{seq}"));
-                let proposition_handle = format!("{assertion_handle}#proposition");
-                clauses.push(MutationClause::EnsureProposition(EnsureProposition {
-                    handle: Some(proposition_handle.clone()),
-                    subject: triple.0,
-                    predicate: triple.1,
-                    object: triple.2,
-                    expect_versions: Vec::new(),
-                }));
-                clauses.push(MutationClause::CreateAssertion(
-                    members.into_record(assertion_handle.clone(), proposition_handle),
-                ));
-                if let Some(target) = superseding {
-                    clauses.push(MutationClause::Transition(Transition {
-                        target,
-                        to: Scalar::Literal(KipValue::String(transition_state::SUPERSEDED.into())),
-                        by: Some(ElementRef::Handle(assertion_handle)),
-                        set_fields: None,
-                        set_structural: None,
-                        where_clauses: None,
-                        limit: None,
-                        expect_versions: Vec::new(),
-                    }));
-                }
-            }
-        }
+            clauses: vec![MutationClause::Define(define)],
+        }));
     }
-    clauses
+    let mut clauses = Vec::new();
+    let explicit_transaction = eat(input, &["MUTATE"]);
+    let parsed = match explicit_transaction {
+        Some(rest) => mutate_block(rest, &mut clauses),
+        None => mutation(input, 0, &mut clauses)?,
+    };
+    Some(map(parsed, |()| KmlStatement {
+        explicit_transaction: explicit_transaction.is_some(),
+        clauses,
+    }))
 }
 
-fn single(clause: MutationClause) -> ClauseGroup {
-    ClauseGroup::Single(clause)
-}
-
-fn mutation_clause(input: &str) -> VResult<'_, ClauseGroup> {
-    alt((
-        map(create_concept, |c| single(MutationClause::CreateConcept(c))),
-        map(upsert_concept, |c| single(MutationClause::UpsertConcept(c))),
-        map(ensure_proposition, |c| {
-            single(MutationClause::EnsureProposition(c))
-        }),
-        assert_statement,
-        map(create_record, |(kind, record)| {
-            single(match kind {
-                RecordKind::Evidence => MutationClause::CreateEvidence(record),
-                RecordKind::Assertion => MutationClause::CreateAssertion(record),
-                RecordKind::Activity => MutationClause::CreateActivity(record),
-            })
-        }),
-        map(update_statement, |c| single(MutationClause::Update(c))),
-        map(transition_statement, |c| {
-            single(MutationClause::Transition(c))
-        }),
-        map(set_retention, |c| single(MutationClause::SetRetention(c))),
-        // Before `purge_statement`, which cuts after its verb: `PURGE PAYLOAD`
-        // would otherwise reach `cut(element_ref)` on the word `PAYLOAD` and
-        // abort the whole alternation instead of falling through.
-        map(purge_payload_statement, |c| {
-            single(MutationClause::PurgePayload(c))
-        }),
-        map(purge_statement, |c| single(MutationClause::Purge(c))),
-        map(merge_concept, |c| single(MutationClause::MergeConcept(c))),
-        // Only reachable inside MUTATE: a standalone DEFINE is taken first.
-        preceded(ws(word("DEFINE")), |i| {
+/// `"{" mutation { mutation } "}"`
+fn mutate_block<'a>(input: &'a str, clauses: &mut Vec<MutationClause>) -> Parsed<'a, ()> {
+    let mut seq = 0;
+    let (rest, written) = block(input, |at| {
+        let parsed = mutation(at, seq, clauses).unwrap_or_else(|| {
+            if eat(at, &["DEFINE"]).is_some() {
+                return fail(
+                    at,
+                    "a mutation: DEFINE is a standalone operation and cannot appear inside MUTATE",
+                );
+            }
             fail(
-                i,
-                "a mutation: DEFINE is a standalone operation and cannot appear inside MUTATE",
+                at,
+                "a mutation — CREATE, UPSERT CONCEPT, ENSURE PROPOSITION, ASSERT, UPDATE, \
+                 TRANSITION, SET RETENTION, PURGE or MERGE CONCEPT — or `}`",
             )
-        }),
-    ))
-    .parse(input)
+        });
+        seq += 1;
+        parsed
+    })?;
+    if written.is_empty() {
+        return fail(input, "at least one mutation inside MUTATE { ... }");
+    }
+    Ok((rest, ()))
+}
+
+/// Appends the clauses of the mutation `input` opens with, the `seq`-th of its
+/// transaction, or returns `None` when it opens with none.
+fn mutation<'a>(
+    input: &'a str,
+    seq: usize,
+    clauses: &mut Vec<MutationClause>,
+) -> Option<Parsed<'a, ()>> {
+    if let Some(rest) = eat(input, &["ASSERT"]) {
+        return Some(assert_statement(rest, seq, clauses));
+    }
+    let (rest, rule) = eat_one_of(input, MUTATIONS)?;
+    Some(map(rule(rest), |clause| clauses.push(clause)))
+}
+
+/// `variable` used as a mutation-local handle.
+fn handle(input: &str) -> Parsed<'_, String> {
+    match first(input) {
+        b'?' => variable(input),
+        _ => fail(input, "a local handle such as ?name for what is created"),
+    }
+}
+
+/// `[ handle ]`
+fn opt_handle(input: &str) -> Parsed<'_, Option<String>> {
+    match first(input) {
+        b'?' => map(variable(input), Some),
+        _ => Ok((input, None)),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Shared mutation clauses
 // ---------------------------------------------------------------------------
 
-/// One clause of a `{ ... }` mutation body, before it is folded into a struct.
+/// One clause of a mutation: what identifies the element, or a change to it.
 enum BodyClause {
     Type(SymbolRef),
     ClientKey(Scalar),
     Name(Scalar),
-    Match(crate::ast::ObjectMatcher),
-    SetFields(Assignments),
-    SetAttributes(Assignments),
-    SetFacet(FacetAssignment),
-    UnsetAttributes(Vec<String>),
-    UnsetFacet(FacetUnset),
-    SetStructural(Vec<StructuralEdge>),
-    UnsetStructural(Vec<StructuralRemoval>),
+    Match(ObjectMatcher),
+    Action(UpdateAction),
 }
 
-fn body_clause(input: &str) -> VResult<'_, BodyClause> {
-    alt((
-        map(
-            preceded(ws(words(&["CLIENT", "KEY"])), cut(ws(scalar))),
-            BodyClause::ClientKey,
-        ),
-        map(
-            preceded(ws(words(&["SET", "FIELDS"])), cut(ws(assignments))),
-            BodyClause::SetFields,
-        ),
-        map(
-            preceded(ws(words(&["SET", "ATTRIBUTES"])), cut(ws(assignments))),
-            BodyClause::SetAttributes,
-        ),
-        map(
-            preceded(
-                ws(words(&["SET", "FACET"])),
-                cut((ws(symbol_ref), ws(assignments))),
-            ),
-            |(facet, values)| BodyClause::SetFacet(FacetAssignment { facet, values }),
-        ),
-        map(
-            preceded(ws(words(&["SET", "STRUCTURAL"])), cut(structural_edges)),
-            BodyClause::SetStructural,
-        ),
-        map(
-            preceded(
-                ws(words(&["UNSET", "ATTRIBUTES"])),
-                cut(ws(unset_field_set)),
-            ),
-            BodyClause::UnsetAttributes,
-        ),
-        map(
-            preceded(
-                ws(words(&["UNSET", "FACET"])),
-                cut((ws(symbol_ref), ws(unset_field_set))),
-            ),
-            |(facet, fields)| BodyClause::UnsetFacet(FacetUnset { facet, fields }),
-        ),
-        map(
-            preceded(
-                ws(words(&["UNSET", "STRUCTURAL"])),
-                cut(structural_removals),
-            ),
-            BodyClause::UnsetStructural,
-        ),
-        map(
-            preceded(ws(word("TYPE")), cut(ws(symbol_ref))),
-            BodyClause::Type,
-        ),
-        map(
-            preceded(ws(word("NAME")), cut(ws(scalar))),
-            BodyClause::Name,
-        ),
-        map(
-            preceded(
-                ws(word("MATCH")),
-                cut(ws(|i| object_matcher(i, Flavor::Exact))),
-            ),
-            BodyClause::Match,
-        ),
-    ))
-    .parse(input)
+/// How one kind of clause is written. Each mutation lists the kinds it admits,
+/// so a clause it does not admit is refused before anything in it is read.
+type ClauseRule = (&'static [&'static str], Rule<BodyClause>);
+
+const TYPE: ClauseRule = (&["TYPE"], |i| map(symbol_ref(i), BodyClause::Type));
+const CLIENT_KEY: ClauseRule = (&["CLIENT", "KEY"], |i| {
+    map(scalar(i), BodyClause::ClientKey)
+});
+const NAME: ClauseRule = (&["NAME"], |i| map(scalar(i), BodyClause::Name));
+const MATCH: ClauseRule = (&["MATCH"], |i| {
+    map(object_matcher(i, Flavor::Exact), BodyClause::Match)
+});
+const SET_FIELDS: ClauseRule = (&["SET", "FIELDS"], |i| {
+    map(assignments(i), |values| {
+        BodyClause::Action(UpdateAction::SetFields(values))
+    })
+});
+const SET_ATTRIBUTES: ClauseRule = (&["SET", "ATTRIBUTES"], |i| {
+    map(assignments(i), |values| {
+        BodyClause::Action(UpdateAction::SetAttributes(values))
+    })
+});
+const SET_FACET: ClauseRule = (&["SET", "FACET"], |i| {
+    let (i, facet) = symbol_ref(i)?;
+    map(assignments(i), |values| {
+        BodyClause::Action(UpdateAction::SetFacet(FacetAssignment { facet, values }))
+    })
+});
+const SET_STRUCTURAL: ClauseRule = (&["SET", "STRUCTURAL"], |i| {
+    map(block(i, structural_edge), |edges| {
+        BodyClause::Action(UpdateAction::SetStructural(edges))
+    })
+});
+const UNSET_ATTRIBUTES: ClauseRule = (&["UNSET", "ATTRIBUTES"], |i| {
+    map(unset_field_set(i), |fields| {
+        BodyClause::Action(UpdateAction::UnsetAttributes(fields))
+    })
+});
+const UNSET_FACET: ClauseRule = (&["UNSET", "FACET"], |i| {
+    let (i, facet) = symbol_ref(i)?;
+    map(unset_field_set(i), |fields| {
+        BodyClause::Action(UpdateAction::UnsetFacet(FacetUnset { facet, fields }))
+    })
+});
+const UNSET_STRUCTURAL: ClauseRule = (&["UNSET", "STRUCTURAL"], |i| {
+    map(structural_removals(i), |removals| {
+        BodyClause::Action(UpdateAction::UnsetStructural(removals))
+    })
+});
+
+/// `( "field", target )`, the entry both structural clauses list.
+fn structural_entry(input: &str) -> Parsed<'_, (SymbolRef, MutationValue)> {
+    let (input, ()) = symbol(input, '(')?;
+    let (input, field) = symbol_ref(input)?;
+    let (input, ()) = symbol(input, ',')?;
+    let (input, value) = mutation_value(input)?;
+    let (input, ()) = symbol(input, ')')?;
+    Ok((input, (field, value)))
 }
 
 /// `SET STRUCTURAL { ("field", target) {options} ... }`
-fn structural_edges(input: &str) -> VResult<'_, Vec<StructuralEdge>> {
-    braced(many0(ws(map(
-        (
-            parenthesized((ws(symbol_ref), preceded(ws(char(',')), ws(mutation_value)))),
-            opt(ws(super::common::bound_object)),
-        ),
-        |((field, value), options)| StructuralEdge {
+fn structural_edge(input: &str) -> Parsed<'_, StructuralEdge> {
+    let (input, (field, value)) = structural_entry(input)?;
+    let (input, options) = match first(input) {
+        b'{' => map(bound_object(input), Some)?,
+        _ => (input, None),
+    };
+    Ok((
+        input,
+        StructuralEdge {
             field,
             value,
             options,
         },
-    ))))
-    .parse(input)
+    ))
 }
 
 /// `UNSET STRUCTURAL { ("field", target) ... }`
@@ -306,12 +277,13 @@ fn structural_edges(input: &str) -> VResult<'_, Vec<StructuralEdge>> {
 /// An entry is the `SET STRUCTURAL` entry without its options object: removal is
 /// per reference, ordered fields re-densify, and cardinality is validated at
 /// commit (Spec §17.5).
-fn structural_removals(input: &str) -> VResult<'_, Vec<StructuralRemoval>> {
-    let (rest, removals) = braced(many0(ws(map(
-        parenthesized((ws(symbol_ref), preceded(ws(char(',')), ws(mutation_value)))),
-        |(field, value)| StructuralRemoval { field, value },
-    ))))
-    .parse(input)?;
+fn structural_removals(input: &str) -> Parsed<'_, Vec<StructuralRemoval>> {
+    let (rest, removals) = block(input, |i| {
+        map(structural_entry(i), |(field, value)| StructuralRemoval {
+            field,
+            value,
+        })
+    })?;
     if removals.is_empty() {
         return fail(
             input,
@@ -321,43 +293,43 @@ fn structural_removals(input: &str) -> VResult<'_, Vec<StructuralRemoval>> {
     Ok((rest, removals))
 }
 
-/// `EXPECT VERSION n [OF ATTRIBUTES | STRUCTURAL | RETENTION | FACET "X"]`
-fn expect_version_clause(input: &str) -> VResult<'_, ExpectVersion> {
-    let (input, _) = ws(words(&["EXPECT", "VERSION"])).parse(input)?;
-    let (input, version) = cut(ws(scalar)).parse(input)?;
-    let (input, plane) = opt_after(&["OF"], ws(version_plane)).parse(input)?;
-    Ok((input, ExpectVersion { version, plane }))
-}
-
-fn version_plane(input: &str) -> VResult<'_, VersionPlane> {
-    alt((
-        value(VersionPlane::Attributes, word("ATTRIBUTES")),
-        value(VersionPlane::Structural, word("STRUCTURAL")),
-        value(VersionPlane::Retention, word("RETENTION")),
-        map(
-            preceded(ws(word("FACET")), cut(ws(symbol_ref))),
-            VersionPlane::Facet,
-        ),
-    ))
-    .parse(input)
-}
-
-/// `{ expect_version_clause }` — the trailing guards every mutation ends with
-/// (Spec §52.8), at most one per plane (§35.1).
-fn expect_version_clauses(input: &str) -> VResult<'_, Vec<ExpectVersion>> {
-    let (rest, guards) = many0(ws(spanned(expect_version_clause))).parse(input)?;
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::with_capacity(guards.len());
-    for (position, guard) in guards {
-        if !seen.insert(guard.plane_key()) {
+/// `{ EXPECT VERSION n [OF ATTRIBUTES | STRUCTURAL | RETENTION | FACET "X"] }` —
+/// the trailing guards every mutation ends with (Spec §52.8), at most one per
+/// plane (§35.1).
+fn expect_version_clauses(input: &str) -> Parsed<'_, Vec<ExpectVersion>> {
+    let mut guards: Vec<ExpectVersion> = Vec::new();
+    let mut input = trivia(input);
+    while let Some(rest) = eat(input, &["EXPECT", "VERSION"]) {
+        let (rest, version) = scalar(rest)?;
+        let (rest, plane) = opt_after(rest, &["OF"], version_plane)?;
+        let guard = ExpectVersion { version, plane };
+        if guards.iter().any(|g| g.plane_key() == guard.plane_key()) {
             return fail(
-                position,
+                input,
                 "one EXPECT VERSION guard per plane: two guards on one plane cannot both be meant",
             );
         }
-        out.push(guard);
+        guards.push(guard);
+        input = trivia(rest);
     }
-    Ok((rest, out))
+    Ok((input, guards))
+}
+
+fn version_plane(input: &str) -> Parsed<'_, VersionPlane> {
+    if let Some(input) = eat(input, &["ATTRIBUTES"]) {
+        Ok((input, VersionPlane::Attributes))
+    } else if let Some(input) = eat(input, &["STRUCTURAL"]) {
+        Ok((input, VersionPlane::Structural))
+    } else if let Some(input) = eat(input, &["RETENTION"]) {
+        Ok((input, VersionPlane::Retention))
+    } else if let Some(input) = eat(input, &["FACET"]) {
+        map(symbol_ref(input), VersionPlane::Facet)
+    } else {
+        fail(
+            input,
+            "a version plane: ATTRIBUTES, STRUCTURAL, RETENTION or FACET \"name\"",
+        )
+    }
 }
 
 /// Re-checks the one-guard-per-plane rule on a tree that did not come through
@@ -376,12 +348,13 @@ fn check_guards(guards: &[ExpectVersion]) -> Result<(), KipError> {
     Ok(())
 }
 
-/// Folds a body into typed slots, rejecting a second clause for a single slot.
+/// A mutation body folded into typed slots.
+#[derive(Default)]
 struct Body {
     r#type: Option<SymbolRef>,
     client_key: Option<Scalar>,
     name: Option<Scalar>,
-    r#match: Option<crate::ast::ObjectMatcher>,
+    r#match: Option<ObjectMatcher>,
     set_fields: Option<Assignments>,
     set_attributes: Option<Assignments>,
     set_facets: Vec<FacetAssignment>,
@@ -391,65 +364,55 @@ struct Body {
     unset_structural: Option<Vec<StructuralRemoval>>,
 }
 
-fn parse_body<'a>(input: &'a str, allowed: &'static [&'static str]) -> VResult<'a, Body> {
-    let (rest, clauses) = braced(many0(ws(spanned(body_clause)))).parse(input)?;
-
-    let mut body = Body {
-        r#type: None,
-        client_key: None,
-        name: None,
-        r#match: None,
-        set_fields: None,
-        set_attributes: None,
-        set_facets: Vec::new(),
-        unset_attributes: None,
-        unset_facets: Vec::new(),
-        set_structural: None,
-        unset_structural: None,
-    };
-
-    for (position, clause) in clauses {
-        let (label, duplicate) = match clause {
-            BodyClause::Type(v) => ("TYPE", body.r#type.replace(v).is_some()),
-            BodyClause::ClientKey(v) => ("CLIENT KEY", body.client_key.replace(v).is_some()),
-            BodyClause::Name(v) => ("NAME", body.name.replace(v).is_some()),
-            BodyClause::Match(v) => ("MATCH", body.r#match.replace(v).is_some()),
-            BodyClause::SetFields(v) => ("SET FIELDS", body.set_fields.replace(v).is_some()),
-            BodyClause::SetAttributes(v) => {
-                ("SET ATTRIBUTES", body.set_attributes.replace(v).is_some())
-            }
-            BodyClause::SetFacet(v) => {
-                body.set_facets.push(v);
-                ("SET FACET", false)
-            }
-            BodyClause::UnsetAttributes(v) => (
-                "UNSET ATTRIBUTES",
-                body.unset_attributes.replace(v).is_some(),
-            ),
-            BodyClause::UnsetFacet(v) => {
-                body.unset_facets.push(v);
-                ("UNSET FACET", false)
-            }
-            BodyClause::SetStructural(v) => {
-                ("SET STRUCTURAL", body.set_structural.replace(v).is_some())
-            }
-            BodyClause::UnsetStructural(v) => (
-                "UNSET STRUCTURAL",
-                body.unset_structural.replace(v).is_some(),
-            ),
-        };
-
-        if duplicate {
-            return fail(
-                position,
-                "at most one clause of this kind in a mutation body",
-            );
+impl Body {
+    /// Takes one clause in, or reports that its single slot is already filled.
+    fn add(&mut self, clause: BodyClause) -> bool {
+        fn fill<T>(slot: &mut Option<T>, value: T) -> bool {
+            slot.replace(value).is_none()
         }
-        if !allowed.contains(&label) {
-            return fail(position, "a clause this mutation admits");
+        match clause {
+            BodyClause::Type(v) => fill(&mut self.r#type, v),
+            BodyClause::ClientKey(v) => fill(&mut self.client_key, v),
+            BodyClause::Name(v) => fill(&mut self.name, v),
+            BodyClause::Match(v) => fill(&mut self.r#match, v),
+            BodyClause::Action(action) => match action {
+                UpdateAction::SetFields(v) => fill(&mut self.set_fields, v),
+                UpdateAction::SetAttributes(v) => fill(&mut self.set_attributes, v),
+                UpdateAction::UnsetAttributes(v) => fill(&mut self.unset_attributes, v),
+                UpdateAction::SetStructural(v) => fill(&mut self.set_structural, v),
+                UpdateAction::UnsetStructural(v) => fill(&mut self.unset_structural, v),
+                UpdateAction::SetFacet(v) => {
+                    self.set_facets.push(v);
+                    true
+                }
+                UpdateAction::UnsetFacet(v) => {
+                    self.unset_facets.push(v);
+                    true
+                }
+            },
         }
     }
 
+    /// Reads one clause of the kinds in `admitted`, if one comes next.
+    fn read<'a>(&mut self, at: &'a str, admitted: &[ClauseRule]) -> Option<Parsed<'a, ()>> {
+        let (rest, rule) = eat_one_of(at, admitted)?;
+        Some(rule(rest).and_then(|(rest, clause)| {
+            if self.add(clause) {
+                Ok((rest, ()))
+            } else {
+                fail(at, "at most one clause of this kind in a mutation")
+            }
+        }))
+    }
+}
+
+/// `"{" { clause } "}"`, limited to the kinds this mutation admits.
+fn body<'a>(input: &'a str, admitted: &[ClauseRule], expected: &'static str) -> Parsed<'a, Body> {
+    let mut body = Body::default();
+    let (rest, _) = block(input, |at| {
+        body.read(at, admitted)
+            .unwrap_or_else(|| fail(at, expected))
+    })?;
     Ok((rest, body))
 }
 
@@ -457,34 +420,22 @@ fn parse_body<'a>(input: &'a str, allowed: &'static [&'static str]) -> VResult<'
 // CREATE / UPSERT / ENSURE
 // ---------------------------------------------------------------------------
 
-const CONCEPT_CREATE_CLAUSES: &[&str] = &[
-    "TYPE",
-    "CLIENT KEY",
-    "NAME",
-    "SET FIELDS",
-    "SET ATTRIBUTES",
-    "SET FACET",
-    "SET STRUCTURAL",
-];
-
-const CONCEPT_UPSERT_CLAUSES: &[&str] = &[
-    "MATCH",
-    "SET FIELDS",
-    "SET ATTRIBUTES",
-    "SET FACET",
-    "UNSET ATTRIBUTES",
-    "UNSET FACET",
-    "SET STRUCTURAL",
-    "UNSET STRUCTURAL",
-];
-
-const RECORD_CREATE_CLAUSES: &[&str] = &["CLIENT KEY", "SET FIELDS", "SET FACET", "SET STRUCTURAL"];
-
-fn create_concept(input: &str) -> VResult<'_, ConceptCreate> {
-    let (input, _) = ws(words(&["CREATE", "CONCEPT"])).parse(input)?;
-    let (input, handle) = cut(ws(handle)).parse(input)?;
-    let (input, body) = cut(|i| parse_body(i, CONCEPT_CREATE_CLAUSES)).parse(input)?;
-
+fn create_concept(input: &str) -> Parsed<'_, ConceptCreate> {
+    let (input, handle) = handle(input)?;
+    let (input, body) = body(
+        input,
+        &[
+            TYPE,
+            CLIENT_KEY,
+            NAME,
+            SET_FIELDS,
+            SET_ATTRIBUTES,
+            SET_FACET,
+            SET_STRUCTURAL,
+        ],
+        "a clause CREATE CONCEPT admits — TYPE, CLIENT KEY, NAME, SET FIELDS, SET ATTRIBUTES, \
+         SET FACET or SET STRUCTURAL — or `}`",
+    )?;
     Ok((
         input,
         ConceptCreate {
@@ -500,14 +451,24 @@ fn create_concept(input: &str) -> VResult<'_, ConceptCreate> {
     ))
 }
 
-fn upsert_concept(input: &str) -> VResult<'_, ConceptUpsert> {
-    let (input, _) = ws(words(&["UPSERT", "CONCEPT"])).parse(input)?;
-    let (start, handle) = cut(ws(handle)).parse(input)?;
-    let (rest, body) = cut(|i| parse_body(i, CONCEPT_UPSERT_CLAUSES)).parse(start)?;
-    // §52.8: the guard follows the closing brace, where every other mutation
-    // keeps its preconditions.
-    let (rest, expect_versions) = expect_version_clauses(rest)?;
-
+fn upsert_concept(input: &str) -> Parsed<'_, ConceptUpsert> {
+    let (rest, handle) = handle(input)?;
+    let start = trivia(rest);
+    let (rest, body) = body(
+        start,
+        &[
+            MATCH,
+            SET_FIELDS,
+            SET_ATTRIBUTES,
+            SET_FACET,
+            UNSET_ATTRIBUTES,
+            UNSET_FACET,
+            SET_STRUCTURAL,
+            UNSET_STRUCTURAL,
+        ],
+        "a clause UPSERT CONCEPT admits — MATCH, SET FIELDS, or SET / UNSET ATTRIBUTES, FACET or \
+         STRUCTURAL — or `}`; an EXPECT VERSION guard follows the closing brace",
+    )?;
     // Identity for an upsert is `id` or `key`. A name-only match is forbidden
     // because names are mutable grounding state with duplicates allowed, so
     // "the Concept named X" can silently address a different node over time.
@@ -523,7 +484,9 @@ fn upsert_concept(input: &str) -> VResult<'_, ConceptUpsert> {
              a Concept",
         );
     }
-
+    // §52.8: the guard follows the closing brace, where every other mutation
+    // keeps its preconditions.
+    let (rest, expect_versions) = expect_version_clauses(rest)?;
     Ok((
         rest,
         ConceptUpsert {
@@ -550,118 +513,116 @@ fn upsert_has_stable_identity_selector(matcher: &ObjectMatcher) -> bool {
     })
 }
 
-enum RecordKind {
-    Evidence,
-    Assertion,
-    Activity,
-}
-
-fn create_record(input: &str) -> VResult<'_, (RecordKind, RecordCreate)> {
-    let (input, _) = ws(word("CREATE")).parse(input)?;
-    let (input, kind) = ws(alt((
-        map(word("EVIDENCE"), |_| RecordKind::Evidence),
-        map(word("ASSERTION"), |_| RecordKind::Assertion),
-        map(word("ACTIVITY"), |_| RecordKind::Activity),
-    )))
-    .parse(input)?;
-    let (input, handle) = cut(ws(handle)).parse(input)?;
-    let (input, body) = cut(|i| parse_body(i, RECORD_CREATE_CLAUSES)).parse(input)?;
-
+/// `CREATE EVIDENCE | ASSERTION | ACTIVITY`, which share one body.
+fn create_record(input: &str) -> Parsed<'_, RecordCreate> {
+    let (input, handle) = handle(input)?;
+    let (input, body) = body(
+        input,
+        &[CLIENT_KEY, SET_FIELDS, SET_FACET, SET_STRUCTURAL],
+        "a clause this CREATE admits — CLIENT KEY, SET FIELDS, SET FACET or SET STRUCTURAL — \
+         or `}`",
+    )?;
     Ok((
         input,
-        (
-            kind,
-            RecordCreate {
-                handle,
-                client_key: body.client_key,
-                set_fields: body.set_fields,
-                set_facets: body.set_facets,
-                set_structural: body.set_structural,
-            },
-        ),
+        RecordCreate {
+            handle,
+            client_key: body.client_key,
+            set_fields: body.set_fields,
+            set_facets: body.set_facets,
+            set_structural: body.set_structural,
+        },
     ))
 }
 
-fn ensure_proposition(input: &str) -> VResult<'_, EnsureProposition> {
-    let (input, _) = ws(words(&["ENSURE", "PROPOSITION"])).parse(input)?;
-    let (input, handle) = opt(ws(handle)).parse(input)?;
-    let (tuple_at, matcher) = cut(ws(|i| proposition_matcher(i, Flavor::Exact))).parse(input)?;
-    let triple = match creatable_tuple(matcher) {
-        Ok(triple) => triple,
-        Err(ctx) => return fail(input, ctx),
-    };
-    let (rest, expect_versions) = expect_version_clauses(tuple_at)?;
-
+fn ensure_proposition(input: &str) -> Parsed<'_, EnsureProposition> {
+    let (input, handle) = opt_handle(input)?;
+    let (rest, (subject, predicate, object)) = creatable_tuple(input)?;
+    let (rest, expect_versions) = expect_version_clauses(rest)?;
     Ok((
         rest,
         EnsureProposition {
             handle,
-            subject: triple.0,
-            predicate: triple.1,
-            object: triple.2,
+            subject,
+            predicate,
+            object,
             expect_versions,
         },
     ))
 }
 
-/// Resolves the tuple a resolve-or-create statement needs.
+/// The tuple a resolve-or-create statement needs.
 ///
 /// `(id: ...)` is match-only: it names a Proposition that must already exist, so
 /// it cannot drive `ENSURE PROPOSITION` — or the `ASSERT` sugar that desugars
 /// through it — whose job is to create the tuple when it is absent.
-fn creatable_tuple(matcher: PropositionMatcher) -> Result<(Term, PredAtom, Term), &'static str> {
-    let triple: PropositionTriple = match matcher {
-        PropositionMatcher::Id(_) => {
-            return Err(
-                "a (subject, predicate, object) tuple: (id: ...) only matches an existing \
-                 Proposition, and no structure can be created from an id",
-            );
-        }
-        PropositionMatcher::Tuple(triple) => triple,
-    };
-    let atom = match triple.predicate {
-        crate::ast::PredTerm::Atom(atom) => atom,
-        crate::ast::PredTerm::Path(_) => {
-            return Err(
-                "one exact predicate: alternation and hop quantifiers are KQL traversal forms",
-            );
-        }
-    };
-    if matches!(atom, PredAtom::Variable(_)) {
-        return Err(
-            "an exact quoted predicate or :parameter; ?variables are KQL read-pattern syntax",
+fn creatable_tuple(input: &str) -> Parsed<'_, (Term, PredAtom, Term)> {
+    let at = trivia(input);
+    let (rest, matcher) = proposition_matcher(at, Flavor::Exact)?;
+    let PropositionMatcher::Tuple(triple) = matcher else {
+        return fail(
+            at,
+            "a (subject, predicate, object) tuple: (id: ...) only matches an existing \
+             Proposition, and no structure can be created from an id",
         );
+    };
+    match triple.predicate {
+        PredTerm::Atom(atom @ (PredAtom::Literal(_) | PredAtom::Param(_))) => {
+            Ok((rest, (triple.subject, atom, triple.object)))
+        }
+        _ => fail(
+            at,
+            "an exact quoted predicate or :parameter; ?variables, alternation and hop \
+             quantifiers are KQL read-pattern syntax",
+        ),
     }
-    Ok((triple.subject, atom, triple.object))
 }
 
 // ---------------------------------------------------------------------------
 // ASSERT — normative sugar (Spec §55.1)
 // ---------------------------------------------------------------------------
 
-fn assert_statement(input: &str) -> VResult<'_, ClauseGroup> {
-    let (input, _) = ws(word("ASSERT")).parse(input)?;
-    let (input, written_handle) = opt(ws(handle)).parse(input)?;
-    let (members_at, matcher) = cut(ws(|i| proposition_matcher(i, Flavor::Exact))).parse(input)?;
-    let triple = match creatable_tuple(matcher) {
-        Ok(triple) => triple,
-        Err(ctx) => return fail(input, ctx),
-    };
-    let (rest, members) = cut(ws(assignments)).parse(members_at)?;
+fn assert_statement<'a>(
+    input: &'a str,
+    seq: usize,
+    clauses: &mut Vec<MutationClause>,
+) -> Parsed<'a, ()> {
+    let (input, written_handle) = opt_handle(input)?;
+    let (rest, (subject, predicate, object)) = creatable_tuple(input)?;
+    let at = trivia(rest);
+    let (rest, members) = assignments(at)?;
     let members = match AssertMembers::read(members) {
         Ok(members) => members,
-        Err(expected) => return fail(members_at, expected),
+        Err(expected) => return fail(at, expected),
     };
-    let (rest, superseding) = opt_after(&["SUPERSEDING"], ws(element_ref)).parse(rest)?;
-    Ok((
-        rest,
-        ClauseGroup::Assert {
-            written_handle,
-            triple,
-            members: Box::new(members),
-            superseding,
-        },
-    ))
+    let (rest, superseding) = opt_after(rest, &["SUPERSEDING"], element_ref)?;
+
+    // `#` cannot occur in a source identifier; `seq` separates the generated
+    // handles of otherwise anonymous ASSERT clauses.
+    let assertion_handle = written_handle.unwrap_or_else(|| format!("#assert{seq}"));
+    let proposition_handle = format!("{assertion_handle}#proposition");
+    clauses.push(MutationClause::EnsureProposition(EnsureProposition {
+        handle: Some(proposition_handle.clone()),
+        subject,
+        predicate,
+        object,
+        expect_versions: Vec::new(),
+    }));
+    clauses.push(MutationClause::CreateAssertion(
+        members.into_record(assertion_handle.clone(), proposition_handle),
+    ));
+    if let Some(target) = superseding {
+        clauses.push(MutationClause::Transition(Transition {
+            target,
+            to: Scalar::Literal(KipValue::String(transition_state::SUPERSEDED.into())),
+            by: Some(ElementRef::Handle(assertion_handle)),
+            set_fields: None,
+            set_structural: None,
+            where_clauses: None,
+            limit: None,
+            expect_versions: Vec::new(),
+        }));
+    }
+    Ok((rest, ()))
 }
 
 /// The members an `ASSERT` block may carry (§55.1), read once.
@@ -799,30 +760,51 @@ type Selection = (Option<Vec<WhereClause>>, Option<Scalar>, Vec<ExpectVersion>);
 /// `[WHERE {...}] [LIMIT n] {EXPECT VERSION ...}` — how every mutation that can
 /// select by pattern ends: the selection, then its bound (§52.7), then the
 /// guards, last (§52.8).
-fn selection(input: &str) -> VResult<'_, Selection> {
-    let (input, where_clauses) =
-        opt_after(&["WHERE"], |i| where_block(i, Flavor::Exact)).parse(input)?;
-    let (input, limit) = opt_after(&["LIMIT"], ws(scalar)).parse(input)?;
+fn selection(input: &str) -> Parsed<'_, Selection> {
+    let (input, where_clauses) = opt_after(input, &["WHERE"], |i| where_block(i, Flavor::Exact))?;
+    let (input, limit) = opt_after(input, &["LIMIT"], scalar)?;
     let (input, expect_versions) = expect_version_clauses(input)?;
     Ok((input, (where_clauses, limit, expect_versions)))
 }
 
-fn update_statement(input: &str) -> VResult<'_, UpdateStatement> {
-    let (input, _) = ws(word("UPDATE")).parse(input)?;
-    let (start, target) = cut(ws(element_ref)).parse(input)?;
-    let (rest, actions) = many0(ws(update_action)).parse(start)?;
+fn update_statement(input: &str) -> Parsed<'_, UpdateStatement> {
+    const ACTIONS: &[ClauseRule] = &[
+        SET_FIELDS,
+        SET_ATTRIBUTES,
+        SET_FACET,
+        SET_STRUCTURAL,
+        UNSET_ATTRIBUTES,
+        UNSET_FACET,
+        UNSET_STRUCTURAL,
+    ];
+    let (rest, target) = element_ref(input)?;
+    let start = trivia(rest);
+    let mut rest = start;
+    let mut actions = Vec::new();
+    while let Some((next, rule)) = eat_one_of(rest, ACTIONS) {
+        let (next, clause) = rule(next)?;
+        if let BodyClause::Action(action) = clause {
+            actions.push(action);
+        }
+        rest = next;
+    }
     if actions.is_empty() {
         // §52.8: a guard never sits between the target and the actions, so
         // `UPDATE :x EXPECT VERSION :v SET ...` lands here, with no action
         // read — and is refused for the reason it is wrong.
-        if ws(words(&["EXPECT", "VERSION"])).parse(start).is_ok() {
-            return fail(
-                start,
-                "the SET / UNSET actions before EXPECT VERSION: a guard is the trailing clause of a \
-                 mutation, after WHERE and LIMIT",
-            );
-        }
-        return fail(start, "at least one SET or UNSET action");
+        return fail(
+            start,
+            match eat(start, &["EXPECT", "VERSION"]) {
+                Some(_) => {
+                    "the SET / UNSET actions before EXPECT VERSION: a guard is the trailing \
+                     clause of a mutation, after WHERE and LIMIT"
+                }
+                None => {
+                    "at least one SET or UNSET action: SET FIELDS, or SET / UNSET ATTRIBUTES, \
+                     FACET or STRUCTURAL"
+                }
+            },
+        );
     }
     let (rest, (where_clauses, limit, expect_versions)) = selection(rest)?;
 
@@ -833,28 +815,10 @@ fn update_statement(input: &str) -> VResult<'_, UpdateStatement> {
         limit,
         expect_versions,
     };
-    if let Err(ctx) = guard_update(&statement) {
-        return fail(start, ctx);
+    match guard_update(&statement) {
+        Ok(()) => Ok((rest, statement)),
+        Err(expected) => fail(start, expected),
     }
-    Ok((rest, statement))
-}
-
-fn update_action(input: &str) -> VResult<'_, UpdateAction> {
-    map(body_clause, |clause| match clause {
-        BodyClause::SetFields(v) => Some(UpdateAction::SetFields(v)),
-        BodyClause::SetAttributes(v) => Some(UpdateAction::SetAttributes(v)),
-        BodyClause::SetFacet(v) => Some(UpdateAction::SetFacet(v)),
-        BodyClause::UnsetAttributes(v) => Some(UpdateAction::UnsetAttributes(v)),
-        BodyClause::UnsetFacet(v) => Some(UpdateAction::UnsetFacet(v)),
-        BodyClause::SetStructural(v) => Some(UpdateAction::SetStructural(v)),
-        BodyClause::UnsetStructural(v) => Some(UpdateAction::UnsetStructural(v)),
-        _ => None,
-    })
-    .parse(input)
-    .and_then(|(rest, action)| match action {
-        Some(action) => Ok((rest, action)),
-        None => fail(input, "a SET or UNSET action"),
-    })
 }
 
 /// Which Core kind the UPDATE target is bound to, when the WHERE block says.
@@ -1004,49 +968,20 @@ fn guard_immutable_field(field: &str, kind: Option<BoundKind>) -> Result<(), &'s
 /// fixes is the shape: `BY` exactly for `superseded` / `corrected`, and a
 /// finalizing `SET` only on an Activity state. There is no `EXPECT STATE` —
 /// the transition validates the current state itself (§35.3).
-fn transition_statement(input: &str) -> VResult<'_, Transition> {
-    let (input, _) = ws(word("TRANSITION")).parse(input)?;
-    let (input, target) = cut(ws(element_ref)).parse(input)?;
-    let (input, _) = cut(ws(word("TO"))).parse(input)?;
-    let (start, to) = cut(ws(scalar)).parse(input)?;
-    let (rest, by) = opt_after(&["BY"], ws(element_ref)).parse(start)?;
+fn transition_statement(input: &str) -> Parsed<'_, Transition> {
+    let (input, target) = element_ref(input)?;
+    let (input, ()) = words(input, &["TO"])?;
+    let (rest, to) = scalar(input)?;
+    let start = trivia(rest);
+    let (rest, by) = opt_after(start, &["BY"], element_ref)?;
 
-    /// What a transition may finalize in the same statement.
-    enum Finalize {
-        Fields(Assignments),
-        Structural(Vec<StructuralEdge>),
+    // What a transition may finalize in the same statement.
+    let mut finalize = Body::default();
+    let mut rest = trivia(rest);
+    while let Some(parsed) = finalize.read(rest, &[SET_FIELDS, SET_STRUCTURAL]) {
+        rest = trivia(parsed?.0);
     }
-    let (rest, finalize) = many0(ws(spanned(alt((
-        map(
-            preceded(ws(words(&["SET", "FIELDS"])), cut(ws(assignments))),
-            Finalize::Fields,
-        ),
-        map(
-            preceded(ws(words(&["SET", "STRUCTURAL"])), cut(structural_edges)),
-            Finalize::Structural,
-        ),
-    )))))
-    .parse(rest)?;
-
-    let mut set_fields = None;
-    let mut set_structural = None;
-    for (position, clause) in finalize {
-        let repeated = match clause {
-            Finalize::Fields(fields) => set_fields
-                .replace(fields)
-                .is_some()
-                .then_some("at most one SET FIELDS clause"),
-            Finalize::Structural(edges) => set_structural
-                .replace(edges)
-                .is_some()
-                .then_some("at most one SET STRUCTURAL clause"),
-        };
-        if let Some(expected) = repeated {
-            return fail(position, expected);
-        }
-    }
-
-    if ws(words(&["EXPECT", "STATE"])).parse(rest).is_ok() {
+    if eat(rest, &["EXPECT", "STATE"]).is_some() {
         return fail(
             rest,
             "no EXPECT STATE: TRANSITION validates the current lifecycle state itself and fails \
@@ -1059,16 +994,16 @@ fn transition_statement(input: &str) -> VResult<'_, Transition> {
         target,
         to,
         by,
-        set_fields,
-        set_structural,
+        set_fields: finalize.set_fields,
+        set_structural: finalize.set_structural,
         where_clauses,
         limit,
         expect_versions,
     };
-    if let Err(ctx) = check_transition_shape(&statement) {
-        return fail(start, ctx);
+    match check_transition_shape(&statement) {
+        Ok(()) => Ok((rest, statement)),
+        Err(expected) => fail(start, expected),
     }
-    Ok((rest, statement))
 }
 
 /// The shape rules §52.5 calls syntax errors, decidable from the literal state.
@@ -1100,10 +1035,9 @@ fn check_transition_shape(statement: &Transition) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn set_retention(input: &str) -> VResult<'_, SetRetention> {
-    let (input, _) = ws(words(&["SET", "RETENTION"])).parse(input)?;
-    let (input, target) = cut(ws(element_ref)).parse(input)?;
-    let (input, values) = cut(ws(assignments)).parse(input)?;
+fn set_retention(input: &str) -> Parsed<'_, SetRetention> {
+    let (input, target) = element_ref(input)?;
+    let (input, values) = assignments(input)?;
     let (input, (where_clauses, limit, expect_versions)) = selection(input)?;
     Ok((
         input,
@@ -1119,26 +1053,23 @@ fn set_retention(input: &str) -> VResult<'_, SetRetention> {
 
 /// `CONFIRM "PURGE"`, the one spelling both erasures take, frozen so an
 /// erasure is never the result of a near-miss confirmation.
-fn purge_confirmation(input: &str) -> VResult<'_, String> {
-    let (input, _) = cut(ws(word("CONFIRM"))).parse(input)?;
-    let (rest, confirm) = cut(ws(quoted_string)).parse(input)?;
-    if confirm != "PURGE" {
-        return fail(input, "the exact confirmation literal \"PURGE\"");
+fn purge_confirmation(input: &str) -> Parsed<'_, String> {
+    let (input, ()) = words(input, &["CONFIRM"])?;
+    match quoted_string(input) {
+        Ok((rest, confirm)) if confirm == "PURGE" => Ok((rest, confirm)),
+        _ => fail(input, "the exact confirmation literal \"PURGE\""),
     }
-    Ok((rest, confirm))
 }
 
-fn purge_statement(input: &str) -> VResult<'_, crate::ast::PurgeStatement> {
-    let (input, _) = ws(word("PURGE")).parse(input)?;
-    let (input, target) = cut(ws(element_ref)).parse(input)?;
+fn purge_statement(input: &str) -> Parsed<'_, PurgeStatement> {
+    let (input, target) = element_ref(input)?;
     // §52.8: the guards, then the statement's own trailing words.
     let (input, (where_clauses, limit, expect_versions)) = selection(input)?;
-    let (input, reference_policy) = opt_after(&["REFERENCE", "POLICY"], ws(scalar)).parse(input)?;
-    let (rest, confirm) = purge_confirmation(input)?;
-
+    let (input, reference_policy) = opt_after(input, &["REFERENCE", "POLICY"], scalar)?;
+    let (input, confirm) = purge_confirmation(input)?;
     Ok((
-        rest,
-        crate::ast::PurgeStatement {
+        input,
+        PurgeStatement {
             target,
             where_clauses,
             limit,
@@ -1153,15 +1084,13 @@ fn purge_statement(input: &str) -> VResult<'_, crate::ast::PurgeStatement> {
 ///
 /// No `REFERENCE POLICY`: the Evidence record survives a payload purge, so no
 /// reference can be left dangling and there is nothing for a policy to decide.
-fn purge_payload_statement(input: &str) -> VResult<'_, crate::ast::PurgePayloadStatement> {
-    let (input, _) = ws(words(&["PURGE", "PAYLOAD"])).parse(input)?;
-    let (input, target) = cut(ws(element_ref)).parse(input)?;
+fn purge_payload_statement(input: &str) -> Parsed<'_, PurgePayloadStatement> {
+    let (input, target) = element_ref(input)?;
     let (input, (where_clauses, limit, expect_versions)) = selection(input)?;
-    let (rest, confirm) = purge_confirmation(input)?;
-
+    let (input, confirm) = purge_confirmation(input)?;
     Ok((
-        rest,
-        crate::ast::PurgePayloadStatement {
+        input,
+        PurgePayloadStatement {
             target,
             where_clauses,
             limit,
@@ -1171,13 +1100,11 @@ fn purge_payload_statement(input: &str) -> VResult<'_, crate::ast::PurgePayloadS
     ))
 }
 
-fn merge_concept(input: &str) -> VResult<'_, MergeConcept> {
-    let (input, _) = ws(words(&["MERGE", "CONCEPT"])).parse(input)?;
-    let (input, source) = cut(ws(element_ref)).parse(input)?;
-    let (input, _) = cut(ws(word("INTO"))).parse(input)?;
-    let (input, into) = cut(ws(element_ref)).parse(input)?;
-    let (input, where_clauses) =
-        opt_after(&["WHERE"], |i| where_block(i, Flavor::Exact)).parse(input)?;
+fn merge_concept(input: &str) -> Parsed<'_, MergeConcept> {
+    let (input, source) = element_ref(input)?;
+    let (input, ()) = words(input, &["INTO"])?;
+    let (input, into) = element_ref(input)?;
+    let (input, where_clauses) = opt_after(input, &["WHERE"], |i| where_block(i, Flavor::Exact))?;
     let (input, expect_versions) = expect_version_clauses(input)?;
     Ok((
         input,
@@ -1192,22 +1119,20 @@ fn merge_concept(input: &str) -> VResult<'_, MergeConcept> {
 
 /// `DEFINE ( PREDICATE | CONCEPT TYPE ) schema_symbol object_literal`, after
 /// the `DEFINE` word (Spec §20.16).
-fn define_body(input: &str) -> VResult<'_, DefineCommand> {
-    let (input, kind) = ws(alt((
-        value(DefineKind::Predicate, word("PREDICATE")),
-        value(DefineKind::ConceptType, words(&["CONCEPT", "TYPE"])),
-    )))
-    .parse(input)?;
-    let (input, name) = ws(symbol_ref).parse(input)?;
-    let (input, definition) = ws(bound_object).parse(input)?;
-    Ok((
-        input,
-        DefineCommand {
-            kind,
-            name,
-            definition,
-        },
-    ))
+fn define(input: &str) -> Parsed<'_, DefineCommand> {
+    const KINDS: &[(&[&str], DefineKind)] = &[
+        (&["PREDICATE"], DefineKind::Predicate),
+        (&["CONCEPT", "TYPE"], DefineKind::ConceptType),
+    ];
+    let Some((input, kind)) = eat_one_of(input, KINDS) else {
+        return fail(input, "what to define: PREDICATE or CONCEPT TYPE");
+    };
+    let (input, name) = symbol_ref(input)?;
+    map(bound_object(input), |definition| DefineCommand {
+        kind,
+        name,
+        definition,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,7 +1140,7 @@ fn define_body(input: &str) -> VResult<'_, DefineCommand> {
 // ---------------------------------------------------------------------------
 
 /// Checks the closed update-expression vocabulary on an AST that did not pass
-/// through [`update_function_call`].
+/// through the text parser.
 fn validate_update_expr(expr: &UpdateExpr) -> Result<(), KipError> {
     if let UpdateExpr::Function { func, args } = expr {
         if args.len() != func.arity() {
@@ -1616,13 +1541,10 @@ fn collect_edges_handles(edges: Option<&Vec<StructuralEdge>>, out: &mut BTreeSet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_kml;
 
     fn kml(input: &str) -> KmlStatement {
-        let (rest, statement) =
-            parse_kml_statement(input).unwrap_or_else(|e| panic!("failed to parse:\n{input}\n{e}"));
-        assert!(rest.trim().is_empty(), "unconsumed input {rest:?}");
-        validate_plan(&statement).expect("plan validation");
-        statement
+        parse_kml(input).unwrap_or_else(|e| panic!("failed to parse:\n{input}\n{e}"))
     }
 
     #[test]
@@ -1641,7 +1563,7 @@ mod tests {
         // ordinary identifiers now and no longer start a statement.
         for source in [
             r#"TRANSITION :a TO "retracted""#,
-            r#"TRANSITION :old TO "superseded" BY ?new"#,
+            r#"TRANSITION :old TO "superseded" BY :new"#,
             r#"TRANSITION :e TO "corrected" BY :fixed"#,
             r#"TRANSITION :act TO "running""#,
             r#"TRANSITION :act TO "completed" SET FIELDS { ended_at: :t } SET STRUCTURAL { ("outputs", :o) }"#,
@@ -1649,7 +1571,7 @@ mod tests {
             r#"TRANSITION ?x TO "tombstoned" WHERE { ?x CONCEPT {type: "Event"} } LIMIT 10 EXPECT VERSION 3"#,
             r#"TRANSITION :a TO :state"#,
         ] {
-            assert!(parse_kml_statement(source).is_ok(), "{source}");
+            assert!(parse_kml(source).is_ok(), "{source}");
         }
         for source in [
             r#"RETRACT ASSERTION :a"#,
@@ -1659,41 +1581,35 @@ mod tests {
             r#"ARCHIVE :x"#,
             r#"TOMBSTONE :x"#,
         ] {
-            assert!(parse_kml_statement(source).is_err(), "{source}");
+            assert!(parse_kml(source).is_err(), "{source}");
         }
     }
 
     #[test]
     fn a_transition_carries_by_exactly_where_the_spec_says() {
         // §52.5: BY for superseded / corrected, and only there.
-        assert!(parse_kml_statement(r#"TRANSITION :a TO "superseded""#).is_err());
-        assert!(parse_kml_statement(r#"TRANSITION :e TO "corrected""#).is_err());
-        assert!(parse_kml_statement(r#"TRANSITION :a TO "retracted" BY :b"#).is_err());
-        assert!(parse_kml_statement(r#"TRANSITION :x TO "archived" BY :b"#).is_err());
+        assert!(parse_kml(r#"TRANSITION :a TO "superseded""#).is_err());
+        assert!(parse_kml(r#"TRANSITION :e TO "corrected""#).is_err());
+        assert!(parse_kml(r#"TRANSITION :a TO "retracted" BY :b"#).is_err());
+        assert!(parse_kml(r#"TRANSITION :x TO "archived" BY :b"#).is_err());
         // SET clauses finalize an Activity; nothing else has terminal fields.
+        assert!(parse_kml(r#"TRANSITION :a TO "retracted" SET FIELDS { ended_at: :t }"#).is_err());
         assert!(
-            parse_kml_statement(r#"TRANSITION :a TO "retracted" SET FIELDS { ended_at: :t }"#)
-                .is_err()
-        );
-        assert!(
-            parse_kml_statement(
-                r#"TRANSITION :x TO "archived" SET STRUCTURAL { ("outputs", :o) }"#
-            )
-            .is_err()
+            parse_kml(r#"TRANSITION :x TO "archived" SET STRUCTURAL { ("outputs", :o) }"#).is_err()
         );
         // A parameter state is bound at execution time; the engine applies the
         // same rules once it knows it.
-        assert!(parse_kml_statement(r#"TRANSITION :a TO :state BY :b"#).is_ok());
+        assert!(parse_kml(r#"TRANSITION :a TO :state BY :b"#).is_ok());
     }
 
     #[test]
     fn there_is_no_expect_state_guard() {
         // §35.3: the transition validates the current state itself.
-        let err = crate::parse_kml(r#"TRANSITION :a TO "retracted" EXPECT STATE "active""#)
+        let err = parse_kml(r#"TRANSITION :a TO "retracted" EXPECT STATE "active""#)
             .expect_err("EXPECT STATE is gone");
         assert!(err.message.contains("EXPECT STATE"), "{err}");
         assert!(
-            crate::parse_kml(r#"TRANSITION :x TO "archived" WHERE { ?x CONCEPT {id: "C-1"} } EXPECT STATE "active""#)
+            parse_kml(r#"TRANSITION :x TO "archived" WHERE { ?x CONCEPT {id: "C-1"} } EXPECT STATE "active""#)
                 .is_err()
         );
     }
@@ -1711,7 +1627,7 @@ mod tests {
         assert_eq!(update.expect_versions.len(), 1);
         assert!(update.expect_versions[0].plane.is_none());
 
-        let err = crate::parse_kml(r#"UPDATE :m EXPECT VERSION :v SET ATTRIBUTES {status: "x"}"#)
+        let err = parse_kml(r#"UPDATE :m EXPECT VERSION :v SET ATTRIBUTES {status: "x"}"#)
             .expect_err("a guard before the actions");
         assert!(err.message.contains("EXPECT VERSION"), "{err}");
 
@@ -1722,10 +1638,7 @@ mod tests {
             panic!("expected UPSERT");
         };
         assert_eq!(upsert.expect_versions.len(), 1);
-        assert!(
-            parse_kml_statement(r#"UPSERT CONCEPT ?c { MATCH {key: "k"} EXPECT VERSION 0 }"#)
-                .is_err()
-        );
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { MATCH {key: "k"} EXPECT VERSION 0 }"#).is_err());
 
         let ensure = kml(r#"ENSURE PROPOSITION ?p (:a, "p", :b) EXPECT VERSION 0"#);
         let MutationClause::EnsureProposition(ensure) = &ensure.clauses[0] else {
@@ -1735,19 +1648,14 @@ mod tests {
 
         // PURGE keeps its own trailing words after the guards.
         assert!(
-            parse_kml_statement(
+            parse_kml(
                 r#"PURGE :e WHERE { ?e EVIDENCE {id: "E-1"} } LIMIT 1 EXPECT VERSION 2 REFERENCE POLICY "deny_if_referenced" CONFIRM "PURGE""#
             )
             .is_ok()
         );
+        assert!(parse_kml(r#"PURGE PAYLOAD :e EXPECT VERSION 2 CONFIRM "PURGE""#).is_ok());
         assert!(
-            parse_kml_statement(r#"PURGE PAYLOAD :e EXPECT VERSION 2 CONFIRM "PURGE""#).is_ok()
-        );
-        assert!(
-            parse_kml_statement(
-                r#"SET RETENTION :e {retention_class: "standard"} EXPECT VERSION 2"#
-            )
-            .is_ok()
+            parse_kml(r#"SET RETENTION :e {retention_class: "standard"} EXPECT VERSION 2"#).is_ok()
         );
     }
 
@@ -1783,7 +1691,7 @@ mod tests {
             r#"UPDATE :e SET FACET "F" {a: 1} EXPECT VERSION 1 OF FACET "F" EXPECT VERSION 2 OF FACET "F""#,
             r#"UPDATE :e SET ATTRIBUTES {a: 1} EXPECT VERSION 1 OF NOWHERE"#,
         ] {
-            assert!(parse_kml_statement(source).is_err(), "{source}");
+            assert!(parse_kml(source).is_err(), "{source}");
         }
 
         // The same rule holds for a pre-parsed tree (§73).
@@ -1798,7 +1706,7 @@ mod tests {
 
     #[test]
     fn mutate_needs_at_least_one_mutation() {
-        assert!(parse_kml_statement("MUTATE { }").is_err());
+        assert!(parse_kml("MUTATE { }").is_err());
     }
 
     #[test]
@@ -1825,17 +1733,15 @@ mod tests {
         // The Evidence record survives, so no reference can dangle and there
         // is nothing for a policy to decide (§60.6).
         assert!(
-            parse_kml_statement(
-                r#"PURGE PAYLOAD :e REFERENCE POLICY "tombstone_reference" CONFIRM "PURGE""#
-            )
-            .is_err()
+            parse_kml(r#"PURGE PAYLOAD :e REFERENCE POLICY "tombstone_reference" CONFIRM "PURGE""#)
+                .is_err()
         );
     }
 
     #[test]
     fn purge_payload_freezes_its_confirmation_spelling() {
-        assert!(parse_kml_statement(r#"PURGE PAYLOAD :e CONFIRM "purge""#).is_err());
-        assert!(parse_kml_statement(r#"PURGE PAYLOAD :e"#).is_err());
+        assert!(parse_kml(r#"PURGE PAYLOAD :e CONFIRM "purge""#).is_err());
+        assert!(parse_kml(r#"PURGE PAYLOAD :e"#).is_err());
     }
 
     #[test]
@@ -1848,7 +1754,7 @@ mod tests {
                 r#"UPDATE ?a SET FIELDS {{ {field}: :v }} WHERE {{ ?a ASSERTION {{id: "A-1"}} }}"#
             );
             assert!(
-                parse_kml_statement(&source).is_err(),
+                parse_kml(&source).is_err(),
                 "an UPDATE rewriting {field} must not parse"
             );
         }
@@ -1856,10 +1762,8 @@ mod tests {
         // The rule is about the Assertion's own citations. A Concept field
         // that happens to be called `evidence` is ordinary mutable state.
         assert!(
-            parse_kml_statement(
-                r#"UPDATE ?c SET FIELDS { evidence: :e } WHERE { ?c CONCEPT {id: "C-1"} }"#
-            )
-            .is_ok()
+            parse_kml(r#"UPDATE ?c SET FIELDS { evidence: :e } WHERE { ?c CONCEPT {id: "C-1"} }"#)
+                .is_ok()
         );
     }
 
@@ -1919,12 +1823,9 @@ mod tests {
 
     #[test]
     fn assert_has_no_safe_default_for_actor_or_mode() {
-        assert!(parse_kml_statement(r#"ASSERT (:a, "p", :b) { mode: "stated" }"#).is_err());
-        assert!(parse_kml_statement(r#"ASSERT (:a, "p", :b) { by: :me }"#).is_err());
-        assert!(
-            parse_kml_statement(r#"ASSERT (:a, "p", :b) { by: :me, mode: "stated", oops: 1 }"#)
-                .is_err()
-        );
+        assert!(parse_kml(r#"ASSERT (:a, "p", :b) { mode: "stated" }"#).is_err());
+        assert!(parse_kml(r#"ASSERT (:a, "p", :b) { by: :me }"#).is_err());
+        assert!(parse_kml(r#"ASSERT (:a, "p", :b) { by: :me, mode: "stated", oops: 1 }"#).is_err());
     }
 
     #[test]
@@ -1970,24 +1871,20 @@ mod tests {
     #[test]
     fn resolve_or_create_rejects_the_id_spelling() {
         // `(id: ...)` is match-only: no structure can be created from an id.
-        assert!(parse_kml_statement(r#"ENSURE PROPOSITION (id: "P-1")"#).is_err());
-        assert!(parse_kml_statement(r#"ASSERT (id: "P-1") { by: :me, mode: "stated" }"#).is_err());
+        assert!(parse_kml(r#"ENSURE PROPOSITION (id: "P-1")"#).is_err());
+        assert!(parse_kml(r#"ASSERT (id: "P-1") { by: :me, mode: "stated" }"#).is_err());
         // A ?variable predicate is read-pattern syntax, not a creatable tuple.
-        assert!(parse_kml_statement(r#"ENSURE PROPOSITION (:a, ?p, :b)"#).is_err());
+        assert!(parse_kml(r#"ENSURE PROPOSITION (:a, ?p, :b)"#).is_err());
     }
 
     #[test]
     fn upsert_must_match_a_stable_identity() {
-        assert!(
-            parse_kml_statement(r#"UPSERT CONCEPT ?c { SET FIELDS {name: "Alice"} }"#).is_err()
-        );
-        assert!(parse_kml_statement(r#"UPSERT CONCEPT ?c { MATCH {name: "Alice"} }"#).is_err());
-        assert!(parse_kml_statement(r#"UPSERT CONCEPT ?c { MATCH {id: ?anything} }"#).is_err());
-        assert!(parse_kml_statement(r#"UPSERT CONCEPT ?c { MATCH {id: "C-1"} }"#).is_ok());
-        assert!(parse_kml_statement(r#"UPSERT CONCEPT ?c { MATCH {id: :concept_id} }"#).is_ok());
-        assert!(
-            parse_kml_statement(r#"UPSERT CONCEPT ?c { MATCH {key: "person:alice"} }"#).is_ok()
-        );
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { SET FIELDS {name: "Alice"} }"#).is_err());
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { MATCH {name: "Alice"} }"#).is_err());
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { MATCH {id: ?anything} }"#).is_err());
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { MATCH {id: "C-1"} }"#).is_ok());
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { MATCH {id: :concept_id} }"#).is_ok());
+        assert!(parse_kml(r#"UPSERT CONCEPT ?c { MATCH {key: "person:alice"} }"#).is_ok());
     }
 
     #[test]
@@ -2049,34 +1946,34 @@ mod tests {
     #[test]
     fn update_cannot_rewrite_immutable_epistemic_payload() {
         let bad = r#"UPDATE ?a SET FIELDS { confidence: 0.1 } WHERE { ?a ASSERTION {id: "A-1"} }"#;
-        assert!(parse_kml_statement(bad).is_err());
+        assert!(parse_kml(bad).is_err());
         let bad_evidence_alias =
             r#"UPDATE ?a SET FIELDS { evidence: :e } WHERE { ?a ASSERTION {id: "A-1"} }"#;
-        assert!(parse_kml_statement(bad_evidence_alias).is_err());
+        assert!(parse_kml(bad_evidence_alias).is_err());
 
         let bad_evidence =
             r#"UPDATE ?e SET FIELDS { payload: "x" } WHERE { ?e EVIDENCE {id: "E-1"} }"#;
-        assert!(parse_kml_statement(bad_evidence).is_err());
+        assert!(parse_kml(bad_evidence).is_err());
 
         let bad_tuple =
             r#"UPDATE ?p SET FIELDS { subject: :x } WHERE { ?p PROPOSITION (?s, "q", ?o) }"#;
-        assert!(parse_kml_statement(bad_tuple).is_err());
+        assert!(parse_kml(bad_tuple).is_err());
 
         // The same field on a Concept is ordinary mutable state.
         let ok = r#"UPDATE ?c SET FIELDS { confidence: 0.1 } WHERE { ?c CONCEPT {id: "C-1"} }"#;
-        assert!(parse_kml_statement(ok).is_ok());
+        assert!(parse_kml(ok).is_ok());
     }
 
     #[test]
     fn structural_mutation_is_concept_topology_only() {
         assert!(
-            parse_kml_statement(
+            parse_kml(
                 r#"UPDATE ?a SET STRUCTURAL { ("evidence", :e) } WHERE { ?a ASSERTION {id: "A-1"} }"#
             )
             .is_err()
         );
         assert!(
-            parse_kml_statement(
+            parse_kml(
                 r#"UPDATE ?c SET STRUCTURAL { ("has_step", :s) } WHERE { ?c CONCEPT {id: "C-1"} }"#
             )
             .is_ok()
@@ -2086,42 +1983,41 @@ mod tests {
     #[test]
     fn an_update_expression_reads_only_its_own_target() {
         let ok = r#"UPDATE ?c SET FACET "MnemonicState" { memory_strength: MUL(?c.facets["MnemonicState"].memory_strength, 0.99) } WHERE { ?c CONCEPT {id: "C-1"} }"#;
-        assert!(parse_kml_statement(ok).is_ok());
+        assert!(parse_kml(ok).is_ok());
 
         let joined =
             r#"UPDATE ?c SET FIELDS { n: ADD(?other.n, 1) } WHERE { ?c CONCEPT {id: "C-1"} }"#;
-        assert!(parse_kml_statement(joined).is_err());
+        assert!(parse_kml(joined).is_err());
     }
 
     #[test]
     fn update_needs_an_action() {
-        assert!(parse_kml_statement(r#"UPDATE :c WHERE { ?c CONCEPT {id: "C-1"} }"#).is_err());
+        assert!(parse_kml(r#"UPDATE :c WHERE { ?c CONCEPT {id: "C-1"} }"#).is_err());
     }
 
     #[test]
     fn purge_freezes_its_confirmation_spelling() {
-        assert!(parse_kml_statement(r#"PURGE :e CONFIRM "PURGE""#).is_ok());
-        assert!(parse_kml_statement(r#"PURGE :e CONFIRM "purge""#).is_err());
-        assert!(parse_kml_statement(r#"PURGE :e"#).is_err());
+        assert!(parse_kml(r#"PURGE :e CONFIRM "PURGE""#).is_ok());
+        assert!(parse_kml(r#"PURGE :e CONFIRM "purge""#).is_err());
+        assert!(parse_kml(r#"PURGE :e"#).is_err());
     }
 
     #[test]
     fn unset_structural_removes_named_references() {
-        assert!(parse_kml_statement(r#"UPDATE :c UNSET STRUCTURAL { ("has_step", :s) }"#).is_ok());
-        assert!(parse_kml_statement(r#"UPDATE :c UNSET STRUCTURAL { }"#).is_err());
+        assert!(parse_kml(r#"UPDATE :c UNSET STRUCTURAL { ("has_step", :s) }"#).is_ok());
+        assert!(parse_kml(r#"UPDATE :c UNSET STRUCTURAL { }"#).is_err());
     }
 
     #[test]
     fn duplicate_handles_are_rejected_across_the_plan() {
-        let statement = parse_kml_statement(
+        let err = parse_kml(
             r#"MUTATE {
                 CREATE CONCEPT ?c { TYPE "Person" }
                 CREATE CONCEPT ?c { TYPE "Drug" }
             }"#,
         )
-        .expect("parses")
-        .1;
-        assert!(validate_plan(&statement).is_err());
+        .expect_err("two clauses claim ?c");
+        assert_eq!(err.code, crate::error::KipErrorCode::DuplicateLocalHandle);
     }
 
     #[test]
@@ -2138,12 +2034,8 @@ mod tests {
 
     #[test]
     fn an_unbound_handle_is_a_reference_error() {
-        let statement = parse_kml_statement(
-            r#"CREATE ASSERTION ?a { SET STRUCTURAL { ("evidence", ?nowhere) } }"#,
-        )
-        .expect("parses")
-        .1;
-        let err = validate_plan(&statement).expect_err("unbound handle");
+        let err = parse_kml(r#"CREATE ASSERTION ?a { SET STRUCTURAL { ("evidence", ?nowhere) } }"#)
+            .expect_err("unbound handle");
         assert_eq!(err.code, crate::error::KipErrorCode::ReferenceError);
     }
 
@@ -2158,23 +2050,20 @@ mod tests {
     #[test]
     fn transition_finalizes_at_most_once_per_clause_kind() {
         assert!(
-            parse_kml_statement(r#"TRANSITION :act TO "completed" SET FIELDS { ended_at: :now }"#)
-                .is_ok()
+            parse_kml(r#"TRANSITION :act TO "completed" SET FIELDS { ended_at: :now }"#).is_ok()
         );
         assert!(
-            parse_kml_statement(
-                r#"TRANSITION :act TO "completed" SET FIELDS { a: 1 } SET FIELDS { b: 2 }"#
-            )
-            .is_err()
+            parse_kml(r#"TRANSITION :act TO "completed" SET FIELDS { a: 1 } SET FIELDS { b: 2 }"#)
+                .is_err()
         );
     }
 
     #[test]
     fn a_mutation_body_rejects_a_clause_it_does_not_admit() {
         // UNSET belongs to UPSERT and UPDATE; CREATE has nothing to remove.
-        assert!(parse_kml_statement(r#"CREATE CONCEPT ?c { UNSET ATTRIBUTES { a } }"#).is_err());
+        assert!(parse_kml(r#"CREATE CONCEPT ?c { UNSET ATTRIBUTES { a } }"#).is_err());
         // MATCH identifies an existing element, which CREATE never does.
-        assert!(parse_kml_statement(r#"CREATE CONCEPT ?c { MATCH {id: "C-1"} }"#).is_err());
+        assert!(parse_kml(r#"CREATE CONCEPT ?c { MATCH {id: "C-1"} }"#).is_err());
     }
 
     #[test]
