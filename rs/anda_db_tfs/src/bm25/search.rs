@@ -192,6 +192,9 @@ impl<T: Tokenizer> BM25Index<T> {
         params: Option<BM25Params>,
         ids: &[u64],
     ) -> Vec<(u64, f32)> {
+        if top_k == 0 || ids.is_empty() {
+            return Vec::new();
+        }
         let scope = self.prepare_scope(ids);
         self.search_prepared_by(query, top_k, params, &scope, compare_scored_docs)
     }
@@ -278,7 +281,7 @@ impl<T: Tokenizer> BM25Index<T> {
             floor: f32::NEG_INFINITY,
             compare,
         };
-        if documents == 0 {
+        if documents == 0 || scope.as_ref().is_some_and(|scope| scope.slots.is_empty()) {
             return top.hits;
         }
 
@@ -492,12 +495,19 @@ impl Evaluator<'_> {
                     if let Plan::Not(inner) = operand {
                         self.exclude(&mut matched, inner, index, bucket);
                     } else {
-                        let hits = self.evaluate(operand, index, bucket, Some(&matched.matched));
-                        matched.restrict(|word| hits.as_ref().map_or(0, |hits| hits.matched[word]));
-                        if let Some(hits) = hits {
-                            matched.add(&hits);
-                            self.release(hits);
-                        }
+                        let Some(hits) =
+                            self.evaluate(operand, index, bucket, Some(&matched.matched))
+                        else {
+                            self.release(matched);
+                            return None;
+                        };
+                        matched.restrict(|word| hits.matched[word]);
+                        matched.add(&hits);
+                        self.release(hits);
+                    }
+                    if matched.matched.iter().all(|&word| word == 0) {
+                        self.release(matched);
+                        return None;
                     }
                     result = Some(matched);
                 }
@@ -524,11 +534,11 @@ impl Evaluator<'_> {
             let Some(postings) = term.postings[index] else {
                 continue;
             };
-            let hits = result.get_or_insert_with(|| blank(&mut self.idle, bucket));
             for &(slot, freq) in postings {
                 if allowed.is_some_and(|allowed| !has(allowed, slot)) {
                     continue;
                 }
+                let hits = result.get_or_insert_with(|| blank(&mut self.idle, bucket));
                 let slot = slot as usize;
                 let freq = freq as f32;
                 let length = bucket.lengths[slot] as f32;

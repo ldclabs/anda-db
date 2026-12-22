@@ -134,7 +134,8 @@ impl Bucket {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut data = Vec::with_capacity(self.size + 1);
+        debug_assert_eq!(self.live, self.ids.len());
+        let mut data = Vec::with_capacity(self.size);
         data.push(FORMAT);
         self.write(&mut data);
         data
@@ -155,11 +156,15 @@ impl Bucket {
     ///                               frequency - 2 if `more`, else it is 1
     /// ```
     ///
-    /// The bucket must not contain removed documents.
+    /// Encoding requires a bucket without removed documents; measuring skips
+    /// removed document headers so [`Self::sweep`] keeps an accurate estimate.
     fn write(&self, out: &mut impl Output) {
-        out.integer(self.ids.len() as u64);
+        out.integer(self.live as u64);
         let mut previous = 0u64;
         for (id, length) in self.ids.iter().zip(&self.lengths) {
+            if *length == 0 {
+                continue;
+            }
             let delta = id.wrapping_sub(previous) as i64;
             out.integer(((delta << 1) ^ (delta >> 63)) as u64);
             out.integer(*length as u64);

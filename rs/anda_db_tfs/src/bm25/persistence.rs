@@ -248,9 +248,9 @@ impl<T: Tokenizer> BM25Index<T> {
         loop {
             while failure.is_none()
                 && writes.len() < concurrency.clamp(1, 64)
-                && let Some((bucket_id, _)) = queue.next()
+                && let Some((bucket_id, version)) = queue.next()
             {
-                match self.encode_bucket(*bucket_id) {
+                match self.encode_bucket(*bucket_id, *version) {
                     Some(data) => writes.push(f(
                         BucketObject {
                             bucket_id: *bucket_id,
@@ -312,7 +312,7 @@ impl<T: Tokenizer> BM25Index<T> {
             .map(|(id, bucket)| (*id, bucket.version))
             .collect();
         if state.stats.version <= state.saved_version {
-            if dirty.is_empty() {
+            if dirty.is_empty() && !state.has_retired_buckets() {
                 return None;
             }
             // A new layout without a logical change still needs a generation
@@ -342,14 +342,18 @@ impl<T: Tokenizer> BM25Index<T> {
         Some((metadata, dirty, obsolete))
     }
 
-    fn encode_bucket(&self, bucket_id: u32) -> Option<Vec<u8>> {
-        Some(self.state.read().buckets.get(&bucket_id)?.encode())
+    fn encode_bucket(&self, bucket_id: u32, version: u64) -> Option<Vec<u8>> {
+        let state = self.state.read();
+        let bucket = state.buckets.get(&bucket_id)?;
+        (bucket.version == version).then(|| bucket.encode())
     }
 
     /// Returns whether there are changes to flush.
     pub fn has_pending_flush(&self) -> bool {
         let state = self.state.read();
-        state.stats.version > state.saved_version || state.has_dirty_buckets()
+        state.stats.version > state.saved_version
+            || state.has_dirty_buckets()
+            || state.has_retired_buckets()
     }
 }
 

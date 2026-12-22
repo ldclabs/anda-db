@@ -1673,3 +1673,180 @@ fn writes_tokenize_before_they_lock_the_index() {
     assert!(index.remove(1, "alpha", 0));
     *slot.write() = None;
 }
+
+/// Removed slots must not inflate a bucket's measured size during repacking:
+/// both `compact_buckets` and `flush` must merge sparse buckets in one pass.
+#[tokio::test]
+async fn repack_ignores_dead_slots_when_merging_buckets() {
+    let limit = 512;
+    let build = |flush_pad_removal: bool| async move {
+        let index = BM25Index::new(
+            "dead_slot_repack".to_string(),
+            default_tokenizer(),
+            small_buckets(limit),
+        );
+        // Fill bucket 0 to ~428 encoded bytes (leaving ~84 bytes of headroom):
+        // flush once halfway so the exact encoded size replaces the estimate.
+        let mut next_id = 0u64;
+        let mut store = MemStore::default();
+        for batch in [14, 3] {
+            for _ in 0..batch {
+                index
+                    .insert(next_id, &format!("alpha{next_id:04} beta{next_id:04}"), 0)
+                    .unwrap();
+                next_id += 1;
+            }
+            flush_to(&index, &mut store, 1).await;
+        }
+        assert_eq!(store.buckets.len(), 1);
+        let b0_size = store.buckets.values().next().unwrap().len();
+        assert!(b0_size > 400 && b0_size < limit - 50, "b0_size={b0_size}");
+
+        // Push bucket 0 over `limit` with one removable doc so the next inserts
+        // open bucket 1.
+        let pad_id = next_id;
+        next_id += 1;
+        let pad_text = "padding01 padding02 padding03 padding04 padding05 padding06 padding07 padding08 padding09 padding10";
+        index.insert(pad_id, pad_text, 0).unwrap();
+
+        let b1_start = next_id;
+        for _ in 0..80 {
+            index.insert(next_id, "common", 0).unwrap();
+            next_id += 1;
+        }
+        let survivor = next_id - 1;
+        flush_to(&index, &mut store, 2).await;
+        assert_eq!(store.buckets.len(), 2);
+
+        // Free ~100 bytes in bucket 0 so bucket 1's single survivor fits, while
+        // bucket 1's 79 dead headers (~160 bytes) would overflow `limit`.
+        assert!(index.remove(pad_id, pad_text, 3));
+        if flush_pad_removal {
+            flush_to(&index, &mut store, 4).await;
+            assert_eq!(store.buckets.len(), 2);
+        }
+        let dead: BTreeSet<u64> = (b1_start..survivor).collect();
+        assert_eq!(index.purge_ids(&dead, 5), dead.len());
+        (index, store, survivor)
+    };
+
+    // Case 1: clean bucket 0 + sparse dirty bucket 1 -> one `compact_buckets`
+    // call merges them and repeating it is a no-op.
+    let (index, mut store, survivor) = build(true).await;
+    assert_eq!(index.compact_buckets(), (2, 1));
+    assert_eq!(index.compact_buckets(), (1, 1));
+    assert_eq!(found(&index, "common"), vec![survivor]);
+    flush_to(&index, &mut store, 6).await;
+    assert_eq!(store.buckets.len(), 1);
+    assert_eq!(found(&load_from(&store).await, "common"), vec![survivor]);
+
+    // Case 2: two dirty buckets after bulk deletions -> one `flush` merges
+    // them into a single bucket.
+    let (index, mut store, survivor) = build(false).await;
+    flush_to(&index, &mut store, 6).await;
+    assert_eq!(store.buckets.len(), 1);
+    assert_eq!(found(&load_from(&store).await, "common"), vec![survivor]);
+}
+
+/// A pre-0.15 index whose legacy buckets hold no live documents (for example,
+/// a v0.14 index after all documents were removed) must still flush to retire
+/// the old bucket objects from the manifest.
+#[tokio::test]
+async fn empty_legacy_buckets_are_retired_on_flush() {
+    let empty_bucket = LegacyBucket {
+        postings: FxHashMap::default(),
+        doc_tokens: FxHashMap::from_iter([(99, 3)]),
+    };
+    let stats = BM25Stats {
+        version: 5,
+        ..Default::default()
+    };
+    for manifest in [true, false] {
+        let mut store = legacy_store(std::slice::from_ref(&empty_bucket), stats.clone(), manifest);
+        let old_objects: BTreeSet<BucketObject> = store.buckets.keys().copied().collect();
+        assert_eq!(old_objects.len(), 1);
+
+        let converted = load_from(&store).await;
+        assert!(converted.is_empty());
+        assert!(converted.has_pending_flush());
+
+        let outcome = flush_to(&converted, &mut store, 10).await;
+        assert!(outcome.saved);
+        assert_eq!(BTreeSet::from_iter(outcome.obsolete), old_objects);
+        assert!(store.buckets.is_empty());
+        assert!(!converted.has_pending_flush());
+
+        let reloaded = load_from(&store).await;
+        assert!(reloaded.is_empty());
+        assert!(!reloaded.has_pending_flush());
+    }
+}
+
+/// If a caller violates the concurrency contract and mutates a bucket during a
+/// flush, `encode_bucket` must reject the version mismatch rather than writing
+/// a bucket with uncompacted removed slots.
+#[tokio::test]
+async fn flush_rejects_bucket_mutated_during_write() {
+    let index = BM25Index::new(
+        "mutated_during_flush".to_string(),
+        default_tokenizer(),
+        small_buckets(64),
+    );
+    let mut id = 0u64;
+    while index.stats().max_bucket_id == 0 {
+        index.insert(id, &format!("alpha word{id:03}"), 0).unwrap();
+        id += 1;
+    }
+    let second_bucket_doc = id;
+    index
+        .insert(second_bucket_doc, "beta gamma delta", 0)
+        .unwrap();
+
+    let mut mutated = false;
+    let err = index
+        .flush_with(
+            1,
+            1,
+            |_| async { panic!("metadata must not commit after concurrent mutation") },
+            |object, _| {
+                if !mutated && object.bucket_id == 0 {
+                    mutated = true;
+                    assert!(index.remove(second_bucket_doc, "beta gamma delta", 2));
+                }
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("bucket changed during flush"),
+        "{err}"
+    );
+}
+
+#[test]
+fn search_and_short_circuit_and_scoped_zero_top_k() {
+    let index = create_test_index();
+    assert!(index.search_scoped("fox", 0, None, &[1, 2]).is_empty());
+    assert!(index.search_scoped("fox", 10, None, &[]).is_empty());
+    assert_eq!(index.stats().search_count, 0);
+
+    // Multi-clause AND where an intermediate clause empties the intersection.
+    assert!(
+        index
+            .search_advanced("quick AND sleeps AND lazy", 10, None)
+            .is_empty()
+    );
+    assert!(
+        index
+            .search_advanced("quick AND absent AND lazy", 10, None)
+            .is_empty()
+    );
+    assert_eq!(found(&index, "fox"), vec![1, 2, 4]);
+    assert!(
+        index
+            .try_search_in_ids("fox", 10, None, &[999], false)
+            .unwrap()
+            .is_empty()
+    );
+}

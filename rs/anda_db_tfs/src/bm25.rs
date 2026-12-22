@@ -139,7 +139,9 @@ impl State {
         let mut candidates = Vec::new();
         for (id, bucket) in &mut self.buckets {
             if bucket.is_dirty() {
-                bucket.size = bucket.encoded_size();
+                if bucket.live == bucket.ids.len() {
+                    bucket.size = bucket.encoded_size();
+                }
             } else if dirty_only {
                 continue;
             }
@@ -148,30 +150,58 @@ impl State {
         let mut target: Option<u32> = None;
         for id in candidates {
             let bucket = &self.buckets[&id];
-            let joined = target.filter(|target| self.buckets[target].size + bucket.size <= limit);
-            let has_gaps = bucket.live < bucket.ids.len();
-            if joined.is_none() && !has_gaps {
-                target = Some(id);
-                continue;
-            }
-            let Some(bucket) = self.buckets.remove(&id) else {
-                continue;
-            };
-            self.layout += 1;
             if bucket.live == 0 {
+                self.buckets.remove(&id);
+                self.layout += 1;
                 continue;
             }
-            let home_id = joined.unwrap_or(id);
-            let home = self.buckets.entry(home_id).or_default();
-            let start = home.ids.len();
-            home.absorb(bucket);
-            self.locate_from(home_id, start);
-            target = Some(home_id);
+            // Compact buckets with removed slots before deciding whether they
+            // fit in `target`, so dead headers do not block merging.
+            let mut compact = None;
+            let size = if bucket.live < bucket.ids.len() {
+                let bucket = self.buckets.remove(&id).unwrap();
+                self.layout += 1;
+                let mut clean = Bucket::default();
+                clean.absorb(bucket);
+                let size = clean.size;
+                compact = Some(clean);
+                size
+            } else {
+                bucket.size
+            };
+            let joined = target.filter(|target| self.buckets[target].size + size <= limit);
+            match (compact, joined) {
+                (None, None) => target = Some(id),
+                (Some(clean), None) => {
+                    self.buckets.insert(id, clean);
+                    self.locate_from(id, 0);
+                    target = Some(id);
+                }
+                (compact, Some(home_id)) => {
+                    let bucket = compact.unwrap_or_else(|| {
+                        self.layout += 1;
+                        self.buckets.remove(&id).unwrap()
+                    });
+                    let home = self.buckets.get_mut(&home_id).unwrap();
+                    let start = home.ids.len();
+                    home.absorb(bucket);
+                    self.locate_from(home_id, start);
+                    target = Some(home_id);
+                }
+            }
         }
     }
 
     fn has_dirty_buckets(&self) -> bool {
         self.buckets.values().any(Bucket::is_dirty)
+    }
+
+    /// Whether the committed manifest still references a bucket that is no
+    /// longer live (for example, an empty pre-0.15 bucket dropped on load).
+    fn has_retired_buckets(&self) -> bool {
+        self.manifest
+            .keys()
+            .any(|id| !self.buckets.contains_key(id))
     }
 }
 
