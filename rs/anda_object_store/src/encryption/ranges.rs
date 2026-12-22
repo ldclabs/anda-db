@@ -1,6 +1,11 @@
 //! Planning and decoding disjoint ranges with bounded per-request amplification.
-use super::*;
-use futures::TryStreamExt;
+use super::crypto::{Metadata, chunk_aad_for_meta, derive_gcm_nonce};
+use crate::limits::limit_error;
+use aes_gcm::{AeadInOut, Aes256Gcm, Nonce, Tag};
+use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt};
+use object_store::{path::Path, *};
+use std::ops::Range;
 
 pub(super) fn aligned_range(range: &Range<u64>, chunk: u64, size: u64) -> Range<u64> {
     if range.is_empty() {

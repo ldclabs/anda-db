@@ -271,9 +271,17 @@ async fn acknowledged_backend_commit_error_refreshes_cache() {
             controls: controls.clone(),
         };
         let store: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(backend, 100, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(backend, 100, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(backend, 100).build())
+            Box::new(
+                MetaStoreBuilder::new(backend, 100)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         let p = Path::from("commit");
         store
@@ -292,9 +300,17 @@ async fn acknowledged_backend_commit_error_refreshes_cache() {
             b"v2"
         );
         let fresh: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(inner, 100, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(inner, 100, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(inner, 100).build())
+            Box::new(
+                MetaStoreBuilder::new(inner, 100)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         assert_eq!(
             fresh.get(&p).await.unwrap().bytes().await.unwrap().as_ref(),
@@ -314,6 +330,7 @@ async fn cancelled_after_commit_refreshes_cache() {
         },
         100,
     )
+    .with_inline_limit(0)
     .build();
     let p = Path::from("cancel");
     store
@@ -328,7 +345,9 @@ async fn cancelled_after_commit_refreshes_cache() {
         store.get(&p).await.unwrap().bytes().await.unwrap().as_ref(),
         b"v2"
     );
-    let fresh = MetaStoreBuilder::new(inner, 100).build();
+    let fresh = MetaStoreBuilder::new(inner, 100)
+        .with_inline_limit(0)
+        .build();
     assert_eq!(
         fresh.get(&p).await.unwrap().bytes().await.unwrap().as_ref(),
         b"v2"
@@ -339,6 +358,7 @@ async fn cancelled_after_commit_refreshes_cache() {
 async fn strict_gc_preserves_payload_of_tampered_metadata() {
     let inner = InMemory::new();
     let store = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0; 32])
+        .with_inline_limit(0)
         .with_strict_metadata_auth()
         .build();
     let p = Path::from("gc");
@@ -347,7 +367,7 @@ async fn strict_gc_preserves_payload_of_tampered_metadata() {
         .await
         .unwrap();
     let mut value = meta_value(&inner, &p).await;
-    let old = Path::from(format!("gen/{p}/{}", field_str(&value, "g")));
+    let old = Path::from(format!("gen/{p}{}", field_str(&value, "g")));
     set_field(
         &mut value,
         "g",
@@ -355,6 +375,7 @@ async fn strict_gc_preserves_payload_of_tampered_metadata() {
     );
     save_meta(&inner, &p, &value).await;
     let cold = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0; 32])
+        .with_inline_limit(0)
         .with_strict_metadata_auth()
         .build();
     assert!(cold.get(&p).await.is_err());
@@ -368,6 +389,7 @@ async fn forged_cleanup_pointer_cannot_delete_another_key() {
     for overwrite in [false, true] {
         let inner = InMemory::new();
         let store = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0; 32])
+            .with_inline_limit(0)
             .with_strict_metadata_auth()
             .build();
         let parent = Path::from("parent");
@@ -422,6 +444,7 @@ async fn encrypted_complete_failure_cannot_publish_missing_tail() {
         100,
         [0; 32],
     )
+    .with_inline_limit(0)
     .with_chunk_size(4)
     .build();
     let p = Path::from("retry");
@@ -474,7 +497,9 @@ async fn fault_crash_budget_intercepts_multipart_commit() {
 
 #[tokio::test]
 async fn disabled_cache_still_supports_put_get() {
-    let store = MetaStoreBuilder::new(InMemory::new(), 0).build();
+    let store = MetaStoreBuilder::new(InMemory::new(), 0)
+        .with_inline_limit(0)
+        .build();
     let p = Path::from("zero");
     store
         .put(&p, Bytes::from_static(b"x").into())
@@ -498,6 +523,7 @@ async fn fixed_sized_plaintext_parts_produce_equal_backend_parts() {
         10,
         [0; 32],
     )
+    .with_inline_limit(0)
     .build();
     let mut upload = store.put_multipart(&Path::from("r2")).await.unwrap();
     let part_size = 5 * 1024 * 1024 + 384 * 1024;
@@ -520,6 +546,7 @@ async fn scattered_ranges_fetch_each_chunk_once() {
         10,
         [0; 32],
     )
+    .with_inline_limit(0)
     .with_chunk_size(4)
     .build();
     let p = Path::from("ranges");
@@ -589,6 +616,7 @@ async fn legacy_copy_pins_original_chunk_size() {
         .await
         .unwrap();
     let migrator = EncryptedStoreBuilder::with_secret(inner.clone(), 10, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     migrator.copy(&source, &target).await.unwrap();
@@ -604,6 +632,7 @@ async fn legacy_copy_pins_original_chunk_size() {
         b"abcdefgh"
     );
     let reopened = EncryptedStoreBuilder::with_secret(inner, 10, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(8)
         .with_strict_metadata_auth()
         .build();
@@ -630,6 +659,7 @@ async fn gc_ignores_non_hex_salt() {
         .unwrap();
     assert_eq!(
         MetaStoreBuilder::new(inner.clone(), 10)
+            .with_inline_limit(0)
             .build()
             .collect_garbage()
             .await
@@ -672,9 +702,17 @@ async fn fault_after_commit_and_cancellation_refresh_all_read_paths() {
                 let backend = InMemory::new();
                 let (fault, handle) = FaultStore::wrap(backend.clone());
                 let store: Box<dyn ObjectStore> = if encrypted {
-                    Box::new(EncryptedStoreBuilder::with_secret(fault, 100, [0; 32]).build())
+                    Box::new(
+                        EncryptedStoreBuilder::with_secret(fault, 100, [0; 32])
+                            .with_inline_limit(0)
+                            .build(),
+                    )
                 } else {
-                    Box::new(MetaStoreBuilder::new(fault, 100).build())
+                    Box::new(
+                        MetaStoreBuilder::new(fault, 100)
+                            .with_inline_limit(0)
+                            .build(),
+                    )
                 };
                 let path = Path::from("outcome");
                 store
@@ -755,11 +793,16 @@ async fn metadata_retry<T: ObjectStore>(backend: T, encrypted: bool) {
     let store: Box<dyn ObjectStore> = if encrypted {
         Box::new(
             EncryptedStoreBuilder::with_secret(fault, 100, [0; 32])
+                .with_inline_limit(0)
                 .with_chunk_size(4)
                 .build(),
         )
     } else {
-        Box::new(MetaStoreBuilder::new(fault, 100).build())
+        Box::new(
+            MetaStoreBuilder::new(fault, 100)
+                .with_inline_limit(0)
+                .build(),
+        )
     };
     let path = Path::from("multipart-retry");
     store
@@ -832,9 +875,17 @@ async fn multipart_failed_or_cancelled_parts_cannot_be_committed() {
         for cancel in [false, true] {
             let (fault, handle) = FaultStore::wrap(InMemory::new());
             let store: Box<dyn ObjectStore> = if encrypted {
-                Box::new(EncryptedStoreBuilder::with_secret(fault, 100, [0; 32]).build())
+                Box::new(
+                    EncryptedStoreBuilder::with_secret(fault, 100, [0; 32])
+                        .with_inline_limit(0)
+                        .build(),
+                )
             } else {
-                Box::new(MetaStoreBuilder::new(fault, 100).build())
+                Box::new(
+                    MetaStoreBuilder::new(fault, 100)
+                        .with_inline_limit(0)
+                        .build(),
+                )
             };
             let path = Path::from("parts");
             store
@@ -877,9 +928,17 @@ async fn cancelled_multipart_materialization_is_terminal() {
         let backend = InMemory::new();
         let (fault, handle) = FaultStore::wrap(backend.clone());
         let store: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(fault, 100, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(fault, 100, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(fault, 100).build())
+            Box::new(
+                MetaStoreBuilder::new(fault, 100)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         let path = Path::from("cancel-complete");
         store
@@ -933,6 +992,7 @@ async fn cancelled_multipart_materialization_is_terminal() {
 async fn decryption_first_chunk_does_not_retain_whole_upstream_allocation() {
     use futures::StreamExt;
     let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4096)
         .build();
     let path = Path::from("stream");
@@ -956,6 +1016,7 @@ async fn decryption_first_chunk_does_not_retain_whole_upstream_allocation() {
 async fn range_planning_matches_plaintext_oracle() {
     let payload: Vec<u8> = (0..10003).map(|i| (i % 251) as u8).collect();
     let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(127)
         .build();
     let path = Path::from("oracle");
@@ -987,9 +1048,17 @@ async fn unsupported_versions_never_reach_payload_store() {
             controls: controls.clone(),
         };
         let store: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(backend, 10, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(backend, 10, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(backend, 10).build())
+            Box::new(
+                MetaStoreBuilder::new(backend, 10)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         let path = Path::from("version");
         store
@@ -1025,7 +1094,9 @@ async fn gc_budget_failure_deletes_nothing_and_prefixes_allow_scoping() {
             .await
             .unwrap();
     }
-    let store = MetaStoreBuilder::new(inner.clone(), 10).build();
+    let store = MetaStoreBuilder::new(inner.clone(), 10)
+        .with_inline_limit(0)
+        .build();
     assert!(
         store
             .collect_garbage_with_options(GarbageCollectionOptions {
@@ -1068,13 +1139,16 @@ async fn gc_budget_failure_deletes_nothing_and_prefixes_allow_scoping() {
 async fn metadata_resource_limits_apply_to_read_write_and_multipart() {
     use anda_object_store::MetadataLimits;
     let inner = InMemory::new();
-    let writer = EncryptedStoreBuilder::with_secret(inner.clone(), 10, [0; 32]).build();
+    let writer = EncryptedStoreBuilder::with_secret(inner.clone(), 10, [0; 32])
+        .with_inline_limit(0)
+        .build();
     let path = Path::from("limits");
     writer
         .put(&path, Bytes::from_static(b"abcdefgh").into())
         .await
         .unwrap();
     let reader = EncryptedStoreBuilder::with_secret(inner, 10, [0; 32])
+        .with_inline_limit(0)
         .with_metadata_limits(MetadataLimits {
             max_metadata_bytes: 16,
             ..Default::default()
@@ -1082,6 +1156,7 @@ async fn metadata_resource_limits_apply_to_read_write_and_multipart() {
         .build();
     assert!(reader.get(&path).await.is_err());
     let small = EncryptedStoreBuilder::with_secret(InMemory::new(), 10, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(1)
         .with_metadata_limits(MetadataLimits {
             max_object_size: 4,
@@ -1115,9 +1190,17 @@ async fn options_and_response_extensions_follow_logical_operations() {
         };
         // Disable caching so every metadata subrequest is observed.
         let store: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(backend, 0, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(backend, 0, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(backend, 0).build())
+            Box::new(
+                MetaStoreBuilder::new(backend, 0)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         let mut extensions = Extensions::new();
         extensions.insert(Marker(7));
@@ -1211,7 +1294,9 @@ async fn options_and_response_extensions_follow_logical_operations() {
 #[tokio::test]
 async fn pending_publication_cannot_resurrect_reclaimed_payload() {
     let (fault, handle) = FaultStore::wrap(InMemory::new());
-    let store = MetaStoreBuilder::new(fault, 100).build();
+    let store = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     let path = Path::from("retired");
     let mut upload = store.put_multipart(&path).await.unwrap();
     upload
@@ -1251,7 +1336,9 @@ async fn pending_publication_cannot_resurrect_reclaimed_payload() {
 async fn multipart_terminal_states_release_gc_registration() {
     let backend = InMemory::new();
     let (fault, handle) = FaultStore::wrap(backend.clone());
-    let store = MetaStoreBuilder::new(fault, 100).build();
+    let store = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     let path = Path::from("gc-upload");
     let mut upload = store.put_multipart(&path).await.unwrap();
     upload
@@ -1275,6 +1362,7 @@ async fn large_ranges_cross_transport_and_crypto_boundaries() {
     let chunk = 3 * 1024 * 1024;
     let payload: Vec<u8> = (0..4 * chunk + 17).map(|i| (i % 251) as u8).collect();
     let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(chunk as u64)
         .build();
     let path = Path::from("large-ranges");
@@ -1301,9 +1389,17 @@ async fn overwrite_only_backends_support_regular_copy_and_multipart_writes() {
     for encrypted in [false, true] {
         let backend = OverwriteOnlyStore(InMemory::new());
         let store: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(backend, 100, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(backend, 100, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(backend, 100).build())
+            Box::new(
+                MetaStoreBuilder::new(backend, 100)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         let path = Path::from("overwrite-only");
         let first = store
@@ -1351,9 +1447,17 @@ async fn abort_retries_backend_failures_and_cleans_materialized_generations() {
         let backend = InMemory::new();
         let (fault, handle) = FaultStore::wrap(backend.clone());
         let store: Box<dyn ObjectStore> = if encrypted {
-            Box::new(EncryptedStoreBuilder::with_secret(fault, 100, [0; 32]).build())
+            Box::new(
+                EncryptedStoreBuilder::with_secret(fault, 100, [0; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
         } else {
-            Box::new(MetaStoreBuilder::new(fault, 100).build())
+            Box::new(
+                MetaStoreBuilder::new(fault, 100)
+                    .with_inline_limit(0)
+                    .build(),
+            )
         };
         let path = Path::from("abort-retry");
         let mut upload = store.put_multipart(&path).await.unwrap();
@@ -1428,7 +1532,9 @@ async fn abort_retries_backend_failures_and_cleans_materialized_generations() {
 async fn failed_multipart_initialization_leaves_no_generation_object() {
     let backend = InMemory::new();
     let (fault, handle) = FaultStore::wrap(backend.clone());
-    let store = MetaStoreBuilder::new(fault, 100).build();
+    let store = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     handle.push_rule(FaultRule::fail_once(FaultOp::MultipartStart, "gen/"));
     assert!(
         store
@@ -1459,6 +1565,7 @@ async fn gc_rechecks_once_per_key_and_mark_budget_precedes_deletes() {
         },
         100,
     )
+    .with_inline_limit(0)
     .build();
     let path = Path::from("grouped");
     store
@@ -1509,9 +1616,17 @@ fn wrapped_store<T: ObjectStore>(
     capacity: u64,
 ) -> Box<dyn ObjectStore> {
     if encrypted {
-        Box::new(EncryptedStoreBuilder::with_secret(backend, capacity, [0; 32]).build())
+        Box::new(
+            EncryptedStoreBuilder::with_secret(backend, capacity, [0; 32])
+                .with_inline_limit(0)
+                .build(),
+        )
     } else {
-        Box::new(MetaStoreBuilder::new(backend, capacity).build())
+        Box::new(
+            MetaStoreBuilder::new(backend, capacity)
+                .with_inline_limit(0)
+                .build(),
+        )
     }
 }
 
@@ -1533,6 +1648,7 @@ async fn create_with_wrong_key_preserves_existing_commit() {
         .await
         .unwrap();
     let wrong = EncryptedStoreBuilder::with_secret(backend.clone(), 100, [1; 32])
+        .with_inline_limit(0)
         .with_strict_metadata_auth()
         .build();
     assert!(wrong.get(&path).await.is_err());
@@ -1580,12 +1696,14 @@ async fn create_after_lowering_limits_preserves_existing_commit() {
         let smaller: Box<dyn ObjectStore> = if encrypted {
             Box::new(
                 EncryptedStoreBuilder::with_secret(backend.clone(), 100, [0; 32])
+                    .with_inline_limit(0)
                     .with_metadata_limits(limits)
                     .build(),
             )
         } else {
             Box::new(
                 MetaStoreBuilder::new(backend.clone(), 100)
+                    .with_inline_limit(0)
                     .with_metadata_limits(limits)
                     .build(),
             )
@@ -1682,6 +1800,7 @@ async fn multipart_retry_timestamp_tracks_first_successful_publication() {
 async fn tiny_single_ranges_release_crypto_batch_allocation() {
     for chunk_size in [1024, 256 * 1024] {
         let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
+            .with_inline_limit(0)
             .with_chunk_size(chunk_size)
             .build();
         let path = Path::from("tiny-range");
@@ -1949,7 +2068,9 @@ async fn damaged_payload_is_an_error_instead_of_short_data() {
     let size = 64 * 1024;
     for keep in [0, 100] {
         let backend = InMemory::new();
-        let plain = MetaStoreBuilder::new(backend.clone(), 10).build();
+        let plain = MetaStoreBuilder::new(backend.clone(), 10)
+            .with_inline_limit(0)
+            .build();
         plain.put(&path, vec![7; size].into()).await.unwrap();
         let payload = backend
             .list(Some(&Path::from("gen")))

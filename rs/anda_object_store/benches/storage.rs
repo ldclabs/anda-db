@@ -1,4 +1,4 @@
-use anda_object_store::{EncryptedStoreBuilder, FaultOp, FaultStore, MetaStoreBuilder};
+use anda_object_store::{EncryptedStoreBuilder, FaultOp, FaultStore, MetaStore, MetaStoreBuilder};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use object_store::{
@@ -132,6 +132,36 @@ fn main() {
             },
         );
     }
+    // Small objects are stored inside their metadata document.
+    for size in [1024, 64 * 1024] {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let local = LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+            MetaStoreBuilder::new(local, 100).build()
+        };
+        let (hot, cold) = (open(), std::cell::RefCell::new(open()));
+        let value = Bytes::from(vec![7; size]);
+        let read = |store: &MetaStore<LocalFileSystem>| {
+            runtime.block_on(async {
+                black_box(store.get(&path).await.unwrap().bytes().await.unwrap());
+            })
+        };
+        support::measure(
+            &format!("local/overwrite/{size}"),
+            || {},
+            || {
+                runtime
+                    .block_on(hot.put(&path, value.clone().into()))
+                    .unwrap();
+            },
+        );
+        support::measure(&format!("local/read/hot/{size}"), || {}, || read(&hot));
+        support::measure(
+            &format!("local/read/cold/{size}"),
+            || drop(cold.replace(open())),
+            || read(&cold.borrow()),
+        );
+    }
     // Local-disk encrypted reads: the file backend streams in small blocks.
     let dir = tempfile::tempdir().unwrap();
     let local = EncryptedStoreBuilder::with_secret(
@@ -251,7 +281,6 @@ fn main() {
         );
     }
 
-    let cache = moka::future::Cache::builder().max_capacity(1000).build();
     let listing_backend = InMemory::new();
     let writer = EncryptedStoreBuilder::with_secret(listing_backend.clone(), 1000, [0; 32]).build();
     runtime.block_on(async {
@@ -266,16 +295,16 @@ fn main() {
         }
     });
     drop(writer);
-    let reader = EncryptedStoreBuilder::with_secret(listing_backend, 1000, [0; 32])
-        .with_meta_cache(cache.clone())
-        .build();
+    let open =
+        || EncryptedStoreBuilder::with_secret(listing_backend.clone(), 1000, [0; 32]).build();
+    let reader = std::cell::RefCell::new(open());
     support::measure(
         "encrypted/list/cold/100_keys",
-        || cache.invalidate_all(),
+        || drop(reader.replace(open())),
         || {
             black_box(
                 runtime
-                    .block_on(reader.list(None).try_collect::<Vec<_>>())
+                    .block_on(reader.borrow().list(None).try_collect::<Vec<_>>())
                     .unwrap(),
             );
         },
@@ -286,7 +315,7 @@ fn main() {
         || {
             black_box(
                 runtime
-                    .block_on(reader.list(None).try_collect::<Vec<_>>())
+                    .block_on(reader.borrow().list(None).try_collect::<Vec<_>>())
                     .unwrap(),
             );
         },

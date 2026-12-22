@@ -1,5 +1,6 @@
 //! Resource limits for metadata, caching and maintenance.
 
+use crate::codec::SidecarMeta;
 use moka::future::Cache;
 use object_store::{Error, Result, path::Path};
 use std::{sync::Arc, time::Duration};
@@ -62,6 +63,9 @@ impl Default for GarbageCollectionOptions {
 
 pub(crate) const DEFAULT_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Objects up to this size are stored inside their metadata document.
+pub(crate) const DEFAULT_INLINE_LIMIT: u64 = 16 * 1024;
+
 pub(crate) fn limit_error(store: &'static str, message: &str) -> Error {
     Error::Generic {
         store,
@@ -72,19 +76,19 @@ pub(crate) fn limit_error(store: &'static str, message: &str) -> Error {
 /// Quantized byte weights retain the historical entry-count upper bound.
 /// Moka's admission/eviction is asynchronous; this is an estimated value/key
 /// budget, not an exact limit on the allocator or cache bookkeeping.
-pub(crate) fn metadata_cache<M: Send + Sync + 'static>(
+pub(crate) fn metadata_cache<M: SidecarMeta>(
     capacity: u64,
     byte_budget: u64,
     ttl: Duration,
     tti: Option<Duration>,
-    weight: impl Fn(&M) -> usize + Send + Sync + 'static,
 ) -> Cache<Path, Arc<M>> {
     let capacity = capacity.min(byte_budget).min(u32::MAX as u64);
     let unit = byte_budget.checked_div(capacity).unwrap_or(1).max(1);
     let builder = Cache::builder()
         .max_capacity(capacity)
         .weigher(move |key: &Path, value: &Arc<M>| {
-            let bytes = weight(value)
+            let bytes = value
+                .cache_weight()
                 .saturating_add(key.as_ref().len())
                 .saturating_add(64);
             (bytes as u64).div_ceil(unit).clamp(1, u32::MAX as u64) as u32

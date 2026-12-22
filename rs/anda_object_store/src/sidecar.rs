@@ -1,4 +1,4 @@
-//! Crate-internal generic core shared by [`MetaStore`](crate::MetaStore) and
+//! Crate-internal core shared by [`MetaStore`](crate::MetaStore) and
 //! [`EncryptedStore`](crate::EncryptedStore).
 //!
 //! Both wrappers follow the same *immutable-generation* layout on the
@@ -6,73 +6,48 @@
 //!
 //! - `meta/<location>` — a small CBOR-encoded metadata document. It is the
 //!   **only commit point**: a logical object exists iff its metadata document
-//!   exists, and the document carries a pointer (the *generation*) to the
-//!   payload object.
-//! - `gen/<location>/<generation>` — the payload. Generation objects are
-//!   immutable after publication. Every write targets a fresh path named by a
-//!   timestamped 128-bit random ID, so payload writes need no conditional
-//!   create. Replaced generations are deleted best-effort after the pointer
-//!   switch and otherwise reclaimed by [`SidecarStore::collect_garbage`].
+//!   exists. The document of a small object holds the payload itself;
+//!   otherwise it carries a pointer (the *generation*) to the payload object.
+//! - `gen/<location>.<id>` — the payload. Payload objects are immutable after
+//!   publication. Every write targets a fresh path named by a timestamped
+//!   128-bit random ID, so payload writes need no conditional create.
+//!   Replaced payloads are deleted best-effort after the pointer switch and
+//!   otherwise reclaimed by [`SidecarStore::collect_garbage`]. Before 0.15
+//!   the path was `gen/<location>/<id>`; see [`crate::generation`].
 //! - `data/<location>` — the *legacy* payload location used by the mutable
 //!   dual-object layout of anda_object_store < 0.10. Metadata without a
-//!   generation pointer refers to this path; the first overwrite of such a
-//!   key migrates it to the generation layout.
+//!   generation refers to this path; the first overwrite of such a key
+//!   migrates it.
 //!
-//! A logical put therefore is: write the payload to a fresh immutable
-//! generation, then atomically switch the metadata pointer (one backend put).
-//! Readers resolve the pointer and read an immutable object, so torn
-//! "old metadata + new payload" reads are impossible by construction, and a
-//! crash before the pointer switch leaves the previous version fully intact
-//! and readable.
+//! A logical put therefore is a single backend put for a small object. For
+//! any other it writes the payload to a fresh immutable path and then
+//! atomically switches the metadata pointer. Readers resolve the pointer and
+//! read an immutable object, so torn "old metadata + new payload" reads are
+//! impossible by construction, and a crash before the pointer switch leaves
+//! the previous version fully intact and readable.
 //!
-//! [`SidecarStore`] implements everything that depends only on this layout —
+//! [`SidecarStore`] implements everything that depends only on this layout:
 //! path mapping, the cached metadata pipeline, the commit protocol
 //! ([`SidecarStore::update_meta_with`]), delete, listing, and garbage
-//! collection — generically over the concrete metadata type
-//! ([`SidecarMeta`]). Hashing, encryption/decryption and metadata
-//! authentication stay in the wrappers.
+//! collection. Payload encoding and metadata authentication belong to the
+//! [`Codec`].
 
-pub(crate) use crate::generation::new_generation;
 use crate::{
-    generation::{generation_timestamp_ms, unix_ms},
-    limits::{GarbageCollectionOptions, MetadataLimits, limit_error},
+    codec::{Codec, SidecarMeta},
+    generation::{
+        generation_path, generation_timestamp_ms, new_generation, split_generation, unix_ms,
+    },
+    limits::{GarbageCollectionOptions, limit_error},
 };
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use jiff::{SignedDuration, Timestamp};
 use moka::{future::Cache, ops::compute::Op};
 use object_store::{path::Path, *};
-use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard},
     time::SystemTime,
 };
-
-type MetadataValidator<M> = dyn Fn(&Path, &M) -> Result<()> + Send + Sync;
-
-/// Sidecar metadata document maintained by [`SidecarStore`] for every object.
-///
-/// Implemented by the `Metadata` types of `MetaStore` and `EncryptedStore`.
-/// The serialized representation is owned entirely by the implementor, so
-/// each wrapper keeps its existing (and distinct) compact CBOR format.
-pub(crate) trait SidecarMeta: Serialize + DeserializeOwned + Send + Sync + 'static {
-    /// Store name used in error messages (e.g. `"MetaStore"`).
-    const STORE_NAME: &'static str;
-
-    /// The logical ETag exposed to callers; unique per commit.
-    fn e_tag(&self) -> Option<&str>;
-
-    /// Size of the logical object in bytes, reported in listings.
-    fn size(&self) -> u64;
-
-    /// The generation this document points to. `None` means the legacy
-    /// (pre-0.10) layout: the payload lives directly at `data/<location>`.
-    fn generation(&self) -> Option<&str>;
-
-    /// Millisecond timestamp captured immediately before publishing this
-    /// metadata commit point. Absent on older metadata.
-    fn committed_at_ms(&self) -> Option<u64>;
-}
 
 /// A cancelled commit can already have reached the backend, and `Drop`
 /// cannot run the async per-key eviction, so it evicts the whole shared cache
@@ -92,14 +67,17 @@ impl<M: Send + Sync + 'static> Drop for CommitGuard<'_, M> {
 }
 
 pub(crate) struct CommitResult<M> {
-    pub(crate) meta: Arc<M>,
-    pub(crate) extensions: Extensions,
+    meta: Arc<M>,
+    extensions: Extensions,
 }
 
-impl<M> std::ops::Deref for CommitResult<M> {
-    type Target = M;
-    fn deref(&self) -> &M {
-        &self.meta
+impl<M: SidecarMeta> CommitResult<M> {
+    pub(crate) fn into_put_result(self) -> PutResult {
+        PutResult {
+            e_tag: self.meta.e_tag().map(String::from),
+            version: None,
+            extensions: self.extensions,
+        }
     }
 }
 
@@ -121,10 +99,6 @@ impl CommitIdentity {
 /// `None` means publication has not reached the point where it observed the
 /// current commit. `Some(None)` records that the logical key was absent.
 pub(crate) type PublicationBaseline = Option<Option<CommitIdentity>>;
-
-pub(crate) fn new_commit_timestamp_ms() -> u64 {
-    unix_ms()
-}
 
 /// The logical object's metadata, dated at its commit point.
 /// Metadata from early 0.11 builds falls back to the generation timestamp.
@@ -168,19 +142,10 @@ fn object_meta<M: SidecarMeta>(location: &Path, meta: &M) -> ObjectMeta {
     }
 }
 
-/// Answers a HEAD request from the commit point alone. A logical object
-/// exists iff its commit point does, which is also what listings report.
-///
-/// The body is empty, so `range` must be too: `GetResult::bytes` (object_store
-/// 0.14.3+) rejects a stream shorter than `range`. The size is in `meta`.
-pub(crate) fn head_result(meta: ObjectMeta) -> GetResult {
-    GetResult {
-        payload: GetResultPayload::Stream(futures::stream::empty().boxed()),
-        range: 0..0,
-        meta,
-        attributes: Attributes::default(),
-        extensions: Extensions::default(),
-    }
+/// The body of a HEAD response. Its `range` must be empty too:
+/// `GetResult::bytes` (object_store 0.14.3+) rejects a stream shorter than it.
+pub(crate) fn empty_body() -> GetResultPayload {
+    GetResultPayload::Stream(futures::stream::empty().boxed())
 }
 
 /// The set of payloads that have been (or are being) written but whose
@@ -226,8 +191,9 @@ enum Committed<M> {
 /// What a committed metadata document says about its key's payload, as
 /// gathered by the garbage collector's mark phase.
 enum PayloadRef {
+    /// No document, or one that holds the payload itself.
     Missing,
-    /// Points at `gen/<location>/<generation>`.
+    /// Points at the payload of this generation.
     Generation(String),
     /// Legacy layout: points at `data/<location>`.
     Legacy,
@@ -250,80 +216,83 @@ impl PayloadRef {
 /// Generic immutable-generation store core.
 ///
 /// Owns the underlying [`ObjectStore`], the path prefixes and the metadata
-/// cache, and provides the commit protocol plus the structurally identical
-/// [`ObjectStore`] operations on top of them. The wrappers hold it behind an
-/// [`Arc`] so the `'static` streams returned by
+/// cache, and provides the commit protocol plus the [`ObjectStore`]
+/// operations that depend only on it. [`Store`](crate::Store) holds it behind
+/// an [`Arc`] so the `'static` streams returned by
 /// [`SidecarStore::delete_stream`] and the listing helpers can share it.
-pub(crate) struct SidecarStore<T: ObjectStore, M: SidecarMeta> {
+pub(crate) struct SidecarStore<T: ObjectStore, C: Codec> {
     /// The underlying storage implementation.
     pub(crate) store: T,
+    pub(crate) codec: C,
     /// Prefix for legacy (pre-0.10) payload objects.
     data_prefix: Path,
     /// Prefix for immutable generation payload objects.
     gen_prefix: Path,
     /// Prefix for metadata objects (the commit points).
     meta_prefix: Path,
-    /// Cache for metadata to reduce storage operations.
-    pub(crate) meta_cache: Cache<Path, Arc<M>>,
+    /// Documents this instance validated or committed itself. A hit is
+    /// therefore trusted as it is.
+    pub(crate) meta_cache: Cache<Path, Arc<C::Meta>>,
     /// Generations written by this process whose pointer is not committed
     /// yet; see [`SidecarStore::track_in_flight`].
     in_flight: InFlightSet,
-    validator: Option<Arc<MetadataValidator<M>>>,
-    pub(crate) limits: MetadataLimits,
-    /// When false, listings skip documents that no longer decode (with a
-    /// warning); validation failures always propagate.
-    strict_listing: bool,
+    /// Objects up to this size are stored inside their metadata document.
+    inline_limit: u64,
 }
 
-impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
+impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
     /// Creates a core with the default `data/`, `gen/` and `meta/` prefixes.
-    pub(crate) fn new(store: T, meta_cache: Cache<Path, Arc<M>>) -> Self {
+    pub(crate) fn new(
+        store: T,
+        meta_cache: Cache<Path, Arc<C::Meta>>,
+        codec: C,
+        inline_limit: u64,
+    ) -> Self {
+        // Leave room for the document around the payload.
+        let inline_limit = inline_limit.min(codec.limits().max_metadata_bytes as u64 / 2);
         SidecarStore {
             store,
+            codec,
             data_prefix: Path::from("data"),
             gen_prefix: Path::from("gen"),
             meta_prefix: Path::from("meta"),
             meta_cache,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
-            validator: None,
-            limits: MetadataLimits::default(),
-            strict_listing: false,
+            inline_limit,
         }
     }
 
-    pub(crate) fn with_limits(mut self, limits: MetadataLimits) -> Self {
-        self.limits = limits;
-        self
+    /// Whether a put of `size` bytes goes into the metadata document. Tags
+    /// and attributes describe a backend payload object, so they need one.
+    pub(crate) fn inlines(&self, size: u64, options: &PutOptions) -> bool {
+        self.inline_limit > 0
+            && size <= self.inline_limit
+            && options.attributes.is_empty()
+            && options.tags == TagSet::default()
     }
 
-    pub(crate) fn with_validator(
-        mut self,
-        validator: impl Fn(&Path, &M) -> Result<()> + Send + Sync + 'static,
-    ) -> Self {
-        self.validator = Some(Arc::new(validator));
-        self
-    }
-
-    pub(crate) fn with_strict_listing(mut self, strict: bool) -> Self {
-        self.strict_listing = strict;
-        self
-    }
-
-    fn validate_meta(&self, location: &Path, meta: &M) -> Result<()> {
+    fn validate_meta(&self, location: &Path, meta: &C::Meta) -> Result<()> {
         if meta
             .generation()
             .is_some_and(|g| generation_timestamp_ms(g).is_none())
         {
-            return Err(limit_error(M::STORE_NAME, "invalid generation identifier"));
+            return Err(limit_error(C::NAME, "invalid generation identifier"));
         }
-        self.limits.check_size(meta.size(), M::STORE_NAME)?;
-        if let Some(validate) = &self.validator {
-            validate(location, meta)?;
+        self.codec.limits().check_size(meta.size(), C::NAME)?;
+        self.codec.validate(location, meta)?;
+        if meta
+            .inline()
+            .is_some_and(|data| data.len() as u64 != meta.size())
+        {
+            return Err(limit_error(
+                C::NAME,
+                "payload size does not match its metadata",
+            ));
         }
         Ok(())
     }
 
-    fn decode_valid_meta(&self, location: &Path, data: &[u8]) -> Result<M> {
+    fn decode_valid_meta(&self, location: &Path, data: &[u8]) -> Result<C::Meta> {
         let meta = self.decode_meta(location, data)?;
         self.validate_meta(location, &meta)?;
         Ok(meta)
@@ -332,7 +301,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
     /// Mints an uncommitted generation of `location` and registers it as
     /// in-flight (see [`SidecarStore::track_in_flight`]).
     pub(crate) fn allocate_generation(&self, location: &Path) -> (String, InFlightGuard) {
-        let generation = new_generation();
+        let generation = new_generation(location);
         let guard = self.track_in_flight(location, &generation);
         (generation, guard)
     }
@@ -389,14 +358,9 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         self.meta_prefix.parts().chain(location.parts()).collect()
     }
 
-    /// Maps a logical location and generation to the immutable payload path:
-    /// `loc` → `gen/<loc>/<generation>`.
+    /// Maps a logical location and generation to the immutable payload path.
     pub(crate) fn generation_path(&self, location: &Path, generation: &str) -> Path {
-        self.gen_prefix
-            .parts()
-            .chain(location.parts())
-            .chain(Path::from(generation).parts())
-            .collect()
+        generation_path(&self.gen_prefix, location, generation)
     }
 
     /// Maps a logical location to its legacy payload path: `loc` → `data/<loc>`.
@@ -404,12 +368,19 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         self.data_prefix.parts().chain(location.parts()).collect()
     }
 
-    /// Resolves the payload path a metadata document points at.
+    /// The path of `location`'s payload object of the given generation.
     pub(crate) fn payload_path(&self, location: &Path, generation: Option<&str>) -> Path {
         match generation {
             Some(generation) => self.generation_path(location, generation),
             None => self.legacy_path(location),
         }
+    }
+
+    /// The payload object a document points at; none if it holds the payload.
+    fn referenced_payload(&self, location: &Path, meta: &C::Meta) -> Option<Path> {
+        meta.inline()
+            .is_none()
+            .then(|| self.payload_path(location, meta.generation()))
     }
 
     /// Maps a metadata path back to the logical location:
@@ -419,16 +390,6 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
             return suffix.collect();
         }
         path
-    }
-
-    /// Splits a full generation payload path into `(location, generation)`.
-    fn split_generation(&self, path: &Path) -> Option<(Path, String)> {
-        let mut parts: Vec<_> = path.prefix_match(&self.gen_prefix)?.collect();
-        if parts.len() < 2 {
-            return None;
-        }
-        let generation = parts.pop()?.as_ref().to_string();
-        Some((parts.into_iter().collect(), generation))
     }
 
     /// Fetches the raw metadata document from the underlying store,
@@ -458,14 +419,25 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                 },
                 err => err,
             })?;
-        if data.meta.size > self.limits.max_metadata_bytes as u64 {
-            return Err(limit_error(M::STORE_NAME, "metadata byte limit exceeded"));
+        if data.meta.size > self.codec.limits().max_metadata_bytes as u64 {
+            return Err(limit_error(C::NAME, "metadata byte limit exceeded"));
+        }
+        if !matches!(data.payload, GetResultPayload::Stream(_)) {
+            // A local file. This is one blocking read of its checked size,
+            // where the stream would take one per 8 KiB.
+            return data.bytes().await;
         }
         let mut stream = data.into_stream();
         let mut bytes = bytes::BytesMut::new();
         while let Some(chunk) = stream.try_next().await? {
-            if chunk.len() > self.limits.max_metadata_bytes.saturating_sub(bytes.len()) {
-                return Err(limit_error(M::STORE_NAME, "metadata byte limit exceeded"));
+            if chunk.len()
+                > self
+                    .codec
+                    .limits()
+                    .max_metadata_bytes
+                    .saturating_sub(bytes.len())
+            {
+                return Err(limit_error(C::NAME, "metadata byte limit exceeded"));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -474,26 +446,24 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
 
     /// Deserializes a metadata document fetched by
     /// [`SidecarStore::fetch_meta_bytes`].
-    fn decode_meta(&self, location: &Path, data: &[u8]) -> Result<M> {
+    fn decode_meta(&self, location: &Path, data: &[u8]) -> Result<C::Meta> {
         cbor2::from_slice(data).map_err(|err| Error::Generic {
-            store: M::STORE_NAME,
+            store: C::NAME,
             source: format!("Failed to deserialize Metadata for path {location}: {err:?}").into(),
         })
     }
 
     /// Resolves the committed document of `location` inside its per-key
     /// critical section. Every in-process commit updates the cache inside
-    /// the same section, so a valid `cached` entry is the committed truth
-    /// under the single-writer contract; otherwise the backend is read.
+    /// the same section, so a `cached` entry is the committed truth under the
+    /// single-writer contract; otherwise the backend is read.
     async fn committed(
         &self,
         location: &Path,
-        cached: Option<Arc<M>>,
+        cached: Option<Arc<C::Meta>>,
         extensions: Extensions,
-    ) -> Result<Committed<M>> {
-        if let Some(meta) = cached
-            && self.validate_meta(location, &meta).is_ok()
-        {
+    ) -> Result<Committed<C::Meta>> {
+        if let Some(meta) = cached {
             return Ok(Committed::Valid(meta));
         }
         match self.fetch_meta_bytes(location, extensions).await {
@@ -516,7 +486,11 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
     /// [`SidecarStore::refresh_meta`] and [`SidecarStore::listing_entry`]
     /// avoid. Concurrent loads of the same key are deduplicated by the
     /// section.
-    pub(crate) async fn get_meta(&self, location: &Path, extensions: Extensions) -> Result<Arc<M>> {
+    pub(crate) async fn get_meta(
+        &self,
+        location: &Path,
+        extensions: Extensions,
+    ) -> Result<Arc<C::Meta>> {
         Ok(self
             .cached_meta(location, extensions, false)
             .await?
@@ -530,9 +504,8 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         location: &Path,
         extensions: Extensions,
         listing: bool,
-    ) -> Result<Option<Arc<M>>> {
+    ) -> Result<Option<Arc<C::Meta>>> {
         if let Some(meta) = self.meta_cache.get(location).await {
-            self.validate_meta(location, &meta)?;
             return Ok(Some(meta));
         }
 
@@ -540,10 +513,9 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
             .meta_cache
             .entry(location.clone())
             .and_try_compute_with(|entry| async move {
-                if let Some(entry) = entry {
+                if entry.is_some() {
                     // Loaded or committed while we waited for the section:
                     // that document is at least as fresh as ours would be.
-                    self.validate_meta(location, entry.value())?;
                     return Ok(Op::Nop);
                 }
                 let bytes = match self.fetch_meta_bytes(location, extensions).await {
@@ -553,10 +525,10 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                 };
                 let meta = match self.decode_meta(location, &bytes) {
                     Ok(meta) => meta,
-                    Err(err) if listing && !self.strict_listing => {
+                    Err(err) if listing && !self.codec.strict_listing() => {
                         log::warn!(
                             "{}: skipping object with corrupted metadata in listing: {location}: {err}",
-                            M::STORE_NAME
+                            C::NAME
                         );
                         return Ok(Op::Nop);
                     }
@@ -582,7 +554,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         &self,
         location: &Path,
         extensions: Extensions,
-    ) -> Result<Arc<M>> {
+    ) -> Result<Arc<C::Meta>> {
         let mut missing = None;
         let missing_out = &mut missing;
         let rt = self
@@ -614,7 +586,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         &self,
         location: &Path,
         extensions: Extensions,
-        mut read: impl FnMut(Arc<M>) -> Fut,
+        mut read: impl FnMut(Arc<C::Meta>) -> Fut,
     ) -> Result<R>
     where
         Fut: Future<Output = Result<R>>,
@@ -665,9 +637,9 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         create: bool,
         extensions: Extensions,
         f: F,
-    ) -> Result<CommitResult<M>>
+    ) -> Result<CommitResult<C::Meta>>
     where
-        F: AsyncFnOnce(Option<&M>) -> Result<M>,
+        F: AsyncFnOnce(Option<&C::Meta>) -> Result<C::Meta>,
     {
         let mut replaced: Option<Path> = None;
         let replaced_out = &mut replaced;
@@ -695,7 +667,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                 }
                 let val = match current {
                     Committed::Valid(cur) => {
-                        *replaced_out = Some(self.payload_path(location, cur.generation()));
+                        *replaced_out = self.referenced_payload(location, &cur);
                         f(Some(&cur)).await?
                     }
                     Committed::Invalid(err) => {
@@ -707,24 +679,23 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                         // and is left to garbage collection.
                         log::warn!(
                             "{}: replacing corrupted metadata for {location}: {err}",
-                            M::STORE_NAME
+                            C::NAME
                         );
                         f(None).await?
                     }
                     Committed::Missing => f(None).await?,
                 };
 
-                self.validate_meta(location, &val)?;
                 let size = cbor2::serialized_size(&val).map_err(|err| Error::Generic {
-                    store: M::STORE_NAME,
+                    store: C::NAME,
                     source: err.into(),
                 })?;
-                if size > self.limits.max_metadata_bytes as u64 {
-                    return Err(limit_error(M::STORE_NAME, "metadata byte limit exceeded"));
+                if size > self.codec.limits().max_metadata_bytes as u64 {
+                    return Err(limit_error(C::NAME, "metadata byte limit exceeded"));
                 }
                 let mut data = Vec::with_capacity(size as usize);
                 cbor2::to_vec_into(&val, &mut data).map_err(|err| Error::Generic {
-                    store: M::STORE_NAME,
+                    store: C::NAME,
                     source: format!("Failed to serialize Metadata for path {location}: {err:?}")
                         .into(),
                 })?;
@@ -771,7 +742,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         // Deleting it here is best-effort — an interruption leaves it to
         // `collect_garbage`, never in the read path.
         if let Some(old) = replaced
-            && old != self.payload_path(location, rt.generation())
+            && self.referenced_payload(location, &rt).as_ref() != Some(&old)
         {
             self.best_effort_delete(&old).await;
         }
@@ -786,23 +757,19 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
             Ok(()) | Err(Error::NotFound { .. }) => {}
             Err(err) => log::warn!(
                 "{}: failed to delete replaced payload {path}: {err}",
-                M::STORE_NAME
+                C::NAME
             ),
         }
     }
 
-    pub(crate) async fn publish_upload<F>(
+    /// Commits the completed payload of a multipart upload.
+    pub(crate) async fn publish_upload(
         &self,
         location: &Path,
-        mut meta: M,
+        mut meta: C::Meta,
         baseline: &mut PublicationBaseline,
         extensions: Extensions,
-        prepare: F,
-    ) -> Result<CommitResult<M>>
-    where
-        M: Clone,
-        F: FnOnce(&mut M) -> Result<()>,
-    {
+    ) -> Result<CommitResult<C::Meta>> {
         let retry = baseline.is_some();
         let baseline_out = baseline;
         self.update_meta_with(location, false, extensions.clone(), async |current| {
@@ -842,7 +809,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                     .await?;
                 if result.meta.size != meta.size() {
                     return Err(limit_error(
-                        M::STORE_NAME,
+                        C::NAME,
                         "multipart payload is missing or incomplete",
                     ));
                 }
@@ -850,7 +817,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
             // Timestamp/seal only an actual publication, after acquiring the
             // key lock. A retry of an already committed generation keeps the
             // original metadata above, including its authenticated timestamp.
-            prepare(&mut meta)?;
+            self.codec.seal(location, &mut meta)?;
             Ok(meta)
         })
         .await
@@ -944,7 +911,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                     .await?
                 {
                     Committed::Valid(cur) => {
-                        *payload_out = Some(self.payload_path(location, cur.generation()));
+                        *payload_out = self.referenced_payload(location, &cur);
                     }
                     Committed::Invalid(err) => {
                         // The payload cannot be resolved; delete the commit
@@ -952,7 +919,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                         // collection.
                         log::warn!(
                             "{}: deleting object with corrupted metadata at {location}: {err}",
-                            M::STORE_NAME
+                            C::NAME
                         );
                     }
                     Committed::Missing => {
@@ -1137,10 +1104,13 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         to: &Path,
         create: bool,
         extensions: Extensions,
-    ) -> Result<(Arc<M>, String, InFlightGuard)> {
+    ) -> Result<(Arc<C::Meta>, String, Option<InFlightGuard>)> {
         self.with_payload(from, extensions.clone(), |src| {
             let extensions = extensions.clone();
             async move {
+                if src.inline().is_some() {
+                    return Ok((src, new_generation(to), None));
+                }
                 // Preserve source-NotFound precedence while rejecting an
                 // occupied target before allocating/copying a generation.
                 if create {
@@ -1158,57 +1128,10 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
                         },
                     )
                     .await?;
-                Ok((src, generation, in_flight))
+                Ok((src, generation, Some(in_flight)))
             }
         })
         .await
-    }
-
-    /// Shared implementation of [`ObjectStore::rename_opts`]: `store.copy_opts`
-    /// (the wrapper's own copy, which re-commits the payload under `to`) and
-    /// then a logical delete of `from`.
-    ///
-    /// A self-rename must not be forwarded (copy + delete would destroy the
-    /// object): the object must exist, and a [`RenameTargetMode::Create`]
-    /// rename fails because the target (the object itself) already exists.
-    pub(crate) async fn rename(
-        &self,
-        store: &impl ObjectStore,
-        from: &Path,
-        to: &Path,
-        options: RenameOptions,
-    ) -> Result<()> {
-        let create = matches!(options.target_mode, RenameTargetMode::Create);
-        if from == to {
-            self.get_meta(from, options.extensions).await?;
-            if create {
-                return Err(Error::AlreadyExists {
-                    path: from.to_string(),
-                    source: "rename target already exists".into(),
-                });
-            }
-            return Ok(());
-        }
-
-        let mode = if create {
-            CopyMode::Create
-        } else {
-            CopyMode::Overwrite
-        };
-        store
-            .copy_opts(
-                from,
-                to,
-                CopyOptions {
-                    mode,
-                    extensions: options.extensions.clone(),
-                },
-            )
-            .await?;
-        match self.delete_object(from, options.extensions).await {
-            Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
-            Err(err) => Err(err),
-        }
     }
 
     /// Mark-sweep garbage collection over the payload prefixes.
@@ -1234,15 +1157,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
     /// between the re-check and the delete.
     ///
     /// Returns the number of payload objects deleted.
-    pub(crate) async fn collect_garbage(&self) -> Result<usize> {
-        self.collect_garbage_with_options(GarbageCollectionOptions::default())
-            .await
-    }
-
-    pub(crate) async fn collect_garbage_with_options(
-        &self,
-        options: GarbageCollectionOptions,
-    ) -> Result<usize> {
+    pub(crate) async fn collect_garbage(&self, options: GarbageCollectionOptions) -> Result<usize> {
         let floor_ms = unix_ms();
         let concurrency = options.concurrency.clamp(1, 64);
         let prefix = options.prefix.as_ref().cloned().unwrap_or_default();
@@ -1262,7 +1177,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         while let Some((location, state)) = metas.try_next().await? {
             if referenced.len() >= options.max_metadata_entries {
                 return Err(limit_error(
-                    M::STORE_NAME,
+                    C::NAME,
                     "GC metadata entry budget exceeded; use a narrower prefix or raise the budget",
                 ));
             }
@@ -1277,7 +1192,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         let mut add = |location: Path, generation: Option<String>| -> Result<()> {
             if count >= options.max_candidates {
                 return Err(limit_error(
-                    M::STORE_NAME,
+                    C::NAME,
                     "GC candidate budget exceeded; use a narrower prefix or raise the budget",
                 ));
             }
@@ -1287,7 +1202,8 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         };
         let mut gens = self.store.list(Some(&gen_prefix));
         while let Some(obj) = gens.try_next().await? {
-            let Some((location, generation)) = self.split_generation(&obj.location) else {
+            let Some((location, generation)) = split_generation(&self.gen_prefix, &obj.location)
+            else {
                 continue;
             };
             let Some(ts) = generation_timestamp_ms(&generation) else {
@@ -1368,6 +1284,7 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
             {
                 Committed::Missing => PayloadRef::Missing,
                 Committed::Invalid(_) => PayloadRef::Unknown,
+                Committed::Valid(meta) if meta.inline().is_some() => PayloadRef::Missing,
                 Committed::Valid(meta) => meta
                     .generation()
                     .map_or(PayloadRef::Legacy, |g| PayloadRef::Generation(g.into())),
@@ -1375,6 +1292,3 @@ impl<T: ObjectStore, M: SidecarMeta> SidecarStore<T, M> {
         )
     }
 }
-
-#[cfg(test)]
-mod tests;

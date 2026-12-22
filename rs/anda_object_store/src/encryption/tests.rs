@@ -1,11 +1,12 @@
-use super::*;
-use crate::sha3_256;
-use aes_gcm::KeyInit;
+use super::{crypto::*, *};
+use crate::{generation, sha3_256, tests::object_store_contract};
+use aes_gcm::{AeadInOut, KeyInit, Nonce};
+use base64::{Engine, prelude::BASE64_URL_SAFE};
+use bytes::Bytes;
 use futures::TryStreamExt;
-use object_store::{integration::*, local::LocalFileSystem, memory::InMemory};
+use object_store::{local::LocalFileSystem, memory::InMemory, path::Path, *};
+use serde_bytes::ByteArray;
 use tempfile::TempDir;
-
-const NON_EXISTENT_NAME: &str = "nonexistentname";
 
 fn test_cipher() -> Aes256Gcm {
     Aes256Gcm::new(&Key::<Aes256Gcm>::from([0u8; 32]))
@@ -59,7 +60,6 @@ async fn put_legacy_encrypted_object(
         .await
         .unwrap();
     let meta = Metadata {
-        validation: ValidationCertificate::default(),
         size: plaintext.len() as u64,
         e_tag: Some(BASE64_URL_SAFE.encode(hash)),
         original_tag: put.e_tag,
@@ -72,6 +72,7 @@ async fn put_legacy_encrypted_object(
         auth_tag: None,
         generation: None,
         committed_at_ms: None,
+        inline: None,
     };
     let mut buf = Vec::new();
     cbor2::to_writer(&meta, &mut buf).unwrap();
@@ -105,7 +106,6 @@ async fn put_sealed_v1_object(
         .await
         .unwrap();
     let mut meta = Metadata {
-        validation: ValidationCertificate::default(),
         size: plaintext.len() as u64,
         e_tag: Some(BASE64_URL_SAFE.encode(hash)),
         original_tag: put.e_tag,
@@ -118,6 +118,7 @@ async fn put_sealed_v1_object(
         auth_tag: None,
         generation: None,
         committed_at_ms: None,
+        inline: None,
     };
     seal_metadata(&cipher, location, &mut meta).unwrap();
     let mut buf = Vec::new();
@@ -144,20 +145,15 @@ async fn read_meta(inner: &InMemory, location: &Path) -> Metadata {
 async fn ciphertext_path(inner: &InMemory, location: &Path) -> Path {
     let meta = read_meta(inner, location).await;
     match meta.generation {
-        Some(g) => Path::from(format!("gen/{location}/{g}")),
+        Some(g) => generation::generation_path(&Path::from("gen"), location, &g),
         None => Path::from(format!("data/{location}")),
     }
 }
 
 #[test]
-fn builder_custom_cache_and_display_debug_are_exercised() {
-    let cache = Cache::builder().max_capacity(1).build();
-    // `with_conditional_put` is a deprecated no-op that is still part of
-    // the public API, so it must keep compiling and building a store.
-    #[allow(deprecated)]
+fn display_debug_and_path_helpers_are_exercised() {
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
-        .with_meta_cache(cache)
-        .with_conditional_put()
+        .with_inline_limit(0)
         .build();
 
     assert!(format!("{storage}").contains("EncryptedStore"));
@@ -186,6 +182,7 @@ fn meta_cache_ttl_preserves_the_configured_capacity() {
     // Regression: `with_meta_cache_ttl` must rebuild the cache from the
     // capacity passed to the constructor instead of silently dropping it.
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 1000, [0u8; 32])
+        .with_inline_limit(0)
         .with_meta_cache_ttl(Duration::from_secs(30))
         .build();
     let policy = storage.inner.meta_cache.policy();
@@ -194,76 +191,38 @@ fn meta_cache_ttl_preserves_the_configured_capacity() {
     assert_eq!(policy.time_to_idle(), Some(DEFAULT_META_CACHE_TTI));
 
     // Without the knob the defaults apply.
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 7, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 7, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let policy = storage.inner.meta_cache.policy();
     assert_eq!(policy.max_capacity(), Some(7));
     assert_eq!(policy.time_to_live(), Some(DEFAULT_META_CACHE_TTL));
     assert_eq!(policy.time_to_idle(), Some(DEFAULT_META_CACHE_TTI));
 }
 
-#[test]
-fn builder_cache_setter_order_is_preserved() {
-    let custom = Cache::builder().max_capacity(3).build();
-    let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
-        .with_meta_cache_ttl(Duration::from_secs(7))
-        .with_meta_cache_bytes(1024)
-        .with_meta_cache(custom.clone())
-        .build();
-    assert_eq!(store.inner.meta_cache.policy().max_capacity(), Some(3));
-    assert_eq!(store.inner.meta_cache.policy().time_to_live(), None);
-
-    let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
-        .with_meta_cache(custom.clone())
-        .with_meta_cache_ttl(Duration::from_secs(7))
-        .build();
-    assert_eq!(store.inner.meta_cache.policy().max_capacity(), Some(100));
-    assert_eq!(
-        store.inner.meta_cache.policy().time_to_live(),
-        Some(Duration::from_secs(7))
-    );
-
-    let store = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0; 32])
-        .with_meta_cache(custom)
-        .with_meta_cache_bytes(0)
-        .build();
-    assert_eq!(store.inner.meta_cache.policy().max_capacity(), Some(0));
+async fn test_with_memory(inline_limit: u64) {
+    let open = || {
+        EncryptedStoreBuilder::with_secret(InMemory::new(), 10000, [0u8; 32])
+            .with_inline_limit(inline_limit)
+            .build()
+    };
+    object_store_contract(&open(), &open()).await;
 }
 
 #[tokio::test]
-async fn test_with_memory() {
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 10000, [0u8; 32]).build();
+async fn contract_memory_inline() {
+    test_with_memory(DEFAULT_INLINE_LIMIT).await;
+}
 
-    let location = Path::from(NON_EXISTENT_NAME);
-
-    let err = get_nonexistent_object(&storage, Some(location))
-        .await
-        .unwrap_err();
-    if let crate::Error::NotFound { path, .. } = err {
-        assert!(path.ends_with(NON_EXISTENT_NAME));
-    } else {
-        panic!("unexpected error type: {err:?}");
-    }
-
-    put_get_delete_list(&storage).await;
-    put_get_attributes(&storage).await;
-    get_opts(&storage).await;
-    put_opts(&storage, true).await;
-
-    list_uses_directories_correctly(&storage).await;
-    list_with_delimiter(&storage).await;
-    rename_and_copy(&storage).await;
-    copy_if_not_exists(&storage).await;
-    copy_rename_nonexistent_object(&storage).await;
-    multipart_race_condition(&storage, true).await;
-    multipart_out_of_order(&storage).await;
-
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 10000, [0u8; 32]).build();
-    stream_get(&storage).await;
+#[tokio::test]
+async fn contract_memory_separate_payloads() {
+    test_with_memory(0).await;
 }
 
 #[tokio::test]
 async fn zero_chunk_size_is_normalized() {
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(0)
         .build();
     let location = Path::from("zero-chunk-size");
@@ -285,6 +244,7 @@ async fn zero_chunk_size_is_normalized() {
 async fn recorded_chunk_size_survives_reconfiguration() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("chunked");
@@ -298,6 +258,7 @@ async fn recorded_chunk_size_survives_reconfiguration() {
     // Reopen the store with a different configured chunk size; reads
     // must honour the chunk size recorded in the object's metadata.
     let storage = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(16)
         .build();
 
@@ -319,6 +280,7 @@ async fn recorded_chunk_size_survives_reconfiguration() {
 #[tokio::test]
 async fn get_ranges_covers_multi_chunk_and_repeated_ranges() {
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("multi-chunk");
@@ -358,6 +320,7 @@ async fn legacy_metadata_without_auth_remains_readable() {
     put_legacy_encrypted_object(&inner, &location, payload, 4).await;
 
     let storage = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(16)
         .build();
     let bytes = storage.get(&location).await.unwrap().bytes().await.unwrap();
@@ -382,6 +345,7 @@ async fn sealed_v1_layout_still_verifies_and_upgrades() {
     // verifying: its AAD layout is preserved byte-for-byte, even under
     // strict metadata authentication.
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .with_strict_metadata_auth()
         .build();
@@ -414,6 +378,7 @@ async fn legacy_metadata_copy_and_rename_reseal_legacy_chunk_aad() {
     put_legacy_encrypted_object(&inner, &source, payload, 4).await;
 
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(16)
         .build();
     storage.copy(&source, &copied).await.unwrap();
@@ -445,6 +410,7 @@ async fn legacy_metadata_copy_and_rename_reseal_legacy_chunk_aad() {
 async fn metadata_path_binding_rejects_swapped_data_and_sidecar() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let a = Path::from("object-a");
@@ -461,19 +427,9 @@ async fn metadata_path_binding_rejects_swapped_data_and_sidecar() {
 
     // Transplant object-a's ciphertext and sidecar wholesale onto
     // object-b's paths.
-    let a_meta = read_meta(&inner, &a).await;
-    let a_gen = a_meta.generation.clone().unwrap();
-    let a_data = inner
-        .get(&Path::from(format!("gen/object-a/{a_gen}")))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    inner
-        .put(&Path::from(format!("gen/object-b/{a_gen}")), a_data.into())
-        .await
-        .unwrap();
+    let a_gen = read_meta(&inner, &a).await.generation.unwrap();
+    let path = |location| generation::generation_path(&Path::from("gen"), location, &a_gen);
+    inner.copy(&path(&a), &path(&b)).await.unwrap();
     let a_meta_bytes = inner
         .get(&Path::from("meta/object-a"))
         .await
@@ -487,6 +443,7 @@ async fn metadata_path_binding_rejects_swapped_data_and_sidecar() {
         .unwrap();
 
     let reopened = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let err = match reopened.get(&b).await {
@@ -500,6 +457,7 @@ async fn metadata_path_binding_rejects_swapped_data_and_sidecar() {
 async fn metadata_authentication_rejects_sidecar_mutation() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("tamper-meta");
@@ -518,6 +476,7 @@ async fn metadata_authentication_rejects_sidecar_mutation() {
     inner.put(&meta_path, tampered.into()).await.unwrap();
 
     let reopened = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let err = match reopened.get(&location).await {
@@ -536,6 +495,7 @@ async fn metadata_authentication_rejects_sidecar_mutation() {
     inner.put(&meta_path, tampered.into()).await.unwrap();
 
     let reopened = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let err = reopened.get(&location).await.unwrap_err();
@@ -545,7 +505,9 @@ async fn metadata_authentication_rejects_sidecar_mutation() {
 #[tokio::test]
 async fn copy_and_rename_reject_tampered_source_metadata_without_resealing() {
     let inner = InMemory::new();
-    let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let copy_source = Path::from("tamper-copy-source");
     let copy_target = Path::from("tamper-copy-target");
     let rename_source = Path::from("tamper-rename-source");
@@ -572,7 +534,9 @@ async fn copy_and_rename_reject_tampered_source_metadata_without_resealing() {
         inner.put(&meta_path, tampered.into()).await.unwrap();
     }
 
-    let reopened = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let reopened = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let err = reopened.copy(&copy_source, &copy_target).await.unwrap_err();
     assert!(err.to_string().contains("metadata authentication failed"));
     assert!(matches!(
@@ -599,6 +563,7 @@ async fn delete_nonexistent_reports_logical_path() {
         100,
         [0u8; 32],
     )
+    .with_inline_limit(0)
     .build();
 
     let err = storage
@@ -614,7 +579,9 @@ async fn delete_nonexistent_reports_logical_path() {
 #[tokio::test]
 async fn every_api_reports_the_same_authenticated_size_and_timestamp() {
     let inner = InMemory::new();
-    let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("one-clock");
     storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -670,7 +637,9 @@ async fn every_api_reports_the_same_authenticated_size_and_timestamp() {
 
 #[tokio::test]
 async fn multipart_last_modified_is_the_authenticated_commit_time() {
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("multipart-commit-time");
     let mut upload = storage.put_multipart(&location).await.unwrap();
     upload
@@ -702,7 +671,9 @@ async fn multipart_last_modified_is_the_authenticated_commit_time() {
 
 #[tokio::test]
 async fn get_opts_accepts_comma_separated_logical_etags() {
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("encrypted-etag-list");
     let put = storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -740,7 +711,9 @@ async fn get_opts_accepts_comma_separated_logical_etags() {
 
 #[tokio::test]
 async fn copy_and_rename_mint_their_own_logical_etag() {
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let source = Path::from("encrypted-copy-source");
     let copied = Path::from("encrypted-copy-target");
     let renamed = Path::from("encrypted-rename-target");
@@ -810,7 +783,9 @@ async fn copy_and_rename_mint_their_own_logical_etag() {
 
 #[tokio::test]
 async fn put_update_rejects_stale_version() {
-    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("encrypted-stale-version");
     let put = storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -854,6 +829,7 @@ async fn put_update_rejects_stale_version() {
 async fn truncated_ciphertext_errors_on_stream_read() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("truncated");
@@ -885,6 +861,7 @@ async fn truncated_ciphertext_errors_on_stream_read() {
 async fn stripped_metadata_auth_is_rejected() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("stripped");
@@ -909,6 +886,7 @@ async fn stripped_metadata_auth_is_rejected() {
     // a generation pointer) without authentication can only mean
     // stripping or corruption.
     let reopened = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let err = reopened.get(&location).await.unwrap_err();
@@ -927,6 +905,7 @@ async fn strict_mode_rejects_legacy_metadata() {
     put_legacy_encrypted_object(&inner, &legacy, payload, 4).await;
 
     let strict = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .with_strict_metadata_auth()
         .build();
@@ -948,6 +927,7 @@ async fn strict_mode_rejects_legacy_metadata() {
 
     // ...but remains readable with the default (compatible) settings.
     let lenient = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let bytes = lenient.get(&legacy).await.unwrap().bytes().await.unwrap();
@@ -958,7 +938,9 @@ async fn strict_mode_rejects_legacy_metadata() {
 async fn tampered_metadata_is_rejected_in_all_listing_variants() {
     let inner = InMemory::new();
     let location = Path::from("strict-list/tampered");
-    let writer = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let writer = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     writer
         .put(&location, Bytes::from_static(b"authenticated").into())
         .await
@@ -975,7 +957,9 @@ async fn tampered_metadata_is_rejected_in_all_listing_variants() {
 
     // Reopen to bypass the writer's valid cached metadata. Compatibility
     // mode accepts genuine legacy documents, not failed authentication.
-    let compatible = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let compatible = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let err = compatible
         .list(Some(&Path::from("strict-list")))
         .try_collect::<Vec<_>>()
@@ -987,6 +971,7 @@ async fn tampered_metadata_is_rejected_in_all_listing_variants() {
     // replacement, so all three strict variants independently reach the
     // verifier and reject it.
     let strict = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_strict_metadata_auth()
         .build();
     let err = strict
@@ -1017,6 +1002,7 @@ async fn tampered_metadata_is_rejected_in_all_listing_variants() {
 async fn corrupted_metadata_heals_on_overwrite() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("self-heal");
@@ -1036,6 +1022,7 @@ async fn corrupted_metadata_heals_on_overwrite() {
         .unwrap();
 
     let reopened = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     assert!(reopened.get(&location).await.is_err());
@@ -1057,7 +1044,9 @@ async fn corrupted_metadata_heals_on_overwrite() {
 #[tokio::test]
 async fn uncommitted_payloads_are_invisible_and_collected() {
     let inner = InMemory::new();
-    let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let healthy = Path::from("list/healthy");
 
     storage
@@ -1074,7 +1063,9 @@ async fn uncommitted_payloads_are_invisible_and_collected() {
         .await
         .unwrap();
 
-    let reopened = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+    let reopened = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
+        .build();
     let listed: Vec<_> = reopened
         .list(Some(&Path::from("list")))
         .try_collect()
@@ -1099,6 +1090,7 @@ async fn uncommitted_payloads_are_invisible_and_collected() {
 async fn create_succeeds_after_commit_point_loss() {
     let inner = InMemory::new();
     let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("create-heal");
@@ -1113,6 +1105,7 @@ async fn create_succeeds_after_commit_point_loss() {
     // `Create` succeeds; the abandoned ciphertext is left to the
     // collector.
     let reopened = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     reopened
@@ -1155,6 +1148,7 @@ async fn crash_before_pointer_switch_keeps_old_ciphertext_decryptable() {
     let inner = InMemory::new();
     let (fault, handle) = crate::FaultStore::wrap(inner.clone());
     let storage = EncryptedStoreBuilder::with_secret(fault, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("crash/encrypted");
@@ -1181,6 +1175,7 @@ async fn crash_before_pointer_switch_keeps_old_ciphertext_decryptable() {
 
     // Same through a fresh instance (cold cache, "after reboot").
     let reopened = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let bytes = reopened
@@ -1210,6 +1205,7 @@ async fn crash_before_pointer_switch_keeps_old_ciphertext_decryptable() {
 async fn multipart_crash_before_complete_preserves_old_version() {
     let (fault, handle) = crate::FaultStore::wrap(InMemory::new());
     let storage = EncryptedStoreBuilder::with_secret(fault, 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("multipart-crash");
@@ -1234,6 +1230,7 @@ async fn multipart_crash_before_complete_preserves_old_version() {
 #[tokio::test]
 async fn rename_and_copy_to_self_preserve_object() {
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("self-target");
@@ -1265,6 +1262,7 @@ async fn rename_and_copy_to_self_preserve_object() {
 #[tokio::test]
 async fn head_request_returns_empty_stream() {
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("head-object");
@@ -1314,6 +1312,7 @@ async fn head_request_returns_empty_stream() {
 #[tokio::test]
 async fn concurrent_multipart_completes_leave_readable_object() {
     let storage = EncryptedStoreBuilder::with_secret(InMemory::new(), 100, [0u8; 32])
+        .with_inline_limit(0)
         .with_chunk_size(4)
         .build();
     let location = Path::from("multipart-race");
@@ -1355,48 +1354,25 @@ fn derive_gcm_nonce_counter_wraparound() {
     }
 }
 
+async fn test_with_local_file(inline_limit: u64) {
+    let roots = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let [storage, stream] = roots.each_ref().map(|root| {
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        EncryptedStoreBuilder::with_secret(local, 10000, [0u8; 32])
+            .with_inline_limit(inline_limit)
+            .build()
+    });
+    object_store_contract(&storage, &stream).await;
+}
+
 #[tokio::test]
-async fn test_with_local_file() {
-    let root = TempDir::new().unwrap();
-    let storage = EncryptedStoreBuilder::with_secret(
-        LocalFileSystem::new_with_prefix(root.path()).unwrap(),
-        10000,
-        [0u8; 32],
-    )
-    .build();
+async fn contract_local_file_inline() {
+    test_with_local_file(DEFAULT_INLINE_LIMIT).await;
+}
 
-    let location = Path::from(NON_EXISTENT_NAME);
-
-    let err = get_nonexistent_object(&storage, Some(location))
-        .await
-        .unwrap_err();
-    if let crate::Error::NotFound { path, .. } = err {
-        assert!(path.ends_with(NON_EXISTENT_NAME));
-    } else {
-        panic!("unexpected error type: {err:?}");
-    }
-
-    put_get_delete_list(&storage).await;
-    put_get_attributes(&storage).await;
-    get_opts(&storage).await;
-    put_opts(&storage, true).await;
-
-    list_uses_directories_correctly(&storage).await;
-    list_with_delimiter(&storage).await;
-    rename_and_copy(&storage).await;
-    copy_if_not_exists(&storage).await;
-    copy_rename_nonexistent_object(&storage).await;
-    multipart_race_condition(&storage, true).await;
-    multipart_out_of_order(&storage).await;
-
-    let root = TempDir::new().unwrap();
-    let storage = EncryptedStoreBuilder::with_secret(
-        LocalFileSystem::new_with_prefix(root.path()).unwrap(),
-        10000,
-        [0u8; 32],
-    )
-    .build();
-    stream_get(&storage).await;
+#[tokio::test]
+async fn contract_local_file_separate_payloads() {
+    test_with_local_file(0).await;
 }
 
 /// Regression stress test for OCC lost updates over short payloads.
@@ -1417,6 +1393,7 @@ async fn stress_occ_counter_local_file() {
             10000,
             [7u8; 32],
         )
+        .with_inline_limit(0)
         .build(),
     );
     let path = Path::from("RACE");
@@ -1468,60 +1445,10 @@ async fn stress_occ_counter_local_file() {
 }
 
 #[tokio::test]
-async fn authenticated_metadata_is_verified_once_per_cached_context() {
-    use std::sync::atomic::Ordering;
-    let backend = InMemory::new();
-    let cache = Cache::builder().max_capacity(100).build();
-    let store = EncryptedStoreBuilder::with_secret(backend.clone(), 100, [0; 32])
-        .with_chunk_size(8)
-        .with_meta_cache(cache.clone())
-        .build();
-    let path = Path::from("verified");
-    store
-        .put(&path, Bytes::from(vec![1; 8192]).into())
-        .await
-        .unwrap();
-    // Sealing certifies the document, so its own commit re-verifies nothing.
-    let validations = store.crypto.authentications.load(Ordering::Relaxed);
-    assert_eq!(validations, 0);
-    for _ in 0..10 {
-        store.head(&path).await.unwrap();
-        store.get_range(&path, 3..4).await.unwrap();
-        store.list(None).try_collect::<Vec<_>>().await.unwrap();
-    }
-    store.clone().head(&path).await.unwrap();
-    assert_eq!(
-        store.crypto.authentications.load(Ordering::Relaxed),
-        validations
-    );
-
-    // A raw custom cache is not proof of authentication for another key/path.
-    let foreign = EncryptedStoreBuilder::with_secret(backend.clone(), 100, [1; 32])
-        .with_meta_cache(cache.clone())
-        .build();
-    assert!(foreign.head(&path).await.is_err());
-    let meta = cache.get(&path).await.unwrap();
-    cache.insert(Path::from("different"), meta).await;
-    assert!(store.head(&Path::from("different")).await.is_err());
-
-    // Nor may a lenient context certify legacy metadata for strict mode.
-    let legacy = Path::from("legacy-certificate");
-    put_legacy_encrypted_object(&backend, &legacy, b"abcdefgh", 4).await;
-    let lenient = EncryptedStoreBuilder::with_secret(backend.clone(), 100, [0; 32])
-        .with_meta_cache(cache.clone())
-        .build();
-    lenient.head(&legacy).await.unwrap();
-    let strict = EncryptedStoreBuilder::with_secret(backend, 100, [0; 32])
-        .with_meta_cache(cache)
-        .with_strict_metadata_auth()
-        .build();
-    assert!(strict.head(&legacy).await.is_err());
-}
-
-#[tokio::test]
 async fn weighted_cache_and_authenticated_layout_respect_limits() {
     let backend = InMemory::new();
     let store = EncryptedStoreBuilder::with_secret(backend.clone(), 100, [0; 32])
+        .with_inline_limit(0)
         .with_chunk_size(1)
         .with_meta_cache_bytes(512)
         .build();
@@ -1546,7 +1473,9 @@ async fn weighted_cache_and_authenticated_layout_respect_limits() {
         .put(&Path::from("meta/too-large-for-cache"), data.into())
         .await
         .unwrap();
-    let fresh = EncryptedStoreBuilder::with_secret(backend, 100, [0; 32]).build();
+    let fresh = EncryptedStoreBuilder::with_secret(backend, 100, [0; 32])
+        .with_inline_limit(0)
+        .build();
     let error = fresh.get(&path).await.unwrap_err();
     assert!(error.to_string().contains("tag count"));
 }

@@ -1,8 +1,9 @@
 //! Shared multipart lifecycle and bounded ciphertext-part assembly.
 
 use crate::{
+    codec::Codec,
     limits::limit_error,
-    sidecar::{InFlightGuard, SidecarMeta, SidecarStore},
+    sidecar::{InFlightGuard, SidecarStore},
 };
 use bytes::Bytes;
 use object_store::{
@@ -163,9 +164,9 @@ impl Drop for Finalizing<'_> {
     }
 }
 
-pub(crate) async fn abort_upload<T: ObjectStore, M: SidecarMeta>(
+pub(crate) async fn abort_upload<T: ObjectStore, C: Codec>(
     lifecycle: &mut Lifecycle,
-    store: &SidecarStore<T, M>,
+    store: &SidecarStore<T, C>,
     inner: &mut dyn MultipartUpload,
     location: &Path,
     generation: &str,

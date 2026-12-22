@@ -1,9 +1,20 @@
-use super::*;
-use futures::TryStreamExt;
-use object_store::{integration::*, local::LocalFileSystem, memory::InMemory};
+use crate::{
+    MetaStore, MetaStoreBuilder, generation::commit_e_tag, limits::DEFAULT_INLINE_LIMIT, sha3_256,
+    store::validate_ranges,
+};
+use async_trait::async_trait;
+use base64::{Engine, prelude::BASE64_URL_SAFE};
+use bytes::Bytes;
+use futures::{TryStreamExt, stream::BoxStream};
+use object_store::{integration::*, local::LocalFileSystem, memory::InMemory, path::Path, *};
+use serde::Serialize;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::SystemTime,
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
 };
 use tempfile::TempDir;
 
@@ -271,6 +282,7 @@ impl<T: ObjectStore> ObjectStore for RecordingStore<T> {
 #[test]
 fn builder_display_debug_and_path_helpers_are_exercised() {
     let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
         .with_meta_cache_ttl(Duration::from_secs(1))
         .build();
 
@@ -321,36 +333,52 @@ fn validate_ranges_rejects_invalid_boundaries() {
     assert!(err.to_string().contains("end 4 is larger than length 3"));
 }
 
-#[tokio::test]
-async fn test_with_memory() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 10000).build();
-
+/// The conformance suite of `object_store`. `stream` must be a second, empty
+/// store.
+pub(crate) async fn object_store_contract(storage: &dyn ObjectStore, stream: &dyn ObjectStore) {
     let location = Path::from(NON_EXISTENT_NAME);
-
-    let err = get_nonexistent_object(&storage, Some(location))
+    let err = get_nonexistent_object(storage, Some(location))
         .await
         .unwrap_err();
-    if let crate::Error::NotFound { path, .. } = err {
+    if let Error::NotFound { path, .. } = err {
         assert!(path.ends_with(NON_EXISTENT_NAME));
     } else {
         panic!("unexpected error type: {err:?}");
     }
 
-    put_get_delete_list(&storage).await;
-    put_get_attributes(&storage).await;
-    get_opts(&storage).await;
-    put_opts(&storage, true).await;
+    put_get_delete_list(storage).await;
+    put_get_attributes(storage).await;
+    get_opts(storage).await;
+    put_opts(storage, true).await;
 
-    list_uses_directories_correctly(&storage).await;
-    list_with_delimiter(&storage).await;
-    rename_and_copy(&storage).await;
-    copy_if_not_exists(&storage).await;
-    copy_rename_nonexistent_object(&storage).await;
-    multipart_race_condition(&storage, true).await;
-    multipart_out_of_order(&storage).await;
+    list_uses_directories_correctly(storage).await;
+    list_with_delimiter(storage).await;
+    rename_and_copy(storage).await;
+    copy_if_not_exists(storage).await;
+    copy_rename_nonexistent_object(storage).await;
+    multipart_race_condition(storage, true).await;
+    multipart_out_of_order(storage).await;
 
-    let storage = MetaStoreBuilder::new(InMemory::new(), 10000).build();
-    stream_get(&storage).await;
+    stream_get(stream).await;
+}
+
+async fn test_with_memory(inline_limit: u64) {
+    let open = || {
+        MetaStoreBuilder::new(InMemory::new(), 10000)
+            .with_inline_limit(inline_limit)
+            .build()
+    };
+    object_store_contract(&open(), &open()).await;
+}
+
+#[tokio::test]
+async fn contract_memory_inline() {
+    test_with_memory(DEFAULT_INLINE_LIMIT).await;
+}
+
+#[tokio::test]
+async fn contract_memory_separate_payloads() {
+    test_with_memory(0).await;
 }
 
 #[tokio::test]
@@ -364,7 +392,9 @@ async fn get_ranges_requires_metadata() {
         )
         .await
         .unwrap();
-    let storage = MetaStoreBuilder::new(inner, 100).build();
+    let storage = MetaStoreBuilder::new(inner, 100)
+        .with_inline_limit(0)
+        .build();
 
     let requested = 0..1;
     let err = storage
@@ -381,7 +411,9 @@ async fn get_ranges_requires_metadata() {
 
 #[tokio::test]
 async fn get_opts_accepts_comma_separated_logical_etags() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("etag-list");
     let put = storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -419,7 +451,9 @@ async fn get_opts_accepts_comma_separated_logical_etags() {
 
 #[tokio::test]
 async fn copy_and_rename_mint_their_own_logical_etag() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let source = Path::from("copy-source");
     let copied = Path::from("copy-target");
     let renamed = Path::from("rename-target");
@@ -509,7 +543,9 @@ async fn stale_cas_token_cannot_survive_an_aba_rewrite() {
     // captured before an A -> B -> A sequence must not pass the
     // `PutMode::Update` precondition afterwards, or the two intervening
     // writes are silently lost.
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("aba");
 
     let first = storage
@@ -607,7 +643,9 @@ async fn get_opts_ignores_date_conditions_paired_with_etag_conditions() {
     // date condition irrelevant, so it must not be forwarded to the
     // backend either — there it would be answered against the payload
     // object and fail a request the specification says must succeed.
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("etag-outranks-date");
     let put = storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -683,7 +721,9 @@ async fn get_opts_ignores_date_conditions_paired_with_etag_conditions() {
 #[tokio::test]
 async fn every_api_reports_the_same_size_and_timestamp() {
     let inner = InMemory::new();
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("one-clock");
     storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -736,7 +776,9 @@ async fn every_api_reports_the_same_size_and_timestamp() {
 
 #[tokio::test]
 async fn multipart_last_modified_is_the_commit_time() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("multipart-commit-time");
     let mut upload = storage.put_multipart(&location).await.unwrap();
     upload
@@ -777,6 +819,7 @@ async fn copy_forwards_extensions_and_preserves_attributes() {
         },
         100,
     )
+    .with_inline_limit(0)
     .build();
 
     let attributes = Attributes::from_iter([(Attribute::ContentType, "text/plain")]);
@@ -838,7 +881,9 @@ async fn copy_forwards_extensions_and_preserves_attributes() {
 
 #[tokio::test]
 async fn put_update_rejects_stale_version() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("stale-version");
     let put = storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -865,7 +910,9 @@ async fn put_update_rejects_stale_version() {
 
 #[tokio::test]
 async fn put_update_requires_e_tag() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("missing-etag");
     storage
         .put(&location, Bytes::from_static(b"abc").into())
@@ -891,7 +938,9 @@ async fn put_update_requires_e_tag() {
 
 #[tokio::test]
 async fn versions_are_not_reported() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("versioned");
 
     // Replaced generations are reclaimed eagerly, so version-addressed
@@ -929,7 +978,9 @@ async fn versions_are_not_reported() {
 async fn delete_nonexistent_reports_logical_path() {
     let root = TempDir::new().unwrap();
     let storage =
-        MetaStoreBuilder::new(LocalFileSystem::new_with_prefix(root.path()).unwrap(), 100).build();
+        MetaStoreBuilder::new(LocalFileSystem::new_with_prefix(root.path()).unwrap(), 100)
+            .with_inline_limit(0)
+            .build();
 
     let err = storage
         .delete(&Path::from("missing/object"))
@@ -944,7 +995,9 @@ async fn delete_nonexistent_reports_logical_path() {
 #[tokio::test]
 async fn delete_removes_commit_point_and_payload() {
     let inner = InMemory::new();
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("delete-me");
 
     storage
@@ -1001,7 +1054,9 @@ async fn delete_removes_commit_point_and_payload() {
 #[tokio::test]
 async fn corrupted_metadata_heals_on_overwrite() {
     let inner = InMemory::new();
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("self-heal");
 
     storage
@@ -1019,7 +1074,9 @@ async fn corrupted_metadata_heals_on_overwrite() {
         .unwrap();
 
     // A fresh instance (bypassing the cache) cannot read the object...
-    let reopened = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let reopened = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     assert!(reopened.get(&location).await.is_err());
 
     // ...but a plain overwrite put must rebuild it.
@@ -1040,7 +1097,9 @@ async fn corrupted_metadata_heals_on_overwrite() {
 #[tokio::test]
 async fn create_preserves_corrupted_metadata_until_explicit_overwrite() {
     let inner = InMemory::new();
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("create-heal");
 
     storage
@@ -1057,7 +1116,9 @@ async fn create_preserves_corrupted_metadata_until_explicit_overwrite() {
 
     // Unreadable metadata is still an existing commit point. Create cannot
     // authorize repair; only an explicit overwrite can replace it.
-    let reopened = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let reopened = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let err = reopened
         .put_opts(
             &location,
@@ -1111,7 +1172,9 @@ async fn create_preserves_corrupted_metadata_until_explicit_overwrite() {
 #[tokio::test]
 async fn listing_skips_corrupt_commit_points_and_orphans() {
     let inner = InMemory::new();
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let healthy = Path::from("clist/healthy");
     let corrupt = Path::from("clist/corrupt");
 
@@ -1140,7 +1203,9 @@ async fn listing_skips_corrupt_commit_points_and_orphans() {
         .await
         .unwrap();
 
-    let reopened = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let reopened = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let listed: Vec<_> = reopened
         .list(Some(&Path::from("clist")))
         .try_collect()
@@ -1182,7 +1247,9 @@ async fn listing_skips_corrupt_commit_points_and_orphans() {
 
 #[tokio::test]
 async fn rename_and_copy_to_self_preserve_object() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("self-target");
 
     storage
@@ -1214,7 +1281,9 @@ async fn rename_and_copy_to_self_preserve_object() {
 async fn crash_before_pointer_switch_preserves_old_version() {
     let inner = InMemory::new();
     let (fault, handle) = crate::FaultStore::wrap(inner.clone());
-    let storage = MetaStoreBuilder::new(fault, 100).build();
+    let storage = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("crash/object");
 
     storage
@@ -1236,7 +1305,9 @@ async fn crash_before_pointer_switch_preserves_old_version() {
     assert_eq!(bytes, Bytes::from_static(b"v1"));
 
     // ...and after a "reboot" (fresh instance, cold cache).
-    let reopened = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let reopened = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     let bytes = reopened
         .get(&location)
         .await
@@ -1285,7 +1356,9 @@ async fn crash_before_pointer_switch_preserves_old_version() {
 #[tokio::test]
 async fn crash_after_pointer_switch_serves_new_version() {
     let (fault, handle) = crate::FaultStore::wrap(InMemory::new());
-    let storage = MetaStoreBuilder::new(fault, 100).build();
+    let storage = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("crash/object");
 
     storage
@@ -1317,7 +1390,9 @@ async fn crash_after_pointer_switch_serves_new_version() {
 #[tokio::test]
 async fn collect_garbage_preserves_referenced_payloads() {
     let inner = InMemory::new();
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
 
     // A generation-layout object and a legacy-layout object.
     let modern = Path::from("gc/modern");
@@ -1395,11 +1470,15 @@ async fn collect_garbage_preserves_referenced_payloads() {
         )
         .await
         .unwrap();
-    let reopened = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let reopened = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     assert_eq!(reopened.collect_garbage().await.unwrap(), 0);
 
     // Idempotent once everything is clean.
-    let clean = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let clean = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     clean
         .put(&modern, Bytes::from_static(b"x").into())
         .await
@@ -1424,6 +1503,7 @@ async fn collect_garbage_spares_uncommitted_generations() {
             },
             100,
         )
+        .with_inline_limit(0)
         .build(),
     );
     let location = Path::from("gc/object");
@@ -1490,7 +1570,9 @@ async fn cold_read_cannot_resurrect_a_replaced_pointer() {
 
     // Seed v1 through a separate instance, so the store under test starts
     // with a cold cache for the key.
-    let seed = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let seed = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     seed.put(&location, Bytes::from_static(b"v1").into())
         .await
         .unwrap();
@@ -1505,6 +1587,7 @@ async fn cold_read_cannot_resurrect_a_replaced_pointer() {
             },
             100,
         )
+        .with_inline_limit(0)
         .build(),
     );
     // Fail the (best-effort) cleanup of v1's generation, so a resurrected
@@ -1563,7 +1646,9 @@ async fn legacy_layout_readable_and_upgraded_on_overwrite() {
     let location = Path::from("compat/legacy");
     put_legacy_object(&inner, &location, b"legacy payload").await;
 
-    let storage = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let storage = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
 
     // Reads, range reads and listings all work on the legacy layout.
     let res = storage.get(&location).await.unwrap();
@@ -1625,16 +1710,24 @@ async fn cached_legacy_pointer_heals_after_migration() {
 
     // Warm one instance per resolving path, so each exercises its own
     // retry against a stale cache.
-    let getter = MetaStoreBuilder::new(inner.clone(), 100).build();
-    let ranger = MetaStoreBuilder::new(inner.clone(), 100).build();
-    let copier = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let getter = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
+    let ranger = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
+    let copier = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     for storage in [&getter, &ranger, &copier] {
         let bytes = storage.get(&location).await.unwrap().bytes().await.unwrap();
         assert_eq!(bytes, Bytes::from_static(b"legacy payload"));
     }
 
     // The overwrite migrates the key and removes the legacy payload.
-    let writer = MetaStoreBuilder::new(inner.clone(), 100).build();
+    let writer = MetaStoreBuilder::new(inner.clone(), 100)
+        .with_inline_limit(0)
+        .build();
     writer
         .put(&location, Bytes::from_static(b"upgraded").into())
         .await
@@ -1666,8 +1759,16 @@ async fn cached_legacy_pointer_heals_after_migration() {
 #[tokio::test]
 async fn create_is_arbitrated_across_instances() {
     let inner = InMemory::new();
-    let a = Arc::new(MetaStoreBuilder::new(inner.clone(), 100).build());
-    let b = Arc::new(MetaStoreBuilder::new(inner.clone(), 100).build());
+    let a = Arc::new(
+        MetaStoreBuilder::new(inner.clone(), 100)
+            .with_inline_limit(0)
+            .build(),
+    );
+    let b = Arc::new(
+        MetaStoreBuilder::new(inner.clone(), 100)
+            .with_inline_limit(0)
+            .build(),
+    );
     let location = Path::from("create-race");
 
     // Two independent instances (separate caches, shared backend) race
@@ -1703,7 +1804,9 @@ async fn create_is_arbitrated_across_instances() {
     assert_eq!(winners, 1);
 
     // The winner's committed payload and metadata agree.
-    let fresh = MetaStoreBuilder::new(inner, 100).build();
+    let fresh = MetaStoreBuilder::new(inner, 100)
+        .with_inline_limit(0)
+        .build();
     let res = fresh.get(&location).await.unwrap();
     let e_tag = res.meta.e_tag.clone();
     let bytes = res.bytes().await.unwrap();
@@ -1715,7 +1818,11 @@ async fn create_is_arbitrated_across_instances() {
 
 #[tokio::test]
 async fn concurrent_puts_to_same_key_stay_consistent() {
-    let storage = Arc::new(MetaStoreBuilder::new(InMemory::new(), 100).build());
+    let storage = Arc::new(
+        MetaStoreBuilder::new(InMemory::new(), 100)
+            .with_inline_limit(0)
+            .build(),
+    );
     let location = Path::from("put-race");
 
     let contents: Vec<Bytes> = (0..8u8)
@@ -1753,7 +1860,9 @@ async fn concurrent_puts_to_same_key_stay_consistent() {
 
 #[tokio::test]
 async fn concurrent_multipart_completes_stay_consistent() {
-    let storage = MetaStoreBuilder::new(InMemory::new(), 100).build();
+    let storage = MetaStoreBuilder::new(InMemory::new(), 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("multipart-race");
     let content_a = Bytes::from_static(b"aaaaaaaaaaaaaaaa");
     let content_b = Bytes::from_static(b"bbbbbbbb");
@@ -1781,7 +1890,9 @@ async fn concurrent_multipart_completes_stay_consistent() {
 #[tokio::test]
 async fn multipart_crash_before_complete_preserves_old_version() {
     let (fault, handle) = crate::FaultStore::wrap(InMemory::new());
-    let storage = MetaStoreBuilder::new(fault, 100).build();
+    let storage = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     let location = Path::from("multipart-crash");
 
     storage
@@ -1803,46 +1914,25 @@ async fn multipart_crash_before_complete_preserves_old_version() {
     assert_eq!(bytes, Bytes::from_static(b"v1"));
 }
 
+async fn test_with_local_file(inline_limit: u64) {
+    let roots = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    let [storage, stream] = roots.each_ref().map(|root| {
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        MetaStoreBuilder::new(local, 10000)
+            .with_inline_limit(inline_limit)
+            .build()
+    });
+    object_store_contract(&storage, &stream).await;
+}
+
 #[tokio::test]
-async fn test_with_local_file() {
-    let root = TempDir::new().unwrap();
-    let storage = MetaStoreBuilder::new(
-        LocalFileSystem::new_with_prefix(root.path()).unwrap(),
-        10000,
-    )
-    .build();
+async fn contract_local_file_inline() {
+    test_with_local_file(DEFAULT_INLINE_LIMIT).await;
+}
 
-    let location = Path::from(NON_EXISTENT_NAME);
-
-    let err = get_nonexistent_object(&storage, Some(location))
-        .await
-        .unwrap_err();
-    if let crate::Error::NotFound { path, .. } = err {
-        assert!(path.ends_with(NON_EXISTENT_NAME));
-    } else {
-        panic!("unexpected error type: {err:?}");
-    }
-
-    put_get_delete_list(&storage).await;
-    put_get_attributes(&storage).await;
-    get_opts(&storage).await;
-    put_opts(&storage, true).await;
-
-    list_uses_directories_correctly(&storage).await;
-    list_with_delimiter(&storage).await;
-    rename_and_copy(&storage).await;
-    copy_if_not_exists(&storage).await;
-    copy_rename_nonexistent_object(&storage).await;
-    multipart_race_condition(&storage, true).await;
-    multipart_out_of_order(&storage).await;
-
-    let root = TempDir::new().unwrap();
-    let storage = MetaStoreBuilder::new(
-        LocalFileSystem::new_with_prefix(root.path()).unwrap(),
-        10000,
-    )
-    .build();
-    stream_get(&storage).await;
+#[tokio::test]
+async fn contract_local_file_separate_payloads() {
+    test_with_local_file(0).await;
 }
 
 #[tokio::test]
@@ -1856,7 +1946,9 @@ async fn local_file_legacy_layout_upgrade() {
     let location = Path::from("compat/legacy");
     put_legacy_object(&inner, &location, b"legacy payload").await;
 
-    let storage = MetaStoreBuilder::new(inner, 100).build();
+    let storage = MetaStoreBuilder::new(inner, 100)
+        .with_inline_limit(0)
+        .build();
     let bytes = storage.get(&location).await.unwrap().bytes().await.unwrap();
     assert_eq!(bytes, Bytes::from_static(b"legacy payload"));
 
@@ -1873,7 +1965,9 @@ async fn local_file_legacy_layout_upgrade() {
 async fn failed_refresh_and_commit_evict_only_their_key() {
     let inner = InMemory::new();
     let (fault, handle) = crate::FaultStore::wrap(inner.clone());
-    let storage = MetaStoreBuilder::new(fault, 100).build();
+    let storage = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
     let (a, b, c) = (
         Path::from("evict/a"),
         Path::from("evict/b"),
