@@ -11,17 +11,17 @@
 use std::collections::BTreeSet;
 
 use super::common::{
-    Flavor, KeyFault, assignments, bound_object, collect_bound_object_handles,
-    collect_mutation_value_handles, collect_mutation_value_paths, collect_where_variables,
-    element_ref, key_fault, mutation_value, object_matcher, proposition_matcher, scalar,
-    symbol_ref, unset_field_set, variable, where_block,
+    Flavor, KeyFault, Reference, assignments, bound_object, bound_references, element_ref,
+    key_fault, mutation_references, mutation_value, object_matcher, proposition_matcher, scalar,
+    symbol_ref, term_variables, unset_field_set, variable, where_block, where_variables,
 };
 use super::lexer::{
     Parsed, block, eat, eat_one_of, fail, first, map, opt_after, quoted_string, symbol, trivia,
     words,
 };
+use super::validation;
 use crate::ast::{
-    Assignments, BoundValue, ConceptCreate, ConceptUpsert, DefineCommand, DefineKind, DotPathVar,
+    Assignments, BoundObject, BoundValue, ConceptCreate, ConceptUpsert, DefineCommand, DefineKind,
     ElementRef, EnsureProposition, ExpectVersion, FacetAssignment, FacetUnset, KipValue,
     KmlStatement, MatchValue, MergeConcept, MutationClause, MutationValue, ObjectMatcher, PredAtom,
     PredTerm, PropositionMatcher, PurgePayloadStatement, PurgeStatement, RecordCreate, Scalar,
@@ -330,22 +330,6 @@ fn version_plane(input: &str) -> Parsed<'_, VersionPlane> {
             "a version plane: ATTRIBUTES, STRUCTURAL, RETENTION or FACET \"name\"",
         )
     }
-}
-
-/// Re-checks the one-guard-per-plane rule on a tree that did not come through
-/// [`expect_version_clauses`].
-fn check_guards(guards: &[ExpectVersion]) -> Result<(), KipError> {
-    let mut seen = BTreeSet::new();
-    for guard in guards {
-        super::validation::scalar(&guard.version)?;
-        if !seen.insert(guard.plane_key()) {
-            return Err(KipError::invalid_syntax(format!(
-                "EXPECT VERSION guards the {} plane twice; one guard per plane",
-                guard.plane_key()
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// A mutation body folded into typed slots.
@@ -884,33 +868,14 @@ fn guard_update(statement: &UpdateStatement) -> Result<(), &'static str> {
     // another variable would make the result depend on a join the statement
     // never declared.
     if let Some(target_var) = target_var {
-        let mut paths: Vec<&DotPathVar> = Vec::new();
+        let mut reads_another = false;
         for action in &statement.actions {
-            match action {
-                UpdateAction::SetFields(a) | UpdateAction::SetAttributes(a) => {
-                    for (_, value) in a {
-                        collect_mutation_value_paths(value, &mut paths);
-                    }
-                }
-                UpdateAction::SetFacet(facet) => {
-                    for (_, value) in &facet.values {
-                        collect_mutation_value_paths(value, &mut paths);
-                    }
-                }
-                UpdateAction::SetStructural(edges) => {
-                    for edge in edges {
-                        collect_mutation_value_paths(&edge.value, &mut paths);
-                    }
-                }
-                UpdateAction::UnsetStructural(removals) => {
-                    for removal in removals {
-                        collect_mutation_value_paths(&removal.value, &mut paths);
-                    }
-                }
-                UpdateAction::UnsetAttributes(_) | UpdateAction::UnsetFacet(_) => {}
-            }
+            part_references(action.into(), &mut |reference| {
+                reads_another |=
+                    matches!(reference, Reference::Field(path) if path.var != target_var);
+            });
         }
-        if paths.iter().any(|path| path.var != target_var) {
+        if reads_another {
             return Err("an update expression that reads only the target element's own fields");
         }
     }
@@ -1139,41 +1104,167 @@ fn define(input: &str) -> Parsed<'_, DefineCommand> {
 // Whole-plan validation
 // ---------------------------------------------------------------------------
 
-/// Checks the closed update-expression vocabulary on an AST that did not pass
-/// through the text parser.
-fn validate_update_expr(expr: &UpdateExpr) -> Result<(), KipError> {
-    if let UpdateExpr::Function { func, args } = expr {
-        if args.len() != func.arity() {
-            return Err(KipError::invalid_syntax(format!(
-                "{func:?} expects {} arguments, found {}",
-                func.arity(),
-                args.len()
-            )));
-        }
-        for arg in args {
-            validate_update_expr(arg)?;
-        }
-    }
-    Ok(())
+/// The kinds of piece mutation clauses are made of. Each kind has one set of
+/// rules, whichever clause it stands in.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Scalar(&'a Scalar),
+    Guards(&'a [ExpectVersion]),
+    Element(&'a ElementRef),
+    Subject(&'a Term),
+    Object(&'a Term),
+    Match(&'a ObjectMatcher),
+    Assign(&'a Assignments),
+    Unset(&'a [String]),
+    Link(&'a [StructuralEdge]),
+    Unlink(&'a [StructuralRemoval]),
+    Definition(&'a BoundObject),
 }
 
-fn validate_mutation_value(value: &MutationValue) -> Result<(), KipError> {
-    match value {
-        MutationValue::Expr(expr) => validate_update_expr(expr),
-        MutationValue::Array(items) => items.iter().try_for_each(super::validation::bound),
-        MutationValue::Object(entries) => super::validation::entries_unique(entries),
-        _ => Ok(()),
+impl<'a> From<&'a UpdateAction> for Part<'a> {
+    fn from(action: &'a UpdateAction) -> Self {
+        match action {
+            UpdateAction::SetFields(values) | UpdateAction::SetAttributes(values) => {
+                Part::Assign(values)
+            }
+            UpdateAction::SetFacet(facet) => Part::Assign(&facet.values),
+            UpdateAction::SetStructural(edges) => Part::Link(edges),
+            UpdateAction::UnsetAttributes(fields) => Part::Unset(fields),
+            UpdateAction::UnsetFacet(facet) => Part::Unset(&facet.fields),
+            UpdateAction::UnsetStructural(removals) => Part::Unlink(removals),
+        }
     }
 }
 
-fn validate_structural_edges(edges: &[StructuralEdge]) -> Result<(), KipError> {
-    for edge in edges {
-        validate_mutation_value(&edge.value)?;
-        if let Some(options) = &edge.options {
-            super::validation::bound_object(options)?;
+/// Fills `parts` with the pieces of a clause.
+fn list_parts<'a>(clause: &'a MutationClause, parts: &mut Vec<Part<'a>>) {
+    parts.clear();
+    match clause {
+        MutationClause::CreateConcept(c) => {
+            parts.extend(c.client_key.iter().chain(&c.name).map(Part::Scalar));
+            parts.extend(
+                c.set_fields
+                    .iter()
+                    .chain(&c.set_attributes)
+                    .map(Part::Assign),
+            );
+            parts.extend(c.set_facets.iter().map(|f| Part::Assign(&f.values)));
+            parts.extend(c.set_structural.iter().map(|v| Part::Link(v)));
         }
+        MutationClause::UpsertConcept(c) => {
+            parts.extend(c.r#match.iter().map(Part::Match));
+            parts.extend(
+                c.set_fields
+                    .iter()
+                    .chain(&c.set_attributes)
+                    .map(Part::Assign),
+            );
+            parts.extend(c.set_facets.iter().map(|f| Part::Assign(&f.values)));
+            parts.extend(c.unset_attributes.iter().map(|v| Part::Unset(v)));
+            parts.extend(c.unset_facets.iter().map(|f| Part::Unset(&f.fields)));
+            parts.extend(c.set_structural.iter().map(|v| Part::Link(v)));
+            parts.extend(c.unset_structural.iter().map(|v| Part::Unlink(v)));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::CreateEvidence(c)
+        | MutationClause::CreateAssertion(c)
+        | MutationClause::CreateActivity(c) => {
+            parts.extend(c.client_key.iter().map(Part::Scalar));
+            parts.extend(c.set_fields.iter().map(Part::Assign));
+            parts.extend(c.set_facets.iter().map(|f| Part::Assign(&f.values)));
+            parts.extend(c.set_structural.iter().map(|v| Part::Link(v)));
+        }
+        MutationClause::EnsureProposition(c) => {
+            parts.push(Part::Subject(&c.subject));
+            parts.push(Part::Object(&c.object));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::Update(c) => {
+            parts.push(Part::Element(&c.target));
+            parts.extend(c.actions.iter().map(Part::from));
+            parts.extend(c.limit.iter().map(Part::Scalar));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::Transition(c) => {
+            parts.push(Part::Element(&c.target));
+            parts.extend(c.by.iter().map(Part::Element));
+            parts.push(Part::Scalar(&c.to));
+            parts.extend(c.set_fields.iter().map(Part::Assign));
+            parts.extend(c.set_structural.iter().map(|v| Part::Link(v)));
+            parts.extend(c.limit.iter().map(Part::Scalar));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::SetRetention(c) => {
+            parts.push(Part::Element(&c.target));
+            parts.push(Part::Assign(&c.values));
+            parts.extend(c.limit.iter().map(Part::Scalar));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::Purge(c) => {
+            parts.push(Part::Element(&c.target));
+            parts.extend(c.limit.iter().chain(&c.reference_policy).map(Part::Scalar));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::PurgePayload(c) => {
+            parts.push(Part::Element(&c.target));
+            parts.extend(c.limit.iter().map(Part::Scalar));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::MergeConcept(c) => {
+            parts.push(Part::Element(&c.source));
+            parts.push(Part::Element(&c.into));
+            parts.push(Part::Guards(&c.expect_versions));
+        }
+        MutationClause::Define(c) => parts.push(Part::Definition(&c.definition)),
     }
-    Ok(())
+}
+
+/// The `WHERE` block a clause selects its targets with.
+fn clause_where(clause: &MutationClause) -> &[WhereClause] {
+    let clauses = match clause {
+        MutationClause::Update(c) => &c.where_clauses,
+        MutationClause::Transition(c) => &c.where_clauses,
+        MutationClause::SetRetention(c) => &c.where_clauses,
+        MutationClause::Purge(c) => &c.where_clauses,
+        MutationClause::PurgePayload(c) => &c.where_clauses,
+        MutationClause::MergeConcept(c) => &c.where_clauses,
+        _ => &None,
+    };
+    clauses.as_deref().unwrap_or_default()
+}
+
+/// Visits every element a piece of a clause refers to.
+fn part_references<'a>(part: Part<'a>, visit: &mut impl FnMut(Reference<'a>)) {
+    match part {
+        Part::Element(ElementRef::Handle(name)) => visit(Reference::Handle(name)),
+        Part::Subject(term) | Part::Object(term) => {
+            term_variables(term, &mut |name| visit(Reference::Handle(name)))
+        }
+        Part::Assign(values) => {
+            for (_, value) in values {
+                mutation_references(value, visit);
+            }
+        }
+        Part::Link(edges) => {
+            for edge in edges {
+                mutation_references(&edge.value, visit);
+                for value in edge.options.iter().flat_map(|options| options.values()) {
+                    bound_references(value, visit);
+                }
+            }
+        }
+        Part::Unlink(removals) => {
+            for removal in removals {
+                mutation_references(&removal.value, visit);
+            }
+        }
+        Part::Definition(definition) => {
+            for value in definition.values() {
+                bound_references(value, visit);
+            }
+        }
+        Part::Scalar(_) | Part::Guards(_) | Part::Element(_) | Part::Match(_) | Part::Unset(_) => {}
+    }
 }
 
 /// Re-checks the schema-independent rules the grammar enforces as it parses.
@@ -1184,195 +1275,138 @@ fn validate_structural_edges(edges: &[StructuralEdge]) -> Result<(), KipError> {
 /// through this parser has had none of the guards applied to it. Without this,
 /// the crate's central claim — that a command asking an engine to corrupt the
 /// epistemic record never reaches one — would hold only for text.
-fn validate_clause(clause: &MutationClause) -> Result<(), KipError> {
-    let bad = |ctx: &str| Err(KipError::invalid_syntax(ctx));
-
-    let check_assignments = |a: &Assignments| -> Result<(), KipError> {
-        if let Some((index, fault)) = key_fault(a.iter().map(|(key, _)| key.as_str()), true) {
-            let key = &a[index].0;
-            return Err(KipError::invalid_syntax(match fault {
-                KeyFault::Protected => {
-                    format!("{key} is engine-maintained state and cannot be written by a mutation")
-                }
-                KeyFault::Duplicate => format!("{key} is assigned twice in one block"),
-            }));
-        }
-        a.iter()
-            .try_for_each(|(_, value)| validate_mutation_value(value))
-    };
-    let check_unset = |fields: &[String]| -> Result<(), KipError> {
-        if let Some((index, fault)) = key_fault(fields.iter().map(String::as_str), true) {
-            let key = &fields[index];
-            return Err(KipError::invalid_syntax(match fault {
-                KeyFault::Protected => {
-                    format!("{key} is engine-maintained state and cannot be unset by a mutation")
-                }
-                KeyFault::Duplicate => format!("{key} is listed twice in one block"),
-            }));
-        }
-        Ok(())
-    };
-    let check_facets = |facets: &[FacetAssignment]| -> Result<(), KipError> {
-        facets.iter().try_for_each(|f| check_assignments(&f.values))
-    };
-
-    if let Some(where_clauses) = clause_where(clause) {
-        super::validation::patterns(where_clauses, Flavor::Exact)?;
-    }
-
-    match clause {
-        MutationClause::CreateConcept(c) => {
-            for value in [&c.client_key, &c.name].into_iter().flatten() {
-                super::validation::scalar(value)?;
-            }
-            c.set_fields.as_ref().map_or(Ok(()), &check_assignments)?;
-            c.set_attributes
-                .as_ref()
-                .map_or(Ok(()), &check_assignments)?;
-            check_facets(&c.set_facets)?;
-            c.set_structural
-                .as_deref()
-                .map_or(Ok(()), validate_structural_edges)?;
-        }
-        MutationClause::UpsertConcept(c) => {
-            check_guards(&c.expect_versions)?;
-            c.set_fields.as_ref().map_or(Ok(()), &check_assignments)?;
-            c.set_attributes
-                .as_ref()
-                .map_or(Ok(()), &check_assignments)?;
-            check_facets(&c.set_facets)?;
-            c.unset_attributes.as_deref().map_or(Ok(()), &check_unset)?;
-            for facet in &c.unset_facets {
-                check_unset(&facet.fields)?;
-            }
-            c.set_structural
-                .as_deref()
-                .map_or(Ok(()), validate_structural_edges)?;
-            // Names are mutable grounding state with duplicates allowed, so
-            // "the Concept named X" can silently address a different node.
+///
+/// `WHERE` blocks are held to the exact flavor: no `BELIEF`, and no raw
+/// predicate paths. A virtual Projection is never a mutation target, and a path
+/// never resolves to one Proposition to write.
+fn validate_clause(clause: &MutationClause, parts: &[Part<'_>]) -> Result<(), KipError> {
+    validation::patterns(clause_where(clause), Flavor::Exact)?;
+    parts.iter().copied().try_for_each(validate_part)?;
+    let fault = match clause {
+        MutationClause::UpsertConcept(c)
             if c.r#match
                 .as_ref()
-                .is_none_or(|matcher| !upsert_has_stable_identity_selector(matcher))
-            {
-                return bad("UPSERT CONCEPT must MATCH a stable identity — \
-                     {id: <literal-or-parameter>} or {key: <literal-or-parameter>}");
-            }
-            if let Some(matcher) = &c.r#match {
-                super::validation::object_matcher(matcher, Flavor::Exact)?;
-            }
-            if c.unset_structural.as_ref().is_some_and(Vec::is_empty) {
-                return bad("UNSET STRUCTURAL removes named references; list at least one");
-            }
+                .is_none_or(|matcher| !upsert_has_stable_identity_selector(matcher)) =>
+        {
+            "UPSERT CONCEPT must MATCH a stable identity — {id: <literal-or-parameter>} or \
+             {key: <literal-or-parameter>}"
         }
-        MutationClause::CreateEvidence(c)
-        | MutationClause::CreateAssertion(c)
-        | MutationClause::CreateActivity(c) => {
-            if let Some(value) = &c.client_key {
-                super::validation::scalar(value)?;
-            }
-            c.set_fields.as_ref().map_or(Ok(()), &check_assignments)?;
-            check_facets(&c.set_facets)?;
-            c.set_structural
-                .as_deref()
-                .map_or(Ok(()), validate_structural_edges)?;
+        MutationClause::EnsureProposition(c) if matches!(c.predicate, PredAtom::Variable(_)) => {
+            "ENSURE PROPOSITION needs an exact quoted predicate or :parameter; ?variables are KQL \
+             read-pattern syntax"
         }
-        MutationClause::EnsureProposition(c) => {
-            check_guards(&c.expect_versions)?;
-            if matches!(c.predicate, PredAtom::Variable(_)) {
-                return bad(
-                    "ENSURE PROPOSITION needs an exact quoted predicate or :parameter; \
-                    ?variables are KQL read-pattern syntax",
-                );
-            }
-            super::validation::proposition_subject(&c.subject, Flavor::Exact)?;
-            super::validation::term(&c.object, Flavor::Exact)?;
+        MutationClause::Update(c) if c.actions.is_empty() => {
+            "UPDATE requires at least one SET or UNSET action"
         }
-        MutationClause::Update(c) => {
-            if let Some(value) = &c.limit {
-                super::validation::scalar(value)?;
-            }
-            check_guards(&c.expect_versions)?;
-            for action in &c.actions {
-                match action {
-                    UpdateAction::SetFields(a) | UpdateAction::SetAttributes(a) => {
-                        check_assignments(a)?
-                    }
-                    UpdateAction::SetFacet(f) => check_assignments(&f.values)?,
-                    UpdateAction::UnsetAttributes(f) => check_unset(f)?,
-                    UpdateAction::UnsetFacet(f) => check_unset(&f.fields)?,
-                    UpdateAction::UnsetStructural(removals) if removals.is_empty() => {
-                        return bad("UNSET STRUCTURAL removes named references; list at least one");
-                    }
-                    UpdateAction::SetStructural(edges) => validate_structural_edges(edges)?,
-                    UpdateAction::UnsetStructural(removals) => {
-                        for removal in removals {
-                            validate_mutation_value(&removal.value)?;
-                        }
-                    }
-                }
-            }
-            if c.actions.is_empty() {
-                return bad("UPDATE requires at least one SET or UNSET action");
-            }
-            if let Err(ctx) = guard_update(c) {
-                return bad(ctx);
-            }
-        }
-        MutationClause::Transition(c) => {
-            super::validation::scalar(&c.to)?;
-            if let Some(value) = &c.limit {
-                super::validation::scalar(value)?;
-            }
-            check_guards(&c.expect_versions)?;
-            if let Err(ctx) = check_transition_shape(c) {
+        MutationClause::Update(c) => match guard_update(c) {
+            Ok(()) => return Ok(()),
+            Err(expected) => expected,
+        },
+        MutationClause::Transition(c) => match check_transition_shape(c) {
+            Ok(()) => return Ok(()),
+            Err(expected) => {
                 return Err(KipError::invalid_syntax(format!(
-                    "TRANSITION expects {ctx}"
+                    "TRANSITION expects {expected}"
                 )));
             }
-            c.set_fields.as_ref().map_or(Ok(()), &check_assignments)?;
-            c.set_structural
-                .as_deref()
-                .map_or(Ok(()), validate_structural_edges)?;
-        }
-        MutationClause::SetRetention(c) => {
-            if let Some(value) = &c.limit {
-                super::validation::scalar(value)?;
-            }
-            check_guards(&c.expect_versions)?;
-            check_assignments(&c.values)?
-        }
+        },
         // The grammar freezes the spelling so a purge is never the result of a
         // near-miss confirmation.
-        MutationClause::Purge(c) => {
-            if let Some(value) = &c.reference_policy {
-                super::validation::scalar(value)?;
-            }
-            if let Some(value) = &c.limit {
-                super::validation::scalar(value)?;
-            }
-            check_guards(&c.expect_versions)?;
-            if c.confirm != "PURGE" {
-                return bad("PURGE must be confirmed with the exact literal \"PURGE\"");
-            }
+        MutationClause::Purge(PurgeStatement { confirm, .. })
+        | MutationClause::PurgePayload(PurgePayloadStatement { confirm, .. })
+            if confirm != "PURGE" =>
+        {
+            "PURGE must be confirmed with the exact literal \"PURGE\""
         }
-        MutationClause::PurgePayload(c) => {
-            if let Some(value) = &c.limit {
-                super::validation::scalar(value)?;
-            }
-            check_guards(&c.expect_versions)?;
-            if c.confirm != "PURGE" {
-                return bad("PURGE PAYLOAD must be confirmed with the exact literal \"PURGE\"");
-            }
+        _ => return Ok(()),
+    };
+    Err(KipError::invalid_syntax(fault))
+}
+
+fn validate_part(part: Part<'_>) -> Result<(), KipError> {
+    match part {
+        Part::Scalar(value) => validation::scalar(value),
+        Part::Guards(guards) => check_guards(guards),
+        Part::Element(_) => Ok(()),
+        Part::Subject(term) => validation::proposition_subject(term, Flavor::Exact),
+        Part::Object(term) => validation::term(term, Flavor::Exact),
+        Part::Match(matcher) => validation::object_matcher(matcher, Flavor::Exact),
+        Part::Assign(values) => {
+            check_writable(values.iter().map(|(key, _)| key.as_str()))?;
+            values
+                .iter()
+                .try_for_each(|(_, value)| validate_mutation_value(value))
         }
-        MutationClause::MergeConcept(c) => check_guards(&c.expect_versions)?,
-        MutationClause::Define(c) => super::validation::bound_object(&c.definition)?,
+        Part::Unset(fields) => check_writable(fields.iter().map(String::as_str)),
+        Part::Link(edges) => edges.iter().try_for_each(|edge| {
+            validate_mutation_value(&edge.value)?;
+            edge.options
+                .as_ref()
+                .map_or(Ok(()), validation::bound_object)
+        }),
+        Part::Unlink([]) => Err(KipError::invalid_syntax(
+            "UNSET STRUCTURAL removes named references; list at least one",
+        )),
+        Part::Unlink(removals) => removals
+            .iter()
+            .try_for_each(|removal| validate_mutation_value(&removal.value)),
+        Part::Definition(definition) => validation::bound_object(definition),
+    }
+}
+
+/// The keys of a writing block: none engine-owned, none twice.
+fn check_writable<'a>(keys: impl Iterator<Item = &'a str> + Clone) -> Result<(), KipError> {
+    let Some((index, fault)) = key_fault(keys.clone(), true) else {
+        return Ok(());
+    };
+    let key = keys.into_iter().nth(index).unwrap_or_default();
+    Err(KipError::invalid_syntax(match fault {
+        KeyFault::Protected => {
+            format!("{key} is engine-maintained state and cannot be written by a mutation")
+        }
+        KeyFault::Duplicate => format!("{key} is named twice in one block"),
+    }))
+}
+
+/// Re-checks the one-guard-per-plane rule on a tree that did not come through
+/// [`expect_version_clauses`].
+fn check_guards(guards: &[ExpectVersion]) -> Result<(), KipError> {
+    let mut seen = BTreeSet::new();
+    for guard in guards {
+        validation::scalar(&guard.version)?;
+        if !seen.insert(guard.plane_key()) {
+            return Err(KipError::invalid_syntax(format!(
+                "EXPECT VERSION guards the {} plane twice; one guard per plane",
+                guard.plane_key()
+            )));
+        }
     }
     Ok(())
 }
 
-/// KML and META selection blocks parse in the exact flavor: no `BELIEF`, and no
-/// raw predicate paths. A virtual Projection is never a mutation target or an
-/// export selector, and a path never resolves to one Proposition to write.
+fn validate_mutation_value(value: &MutationValue) -> Result<(), KipError> {
+    match value {
+        MutationValue::Expr(expr) => validate_update_expr(expr),
+        MutationValue::Array(items) => items.iter().try_for_each(validation::bound),
+        MutationValue::Object(entries) => validation::bound_entries(entries),
+        _ => Ok(()),
+    }
+}
+
+fn validate_update_expr(expr: &UpdateExpr) -> Result<(), KipError> {
+    let UpdateExpr::Function { func, args } = expr else {
+        return Ok(());
+    };
+    if args.len() != func.arity() {
+        return Err(KipError::invalid_syntax(format!(
+            "{func:?} expects {} arguments, found {}",
+            func.arity(),
+            args.len()
+        )));
+    }
+    args.iter().try_for_each(validate_update_expr)
+}
+
 /// Checks the invariants that only the whole mutation plan can decide.
 pub(crate) fn validate_plan(statement: &KmlStatement) -> Result<(), KipError> {
     if statement.clauses.is_empty() {
@@ -1380,8 +1414,10 @@ pub(crate) fn validate_plan(statement: &KmlStatement) -> Result<(), KipError> {
             "a KML transaction must carry at least one mutation",
         ));
     }
+    let mut parts = Vec::new();
     for clause in &statement.clauses {
-        validate_clause(clause)?;
+        list_parts(clause, &mut parts);
+        validate_clause(clause, &parts)?;
     }
     if (statement.explicit_transaction || statement.clauses.len() > 1)
         && statement
@@ -1411,131 +1447,30 @@ pub(crate) fn validate_plan(statement: &KmlStatement) -> Result<(), KipError> {
     // Every executable handle must be created by this plan or bound by that
     // clause's own WHERE. Parameters remain runtime bindings and are unaffected.
     for clause in &statement.clauses {
-        let mut allowed = BTreeSet::new();
-        if let Some(where_clauses) = clause_where(clause) {
-            collect_where_variables(where_clauses, &mut allowed);
+        let mut unbound = BTreeSet::new();
+        list_parts(clause, &mut parts);
+        for part in parts.iter().copied() {
+            part_references(part, &mut |reference| {
+                if let Reference::Handle(name) = reference
+                    && !plan_handles.contains(name)
+                {
+                    unbound.insert(name);
+                }
+            });
         }
-        let mut referenced = BTreeSet::new();
-        collect_clause_handles(clause, &mut referenced);
-        for name in referenced {
-            if !plan_handles.contains(name.as_str()) && !allowed.contains(&name) {
-                return Err(KipError::reference_error(format!(
-                    "?{name} is not bound by this command's mutation outputs or WHERE clause"
-                )));
-            }
+        if !unbound.is_empty() {
+            where_variables(clause_where(clause), &mut |name| {
+                unbound.remove(name);
+            });
+        }
+        if let Some(name) = unbound.first() {
+            return Err(KipError::reference_error(format!(
+                "?{name} is not bound by this command's mutation outputs or WHERE clause"
+            )));
         }
     }
 
     Ok(())
-}
-
-fn clause_where(clause: &MutationClause) -> Option<&Vec<WhereClause>> {
-    match clause {
-        MutationClause::Update(c) => c.where_clauses.as_ref(),
-        MutationClause::Transition(c) => c.where_clauses.as_ref(),
-        MutationClause::SetRetention(c) => c.where_clauses.as_ref(),
-        MutationClause::Purge(c) => c.where_clauses.as_ref(),
-        MutationClause::PurgePayload(c) => c.where_clauses.as_ref(),
-        MutationClause::MergeConcept(c) => c.where_clauses.as_ref(),
-        _ => None,
-    }
-}
-
-fn collect_clause_handles(clause: &MutationClause, out: &mut BTreeSet<String>) {
-    let mut element = |r: &ElementRef| {
-        if let ElementRef::Handle(name) = r {
-            out.insert(name.clone());
-        }
-    };
-
-    match clause {
-        MutationClause::CreateConcept(c) => {
-            collect_assignments_handles(c.set_fields.as_ref(), out);
-            collect_assignments_handles(c.set_attributes.as_ref(), out);
-            collect_facets_handles(&c.set_facets, out);
-            collect_edges_handles(c.set_structural.as_ref(), out);
-        }
-        MutationClause::UpsertConcept(c) => {
-            collect_assignments_handles(c.set_fields.as_ref(), out);
-            collect_assignments_handles(c.set_attributes.as_ref(), out);
-            collect_facets_handles(&c.set_facets, out);
-            collect_edges_handles(c.set_structural.as_ref(), out);
-            if let Some(removals) = &c.unset_structural {
-                for removal in removals {
-                    collect_mutation_value_handles(&removal.value, out);
-                }
-            }
-        }
-        MutationClause::CreateEvidence(c)
-        | MutationClause::CreateAssertion(c)
-        | MutationClause::CreateActivity(c) => {
-            collect_assignments_handles(c.set_fields.as_ref(), out);
-            collect_facets_handles(&c.set_facets, out);
-            collect_edges_handles(c.set_structural.as_ref(), out);
-        }
-        MutationClause::EnsureProposition(c) => {
-            super::common::collect_term_variables(&c.subject, out);
-            super::common::collect_term_variables(&c.object, out);
-        }
-        MutationClause::Update(c) => {
-            element(&c.target);
-            for action in &c.actions {
-                match action {
-                    UpdateAction::SetFields(a) | UpdateAction::SetAttributes(a) => {
-                        collect_assignments_handles(Some(a), out)
-                    }
-                    UpdateAction::SetFacet(f) => collect_assignments_handles(Some(&f.values), out),
-                    UpdateAction::SetStructural(edges) => collect_edges_handles(Some(edges), out),
-                    UpdateAction::UnsetStructural(removals) => {
-                        for removal in removals {
-                            collect_mutation_value_handles(&removal.value, out);
-                        }
-                    }
-                    UpdateAction::UnsetAttributes(_) | UpdateAction::UnsetFacet(_) => {}
-                }
-            }
-        }
-        MutationClause::Transition(c) => {
-            element(&c.target);
-            if let Some(by) = &c.by {
-                element(by);
-            }
-            collect_assignments_handles(c.set_fields.as_ref(), out);
-            collect_edges_handles(c.set_structural.as_ref(), out);
-        }
-        MutationClause::SetRetention(c) => {
-            element(&c.target);
-            collect_assignments_handles(Some(&c.values), out);
-        }
-        MutationClause::Purge(c) => element(&c.target),
-        MutationClause::PurgePayload(c) => element(&c.target),
-        MutationClause::MergeConcept(c) => {
-            element(&c.source);
-            element(&c.into);
-        }
-        MutationClause::Define(c) => collect_bound_object_handles(&c.definition, out),
-    }
-}
-
-fn collect_assignments_handles(assignments: Option<&Assignments>, out: &mut BTreeSet<String>) {
-    for (_, value) in assignments.into_iter().flatten() {
-        collect_mutation_value_handles(value, out);
-    }
-}
-
-fn collect_facets_handles(facets: &[FacetAssignment], out: &mut BTreeSet<String>) {
-    for facet in facets {
-        collect_assignments_handles(Some(&facet.values), out);
-    }
-}
-
-fn collect_edges_handles(edges: Option<&Vec<StructuralEdge>>, out: &mut BTreeSet<String>) {
-    for edge in edges.into_iter().flatten() {
-        collect_mutation_value_handles(&edge.value, out);
-        if let Some(options) = &edge.options {
-            collect_bound_object_handles(options, out);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -1,70 +1,13 @@
 //! Shape checks shared by text parsing and transported executable ASTs.
-use super::MAX_KIP_NESTING_DEPTH;
+//!
+//! Nothing here bounds size or depth: text is held to
+//! [`MAX_KIP_INPUT_LEN`](super::MAX_KIP_INPUT_LEN) and
+//! [`MAX_KIP_NESTING_DEPTH`](super::MAX_KIP_NESTING_DEPTH) before it is parsed,
+//! and a transported tree to its JSON nesting by
+//! [`validate_ast_numbers`](super::validate_ast_numbers).
 use super::common::{Flavor, key_fault};
 use crate::KipError;
 use crate::ast::*;
-
-/// Maximum structural nesting depth permitted for transported AST subtrees.
-const MAX_AST_DEPTH: usize = MAX_KIP_NESTING_DEPTH * 2;
-/// Maximum total AST tree depth permitted for a `FILTER` expression
-/// (`||` chain + `&&` chain + unary/parenthesized nesting, mirroring `common.rs`).
-const MAX_FILTER_TOTAL_DEPTH: usize = MAX_KIP_NESTING_DEPTH * 3;
-/// Maximum number of AST nodes visited during a single validation pass.
-const MAX_AST_NODES: usize = 65_536;
-
-#[derive(Default)]
-struct Budget {
-    nodes: usize,
-}
-
-impl Budget {
-    #[inline]
-    fn step(&mut self) -> Result<(), KipError> {
-        self.nodes += 1;
-        if self.nodes > MAX_AST_NODES {
-            return Err(KipError::resource_exhausted(format!(
-                "command AST exceeds the {MAX_AST_NODES}-node limit"
-            )));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn check_depth(depth: usize, limit: usize, what: &str) -> Result<(), KipError> {
-        if depth > limit {
-            return Err(KipError::resource_exhausted(format!(
-                "{what} exceeds maximum nesting depth ({limit})"
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Iteratively validates nesting depth and node budget of an embedded [`KipValue`].
-fn kip_value(root: &KipValue, budget: &mut Budget) -> Result<(), KipError> {
-    if !matches!(root, KipValue::Array(_) | KipValue::Object(_)) {
-        return budget.step();
-    }
-    let mut stack = vec![(root, 0usize)];
-    while let Some((value, depth)) = stack.pop() {
-        budget.step()?;
-        Budget::check_depth(depth, MAX_AST_DEPTH, "literal value")?;
-        match value {
-            KipValue::Array(items) => {
-                for item in items {
-                    stack.push((item, depth + 1));
-                }
-            }
-            KipValue::Object(entries) => {
-                for v in entries.values() {
-                    stack.push((v, depth + 1));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
 
 pub(super) fn scalar(value: &Scalar) -> Result<(), KipError> {
     if matches!(
@@ -83,63 +26,28 @@ fn scalars<'a>(values: impl IntoIterator<Item = &'a Scalar>) -> Result<(), KipEr
 }
 
 pub(super) fn bound(value: &BoundValue) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    bound_inner(value, 0, &mut budget)
-}
-
-fn bound_inner(value: &BoundValue, depth: usize, budget: &mut Budget) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_AST_DEPTH, "value expression")?;
     match value {
-        BoundValue::Value(literal) => kip_value(literal, budget),
-        BoundValue::Array(items) => items
-            .iter()
-            .try_for_each(|item| bound_inner(item, depth + 1, budget)),
-        BoundValue::Object(entries) => entries_unique_inner(entries, depth + 1, budget),
+        BoundValue::Array(items) => items.iter().try_for_each(bound),
+        BoundValue::Object(entries) => bound_entries(entries),
         _ => Ok(()),
     }
 }
 
-pub(super) fn entries_unique(entries: &[(String, BoundValue)]) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    entries_unique_inner(entries, 0, &mut budget)
-}
-
-fn entries_unique_inner(
-    entries: &[(String, BoundValue)],
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    Budget::check_depth(depth, MAX_AST_DEPTH, "object expression")?;
+pub(super) fn bound_entries(entries: &[(String, BoundValue)]) -> Result<(), KipError> {
     if let Some((index, _)) = key_fault(entries.iter().map(|(key, _)| key.as_str()), false) {
         return Err(KipError::invalid_syntax(format!(
             "duplicate object key {:?}",
             entries[index].0
         )));
     }
-    entries
-        .iter()
-        .try_for_each(|(_, value)| bound_inner(value, depth, budget))
+    entries.iter().try_for_each(|(_, value)| bound(value))
 }
 
 pub(super) fn bound_object(object: &BoundObject) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    bound_object_inner(object, 0, &mut budget)
-}
-
-fn bound_object_inner(
-    object: &BoundObject,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    Budget::check_depth(depth, MAX_AST_DEPTH, "object expression")?;
-    object
-        .values()
-        .try_for_each(|value| bound_inner(value, depth + 1, budget))
+    object.values().try_for_each(bound)
 }
 
 pub(super) fn query(query: &KqlQuery) -> Result<(), KipError> {
-    let mut budget = Budget::default();
     if query.find_clause.expressions.is_empty() {
         return Err(KipError::invalid_syntax(
             "FIND needs at least one projection",
@@ -169,256 +77,103 @@ pub(super) fn query(query: &KqlQuery) -> Result<(), KipError> {
             .flatten(),
     )?;
     if let Some(object) = &query.epistemic {
-        bound_object_inner(object, 0, &mut budget)?;
+        bound_object(object)?;
     }
-    patterns_inner(&query.where_clauses, Flavor::Kql, 0, &mut budget)
+    patterns(&query.where_clauses, Flavor::Kql)
 }
 
 pub(super) fn patterns(clauses: &[WhereClause], flavor: Flavor) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    patterns_inner(clauses, flavor, 0, &mut budget)
+    clauses
+        .iter()
+        .try_for_each(|clause| pattern(clause, flavor))
 }
 
-fn patterns_inner(
-    clauses: &[WhereClause],
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    Budget::check_depth(depth, MAX_AST_DEPTH, "WHERE clause")?;
-    for clause in clauses {
-        budget.step()?;
-        match clause {
-            WhereClause::Concept { matcher, .. }
-            | WhereClause::Assertion { matcher, .. }
-            | WhereClause::Evidence { matcher, .. }
-            | WhereClause::Activity { matcher, .. } => {
-                object_matcher_inner(matcher, flavor, depth + 1, budget)?
-            }
-            WhereClause::Proposition { matcher, .. } => {
-                proposition_inner(matcher, flavor, depth + 1, budget)?
-            }
-            WhereClause::Structural {
-                subject, object, ..
-            } => {
-                term_inner(subject, flavor, depth + 1, budget)?;
-                term_inner(object, flavor, depth + 1, budget)?;
-            }
-            WhereClause::Not(inner) => {
-                if contains_search(inner) {
-                    return Err(KipError::invalid_syntax(
-                        "a Search Pattern cannot appear inside NOT: a search miss never proves \
-                         absence (Spec §66.6)",
-                    ));
-                }
-                patterns_inner(inner, flavor, depth + 1, budget)?;
-            }
-            WhereClause::Optional(inner) | WhereClause::Union(inner) => {
-                patterns_inner(inner, flavor, depth + 1, budget)?
-            }
-            WhereClause::Search(_) if flavor == Flavor::Exact => {
-                return Err(KipError::invalid_syntax(
-                    "a Search Pattern is approximate and cannot select mutation or export targets",
-                ));
-            }
-            WhereClause::Search(pattern) => {
-                scalars(
-                    [
-                        Some(&pattern.term),
-                        pattern.with_type.as_ref(),
-                        pattern.with_predicate.as_ref(),
-                        pattern.mode.as_ref(),
-                        pattern.threshold.as_ref(),
-                        Some(&pattern.limit),
-                    ]
-                    .into_iter()
-                    .flatten(),
-                )?;
-            }
-            WhereClause::Belief { .. } | WhereClause::BeliefSlot { .. }
-                if flavor == Flavor::Exact =>
-            {
-                return Err(KipError::invalid_syntax(
-                    "BELIEF cannot be a mutation target or an export selector",
-                ));
-            }
-            WhereClause::Belief { target, .. } => match target {
-                BeliefTarget::Tuple(triple) => {
-                    if !matches!(triple.predicate, PredTerm::Atom(_)) {
-                        return Err(KipError::invalid_syntax("BELIEF needs one exact predicate"));
-                    }
-                    triple_shape_inner(triple, flavor, depth + 1, budget)?;
-                }
-                BeliefTarget::Id(value) => scalar(value)?,
-                BeliefTarget::Proposition(_) => {}
-            },
-            WhereClause::BeliefSlot { subject, .. } => {
-                proposition_subject_inner(subject, flavor, depth + 1, budget)?
-            }
-            WhereClause::Filter { expression } => {
-                filter_expression(expression, 0, None, 0, 0, budget)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn filter_expression(
-    expr: &FilterExpression,
-    nesting: usize,
-    chain_op: Option<LogicalOperator>,
-    chain_len: usize,
-    total_depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(total_depth, MAX_FILTER_TOTAL_DEPTH, "FILTER expression")?;
-    match expr {
-        FilterExpression::Logical {
-            left,
-            operator,
-            right,
+fn pattern(clause: &WhereClause, flavor: Flavor) -> Result<(), KipError> {
+    match clause {
+        WhereClause::Concept { matcher, .. }
+        | WhereClause::Assertion { matcher, .. }
+        | WhereClause::Evidence { matcher, .. }
+        | WhereClause::Activity { matcher, .. } => object_matcher(matcher, flavor),
+        WhereClause::Proposition { matcher, .. } => proposition(matcher, flavor),
+        WhereClause::Structural {
+            subject, object, ..
         } => {
-            let (next_nesting, next_chain) = match chain_op {
-                Some(prev) if prev == *operator => (nesting, chain_len + 1),
-                Some(LogicalOperator::And) if *operator == LogicalOperator::Or => (nesting + 1, 1),
-                _ => (nesting, 1),
-            };
-            if next_nesting + next_chain > MAX_KIP_NESTING_DEPTH {
-                return Err(KipError::resource_exhausted(format!(
-                    "FILTER expression exceeds maximum nesting depth ({MAX_KIP_NESTING_DEPTH})"
-                )));
-            }
-            filter_expression(
-                left,
-                next_nesting,
-                Some(*operator),
-                next_chain,
-                total_depth + 1,
-                budget,
-            )?;
-            filter_expression(
-                right,
-                next_nesting,
-                Some(*operator),
-                next_chain,
-                total_depth + 1,
-                budget,
-            )
+            term(subject, flavor)?;
+            term(object, flavor)
         }
-        FilterExpression::Not(inner) => {
-            if nesting >= MAX_KIP_NESTING_DEPTH {
-                return Err(KipError::resource_exhausted(format!(
-                    "FILTER expression exceeds maximum nesting depth ({MAX_KIP_NESTING_DEPTH})"
-                )));
+        WhereClause::Not(inner) => {
+            if contains_search(inner) {
+                return Err(KipError::invalid_syntax(
+                    "a Search Pattern cannot appear inside NOT: a search miss never proves \
+                     absence (Spec §66.6)",
+                ));
             }
-            filter_expression(inner, nesting + 1, None, 0, total_depth + 1, budget)
+            patterns(inner, flavor)
         }
-        FilterExpression::Comparison { left, right, .. } => {
-            if nesting >= MAX_KIP_NESTING_DEPTH {
-                return Err(KipError::resource_exhausted(format!(
-                    "FILTER expression exceeds maximum nesting depth ({MAX_KIP_NESTING_DEPTH})"
-                )));
-            }
-            filter_operand(left, nesting, total_depth + 1, budget)?;
-            filter_operand(right, nesting, total_depth + 1, budget)
+        WhereClause::Optional(inner) | WhereClause::Union(inner) => patterns(inner, flavor),
+        WhereClause::Search(_) if flavor == Flavor::Exact => Err(KipError::invalid_syntax(
+            "a Search Pattern is approximate and cannot select mutation or export targets",
+        )),
+        WhereClause::Search(pattern) => scalars(
+            [
+                Some(&pattern.term),
+                pattern.with_type.as_ref(),
+                pattern.with_predicate.as_ref(),
+                pattern.mode.as_ref(),
+                pattern.threshold.as_ref(),
+                Some(&pattern.limit),
+            ]
+            .into_iter()
+            .flatten(),
+        ),
+        WhereClause::Belief { .. } | WhereClause::BeliefSlot { .. } if flavor == Flavor::Exact => {
+            Err(KipError::invalid_syntax(
+                "BELIEF cannot be a mutation target or an export selector",
+            ))
         }
-        FilterExpression::Function { args, .. } => {
-            if nesting >= MAX_KIP_NESTING_DEPTH {
-                return Err(KipError::resource_exhausted(format!(
-                    "FILTER expression exceeds maximum nesting depth ({MAX_KIP_NESTING_DEPTH})"
-                )));
+        WhereClause::Belief { target, .. } => match target {
+            BeliefTarget::Tuple(tuple) if !matches!(tuple.predicate, PredTerm::Atom(_)) => {
+                Err(KipError::invalid_syntax("BELIEF needs one exact predicate"))
             }
-            // Do not enforce `func.arity()` here: engines diagnose arity at
-            // runtime using their dedicated error code.
-            for arg in args {
-                filter_operand(arg, nesting, total_depth + 1, budget)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn filter_operand(
-    operand: &FilterOperand,
-    depth: usize,
-    total_depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_KIP_NESTING_DEPTH, "FILTER operand")?;
-    Budget::check_depth(total_depth, MAX_FILTER_TOTAL_DEPTH, "FILTER operand")?;
-    match operand {
-        FilterOperand::Variable(_) | FilterOperand::Param(_) => Ok(()),
-        FilterOperand::Literal(value) => kip_value(value, budget),
-        FilterOperand::List(items) => items
-            .iter()
-            .try_for_each(|item| filter_operand(item, depth + 1, total_depth + 1, budget)),
-        FilterOperand::Negate(inner) => filter_operand(inner, depth + 1, total_depth + 1, budget),
+            BeliefTarget::Tuple(tuple) => triple(tuple, flavor),
+            BeliefTarget::Id(value) => scalar(value),
+            BeliefTarget::Proposition(_) => Ok(()),
+        },
+        WhereClause::BeliefSlot { subject, .. } => proposition_subject(subject, flavor),
+        // The expression tree cannot spell anything the grammar refuses, and
+        // engines diagnose a function's arity with their own error code.
+        WhereClause::Filter { .. } => Ok(()),
     }
 }
 
 /// Whether a Search Pattern is reachable in these clauses without crossing
 /// another `NOT` (which is checked on its own).
-///
-/// Iterative so a deeply nested transported `WHERE` tree cannot overflow the
-/// call stack before depth validation runs.
 fn contains_search(clauses: &[WhereClause]) -> bool {
-    let mut stack = vec![clauses];
-    while let Some(batch) = stack.pop() {
-        for clause in batch {
-            match clause {
-                WhereClause::Search(_) => return true,
-                WhereClause::Optional(inner) | WhereClause::Union(inner) => stack.push(inner),
-                _ => {}
-            }
-        }
-    }
-    false
+    clauses.iter().any(|clause| match clause {
+        WhereClause::Search(_) => true,
+        WhereClause::Optional(inner) | WhereClause::Union(inner) => contains_search(inner),
+        _ => false,
+    })
 }
 
 pub(super) fn proposition_subject(value: &Term, flavor: Flavor) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    proposition_subject_inner(value, flavor, 0, &mut budget)
-}
-
-fn proposition_subject_inner(
-    value: &Term,
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
     if matches!(value, Term::Literal(_)) {
         return Err(KipError::invalid_syntax(
             "a Proposition subject must be an Element reference, never a Literal",
         ));
     }
-    term_inner(value, flavor, depth, budget)
+    term(value, flavor)
 }
 
-fn proposition_inner(
-    value: &PropositionMatcher,
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_AST_DEPTH, "proposition matcher")?;
+fn proposition(value: &PropositionMatcher, flavor: Flavor) -> Result<(), KipError> {
     match value {
         PropositionMatcher::Id(value) => scalar(value),
-        PropositionMatcher::Tuple(triple) => triple_shape_inner(triple, flavor, depth + 1, budget),
+        PropositionMatcher::Tuple(tuple) => triple(tuple, flavor),
     }
 }
 
-fn triple_shape_inner(
-    triple: &PropositionTriple,
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_AST_DEPTH, "proposition triple")?;
-    if let PredTerm::Path(atoms) = &triple.predicate {
+fn triple(tuple: &PropositionTriple, flavor: Flavor) -> Result<(), KipError> {
+    if let PredTerm::Path(atoms) = &tuple.predicate {
         if flavor == Flavor::Exact {
             return Err(KipError::invalid_syntax(
                 "predicate paths are KQL traversal syntax only",
@@ -435,26 +190,14 @@ fn triple_shape_inner(
             ));
         }
     }
-    proposition_subject_inner(&triple.subject, flavor, depth + 1, budget)?;
-    term_inner(&triple.object, flavor, depth + 1, budget)
+    proposition_subject(&tuple.subject, flavor)?;
+    term(&tuple.object, flavor)
 }
 
 pub(super) fn term(value: &Term, flavor: Flavor) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    term_inner(value, flavor, 0, &mut budget)
-}
-
-fn term_inner(
-    value: &Term,
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_AST_DEPTH, "term")?;
     match value {
-        Term::Match(matcher) => object_matcher_inner(matcher, flavor, depth + 1, budget),
-        Term::Proposition(matcher) => proposition_inner(matcher, flavor, depth + 1, budget),
+        Term::Match(matcher) => object_matcher(matcher, flavor),
+        Term::Proposition(matcher) => proposition(matcher, flavor),
         Term::Literal(KipValue::Array(_) | KipValue::Object(_)) => {
             Err(KipError::invalid_syntax("a tuple literal must be scalar"))
         }
@@ -463,38 +206,16 @@ fn term_inner(
 }
 
 pub(super) fn object_matcher(matcher: &ObjectMatcher, flavor: Flavor) -> Result<(), KipError> {
-    let mut budget = Budget::default();
-    object_matcher_inner(matcher, flavor, 0, &mut budget)
-}
-
-fn object_matcher_inner(
-    matcher: &ObjectMatcher,
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_AST_DEPTH, "object matcher")?;
     matcher
         .values()
-        .try_for_each(|value| match_value_inner(value, flavor, depth + 1, budget))
+        .try_for_each(|value| match_value(value, flavor))
 }
 
-fn match_value_inner(
-    value: &MatchValue,
-    flavor: Flavor,
-    depth: usize,
-    budget: &mut Budget,
-) -> Result<(), KipError> {
-    budget.step()?;
-    Budget::check_depth(depth, MAX_AST_DEPTH, "match value")?;
+fn match_value(value: &MatchValue, flavor: Flavor) -> Result<(), KipError> {
     match value {
-        MatchValue::Literal(literal) => kip_value(literal, budget),
-        MatchValue::Array(items) => items
-            .iter()
-            .try_for_each(|value| match_value_inner(value, flavor, depth + 1, budget)),
-        MatchValue::Match(matcher) => object_matcher_inner(matcher, flavor, depth + 1, budget),
-        MatchValue::Proposition(matcher) => proposition_inner(matcher, flavor, depth + 1, budget),
+        MatchValue::Array(items) => items.iter().try_for_each(|item| match_value(item, flavor)),
+        MatchValue::Match(matcher) => object_matcher(matcher, flavor),
+        MatchValue::Proposition(matcher) => proposition(matcher, flavor),
         _ => Ok(()),
     }
 }

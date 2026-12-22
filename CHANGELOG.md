@@ -244,6 +244,10 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
 - `anda_kip`: checking 20,000 `ingest.evidence` entries takes 1.7 ms instead of
   253 ms, and `canonical_json` of 1,000 records (164 KB) 0.44 ms instead of
   1.5 ms.
+- `anda_kip`: a query may list more than 65,000 values, and `(…)` tuples nest as
+  deep as any other bracket. A second set of limits, checked after parsing,
+  used to refuse both. Input length, bracket nesting and the JSON nesting of a
+  transported `ast` (128) are the limits that remain.
 
 - `anda_object_store`: an object of at most 16 KiB is stored inside its metadata
   document, so a put is one backend write instead of a payload write, a metadata

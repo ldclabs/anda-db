@@ -11,8 +11,6 @@
 //! Both are threaded through as [`Flavor`] rather than duplicated, so the rest
 //! of the shared grammar has exactly one definition.
 
-use std::collections::BTreeSet;
-
 use super::MAX_KIP_NESTING_DEPTH;
 use super::lexer::{
     Parsed, SyntaxError, TrailingComma, at_boundary, block, eat, eat_one_of, expecting, fail,
@@ -1038,28 +1036,27 @@ fn belief_target(input: &str, flavor: Flavor) -> Parsed<'_, BeliefTarget> {
 }
 
 // ---------------------------------------------------------------------------
-// Handle and variable collection, shared by the KML validators
+// The names a tree uses, for the KML validators
 // ---------------------------------------------------------------------------
 
-/// Collects every variable a WHERE block binds.
+/// Visits every variable a WHERE block binds.
 ///
 /// Filter operands carry a [`DotPathVar`] rather than a bare name and are
 /// deliberately skipped: reading `?x.score` inside a FILTER does not bind `?x`.
-pub(crate) fn collect_where_variables(clauses: &[WhereClause], out: &mut BTreeSet<String>) {
+/// Neither does anything inside a `NOT`, whose variables stay local to it.
+pub(crate) fn where_variables<'a>(clauses: &'a [WhereClause], visit: &mut impl FnMut(&'a str)) {
     for clause in clauses {
         match clause {
             WhereClause::Concept { variable, matcher }
             | WhereClause::Assertion { variable, matcher }
             | WhereClause::Evidence { variable, matcher }
             | WhereClause::Activity { variable, matcher } => {
-                out.insert(variable.clone());
-                collect_matcher_variables(matcher, out);
+                visit(variable);
+                matcher_variables(matcher, visit);
             }
             WhereClause::Proposition { variable, matcher } => {
-                if let Some(variable) = variable {
-                    out.insert(variable.clone());
-                }
-                collect_proposition_variables(matcher, out);
+                variable.iter().for_each(|name| visit(name));
+                proposition_variables(matcher, visit);
             }
             WhereClause::Structural {
                 variable,
@@ -1067,203 +1064,148 @@ pub(crate) fn collect_where_variables(clauses: &[WhereClause], out: &mut BTreeSe
                 object,
                 ..
             } => {
-                if let Some(variable) = variable {
-                    out.insert(variable.clone());
-                }
-                collect_term_variables(subject, out);
-                collect_term_variables(object, out);
+                variable.iter().for_each(|name| visit(name));
+                term_variables(subject, visit);
+                term_variables(object, visit);
             }
             WhereClause::Belief { variable, target } => {
-                out.insert(variable.clone());
+                visit(variable);
                 match target {
-                    crate::ast::BeliefTarget::Proposition(name) => {
-                        out.insert(name.clone());
-                    }
-                    crate::ast::BeliefTarget::Id(_) => {}
-                    crate::ast::BeliefTarget::Tuple(triple) => {
-                        collect_triple_variables(triple, out)
-                    }
+                    BeliefTarget::Proposition(name) => visit(name),
+                    BeliefTarget::Id(_) => {}
+                    BeliefTarget::Tuple(triple) => triple_variables(triple, visit),
                 }
-            }
-            WhereClause::Search(pattern) => {
-                out.insert(pattern.variable.clone());
             }
             WhereClause::BeliefSlot {
                 variable,
                 subject,
                 predicate,
             } => {
-                out.insert(variable.clone());
-                collect_term_variables(subject, out);
-                collect_pred_atom_variable(predicate, out);
+                visit(variable);
+                term_variables(subject, visit);
+                pred_atom_variable(predicate, visit);
             }
-            WhereClause::Filter { .. } => {}
-            WhereClause::Not(_) => {}
+            WhereClause::Search(pattern) => visit(&pattern.variable),
             WhereClause::Optional(inner) | WhereClause::Union(inner) => {
-                collect_where_variables(inner, out)
+                where_variables(inner, visit)
             }
+            WhereClause::Filter { .. } | WhereClause::Not(_) => {}
         }
     }
 }
 
-fn collect_matcher_variables(matcher: &ObjectMatcher, out: &mut BTreeSet<String>) {
+fn matcher_variables<'a>(matcher: &'a ObjectMatcher, visit: &mut impl FnMut(&'a str)) {
     for value in matcher.values() {
-        collect_match_value_variables(value, out);
+        match_value_variables(value, visit);
     }
 }
 
-fn collect_match_value_variables(value: &MatchValue, out: &mut BTreeSet<String>) {
+fn match_value_variables<'a>(value: &'a MatchValue, visit: &mut impl FnMut(&'a str)) {
     match value {
-        MatchValue::Variable(name) => {
-            out.insert(name.clone());
-        }
+        MatchValue::Variable(name) => visit(name),
         MatchValue::Array(items) => {
             for item in items {
-                collect_match_value_variables(item, out);
+                match_value_variables(item, visit);
             }
         }
-        MatchValue::Match(inner) => collect_matcher_variables(inner, out),
-        MatchValue::Proposition(inner) => collect_proposition_variables(inner, out),
+        MatchValue::Match(inner) => matcher_variables(inner, visit),
+        MatchValue::Proposition(inner) => proposition_variables(inner, visit),
         MatchValue::Param(_) | MatchValue::Literal(_) => {}
     }
 }
 
-fn collect_proposition_variables(matcher: &PropositionMatcher, out: &mut BTreeSet<String>) {
-    match matcher {
-        PropositionMatcher::Id(_) => {}
-        PropositionMatcher::Tuple(triple) => collect_triple_variables(triple, out),
+fn proposition_variables<'a>(matcher: &'a PropositionMatcher, visit: &mut impl FnMut(&'a str)) {
+    if let PropositionMatcher::Tuple(triple) = matcher {
+        triple_variables(triple, visit);
     }
 }
 
-fn collect_triple_variables(triple: &PropositionTriple, out: &mut BTreeSet<String>) {
-    collect_term_variables(&triple.subject, out);
-    collect_term_variables(&triple.object, out);
+fn triple_variables<'a>(triple: &'a PropositionTriple, visit: &mut impl FnMut(&'a str)) {
+    term_variables(&triple.subject, visit);
+    term_variables(&triple.object, visit);
     match &triple.predicate {
-        PredTerm::Atom(atom) => collect_pred_atom_variable(atom, out),
+        PredTerm::Atom(atom) => pred_atom_variable(atom, visit),
         PredTerm::Path(atoms) => {
             for atom in atoms {
-                collect_pred_atom_variable(&atom.predicate, out);
+                pred_atom_variable(&atom.predicate, visit);
             }
         }
     }
 }
 
-pub(crate) fn collect_term_variables(term: &Term, out: &mut BTreeSet<String>) {
+pub(crate) fn term_variables<'a>(term: &'a Term, visit: &mut impl FnMut(&'a str)) {
     match term {
-        Term::Variable(name) => {
-            out.insert(name.clone());
-        }
-        Term::Match(matcher) => collect_matcher_variables(matcher, out),
-        Term::Proposition(matcher) => collect_proposition_variables(matcher, out),
+        Term::Variable(name) => visit(name),
+        Term::Match(matcher) => matcher_variables(matcher, visit),
+        Term::Proposition(matcher) => proposition_variables(matcher, visit),
         Term::Param(_) | Term::Literal(_) => {}
     }
 }
 
-fn collect_pred_atom_variable(atom: &PredAtom, out: &mut BTreeSet<String>) {
+fn pred_atom_variable<'a>(atom: &'a PredAtom, visit: &mut impl FnMut(&'a str)) {
     if let PredAtom::Variable(name) = atom {
-        out.insert(name.clone());
+        visit(name);
     }
 }
 
-/// Collects every `?handle` a value tree references.
-pub(crate) fn collect_bound_value_handles(value: &BoundValue, out: &mut BTreeSet<String>) {
+/// How a value names an element: by its handle, or to read one of its fields.
+#[derive(Clone, Copy)]
+pub(crate) enum Reference<'a> {
+    Handle(&'a str),
+    Field(&'a DotPathVar),
+}
+
+/// Visits every element a value refers to.
+pub(crate) fn bound_references<'a>(value: &'a BoundValue, visit: &mut impl FnMut(Reference<'a>)) {
     match value {
-        BoundValue::Handle(name) => {
-            out.insert(name.clone());
-        }
+        BoundValue::Handle(name) => visit(Reference::Handle(name)),
+        BoundValue::Variable(path) => visit(Reference::Field(path)),
         BoundValue::Array(items) => {
             for item in items {
-                collect_bound_value_handles(item, out);
+                bound_references(item, visit);
             }
         }
         BoundValue::Object(entries) => {
             for (_, item) in entries {
-                collect_bound_value_handles(item, out);
+                bound_references(item, visit);
             }
         }
-        BoundValue::Value(_) | BoundValue::Param(_) | BoundValue::Variable(_) => {}
+        BoundValue::Value(_) | BoundValue::Param(_) => {}
     }
 }
 
-/// Collects every `?handle` a mutation right-hand side references.
-pub(crate) fn collect_mutation_value_handles(value: &MutationValue, out: &mut BTreeSet<String>) {
+/// Visits every element a mutation right-hand side refers to.
+pub(crate) fn mutation_references<'a>(
+    value: &'a MutationValue,
+    visit: &mut impl FnMut(Reference<'a>),
+) {
     match value {
-        MutationValue::Handle(name) => {
-            out.insert(name.clone());
-        }
+        MutationValue::Handle(name) => visit(Reference::Handle(name)),
+        MutationValue::Variable(path) => visit(Reference::Field(path)),
+        MutationValue::Expr(expr) => update_expr_references(expr, visit),
         MutationValue::Array(items) => {
             for item in items {
-                collect_bound_value_handles(item, out);
+                bound_references(item, visit);
             }
         }
         MutationValue::Object(entries) => {
             for (_, item) in entries {
-                collect_bound_value_handles(item, out);
+                bound_references(item, visit);
             }
         }
-        MutationValue::Value(_)
-        | MutationValue::Param(_)
-        | MutationValue::Variable(_)
-        | MutationValue::Expr(_) => {}
+        MutationValue::Value(_) | MutationValue::Param(_) => {}
     }
 }
 
-/// Collects every `?handle` an option block references.
-pub(crate) fn collect_bound_object_handles(object: &BoundObject, out: &mut BTreeSet<String>) {
-    for value in object.values() {
-        collect_bound_value_handles(value, out);
-    }
-}
-
-/// Collects the variables an update expression reads.
-pub(crate) fn collect_update_expr_paths<'a>(expr: &'a UpdateExpr, out: &mut Vec<&'a DotPathVar>) {
+fn update_expr_references<'a>(expr: &'a UpdateExpr, visit: &mut impl FnMut(Reference<'a>)) {
     match expr {
-        UpdateExpr::Variable(path) => out.push(path),
+        UpdateExpr::Variable(path) => visit(Reference::Field(path)),
         UpdateExpr::Function { args, .. } => {
             for arg in args {
-                collect_update_expr_paths(arg, out);
+                update_expr_references(arg, visit);
             }
         }
         UpdateExpr::Number(_) | UpdateExpr::Param(_) => {}
-    }
-}
-
-/// Collects the variables a mutation right-hand side reads.
-pub(crate) fn collect_mutation_value_paths<'a>(
-    value: &'a MutationValue,
-    out: &mut Vec<&'a DotPathVar>,
-) {
-    match value {
-        MutationValue::Variable(path) => out.push(path),
-        MutationValue::Expr(expr) => collect_update_expr_paths(expr, out),
-        MutationValue::Array(items) => {
-            for item in items {
-                collect_bound_value_paths(item, out);
-            }
-        }
-        MutationValue::Object(entries) => {
-            for (_, item) in entries {
-                collect_bound_value_paths(item, out);
-            }
-        }
-        MutationValue::Value(_) | MutationValue::Param(_) | MutationValue::Handle(_) => {}
-    }
-}
-
-fn collect_bound_value_paths<'a>(value: &'a BoundValue, out: &mut Vec<&'a DotPathVar>) {
-    match value {
-        BoundValue::Variable(path) => out.push(path),
-        BoundValue::Array(items) => {
-            for item in items {
-                collect_bound_value_paths(item, out);
-            }
-        }
-        BoundValue::Object(entries) => {
-            for (_, item) in entries {
-                collect_bound_value_paths(item, out);
-            }
-        }
-        BoundValue::Value(_) | BoundValue::Param(_) | BoundValue::Handle(_) => {}
     }
 }
 

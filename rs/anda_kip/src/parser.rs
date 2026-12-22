@@ -139,346 +139,84 @@ pub(crate) fn validate_shape(command: &Command) -> Result<(), KipError> {
     }
 }
 
-/// Holds a transported tree's numbers to the portable profile (§9.3) and
-/// enforces the JSON nesting depth ceiling (128) via a zero-allocation `serde`
-/// walk, avoiding constructing an intermediate `serde_json::Value` DOM tree.
+/// Holds a transported tree's numbers to the portable profile (§9.3) and its
+/// JSON nesting to a ceiling (128), without building a JSON document of it.
+///
+/// The tree is serialized into nowhere; the formatter hears about every number
+/// and bracket on the way.
 pub(crate) fn validate_ast_numbers(command: &Command) -> Result<(), KipError> {
     use serde::Serialize;
-    command
-        .serialize(AstNumberCheck { depth: 0 })
-        .map_err(|err| err.0)
-}
-
-#[derive(Debug)]
-struct AstCheckError(KipError);
-
-impl std::fmt::Display for AstCheckError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+    let mut guard = AstGuard::default();
+    let mut serializer = serde_json::Serializer::with_formatter(std::io::sink(), &mut guard);
+    let serialized = command.serialize(&mut serializer);
+    match guard.fault {
+        Some(fault) => Err(fault),
+        None => serialized
+            .map_err(|err| KipError::invalid_request_envelope(format!("invalid ast: {err}"))),
     }
 }
 
-impl std::error::Error for AstCheckError {}
+/// The deepest JSON a transported tree may nest, which also bounds how deep any
+/// walk over the tree recurses.
+const MAX_AST_JSON_DEPTH: usize = 128;
 
-impl serde::ser::Error for AstCheckError {
-    fn custom<T: std::fmt::Display>(msg: T) -> Self {
-        Self(KipError::invalid_request_envelope(msg.to_string()))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AstNumberCheck {
+#[derive(Default)]
+struct AstGuard {
     depth: usize,
+    fault: Option<KipError>,
 }
 
-impl AstNumberCheck {
-    #[inline]
-    fn check_depth(depth: usize) -> Result<(), AstCheckError> {
-        if depth > 128 {
-            return Err(AstCheckError(KipError::resource_exhausted(
-                "JSON nesting exceeds 128",
+impl AstGuard {
+    /// Ends the walk; the caller reports `fault` rather than the I/O error.
+    fn stop(&mut self, fault: KipError) -> std::io::Result<()> {
+        self.fault = Some(fault);
+        Err(std::io::ErrorKind::InvalidData.into())
+    }
+
+    fn number(&mut self, number: impl Into<Json>) -> std::io::Result<()> {
+        match crate::validate_json(&number.into()) {
+            Ok(()) => Ok(()),
+            Err(fault) => self.stop(fault),
+        }
+    }
+
+    fn open(&mut self) -> std::io::Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_AST_JSON_DEPTH {
+            return self.stop(KipError::resource_exhausted(format!(
+                "JSON nesting exceeds {MAX_AST_JSON_DEPTH}"
             )));
         }
         Ok(())
     }
 
-    #[inline]
-    fn bad_number() -> AstCheckError {
-        AstCheckError(KipError::invalid_request_envelope(
-            "KIP numbers must be finite binary64 with safe integral values",
-        ))
-    }
-
-    #[inline]
-    fn check_f64(value: f64) -> Result<(), AstCheckError> {
-        if value.is_finite()
-            && (value.fract() != 0.0 || value.abs() <= crate::MAX_SAFE_INTEGER as f64)
-        {
-            Ok(())
-        } else {
-            Err(Self::bad_number())
-        }
-    }
-}
-
-impl serde::Serializer for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    type SerializeSeq = Self;
-    type SerializeTuple = Self;
-    type SerializeTupleStruct = Self;
-    type SerializeTupleVariant = Self;
-    type SerializeMap = Self;
-    type SerializeStruct = Self;
-    type SerializeStructVariant = Self;
-
-    fn serialize_bool(self, _: bool) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_i8(self, _: i8) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_i16(self, _: i16) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_i32(self, _: i32) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_i64(self, v: i64) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        if v.unsigned_abs() > crate::MAX_SAFE_INTEGER {
-            Err(Self::bad_number())
-        } else {
-            Ok(())
-        }
-    }
-    fn serialize_i128(self, v: i128) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        if v.unsigned_abs() > crate::MAX_SAFE_INTEGER as u128 {
-            Err(Self::bad_number())
-        } else {
-            Ok(())
-        }
-    }
-    fn serialize_u8(self, _: u8) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_u16(self, _: u16) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_u32(self, _: u32) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_u64(self, v: u64) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        if v > crate::MAX_SAFE_INTEGER {
-            Err(Self::bad_number())
-        } else {
-            Ok(())
-        }
-    }
-    fn serialize_u128(self, v: u128) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        if v > crate::MAX_SAFE_INTEGER as u128 {
-            Err(Self::bad_number())
-        } else {
-            Ok(())
-        }
-    }
-    fn serialize_f32(self, v: f32) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        Self::check_f64(f64::from(v))
-    }
-    fn serialize_f64(self, v: f64) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        Self::check_f64(v)
-    }
-    fn serialize_char(self, _: char) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_str(self, _: &str) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_bytes(self, _: &[u8]) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_none(self) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_some<T: ?Sized + serde::Serialize>(self, value: &T) -> Result<(), Self::Error> {
-        value.serialize(self)
-    }
-    fn serialize_unit(self) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)
-    }
-    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
-        self,
-        _: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        Self::check_depth(self.depth)?;
-        value.serialize(Self {
-            depth: self.depth + 1,
-        })
-    }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Ok(Self {
-            depth: self.depth + 1,
-        })
-    }
-    fn serialize_tuple(self, _: usize) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Ok(Self {
-            depth: self.depth + 1,
-        })
-    }
-    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Ok(Self {
-            depth: self.depth + 1,
-        })
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Self::check_depth(self.depth + 1)?;
-        Ok(Self {
-            depth: self.depth + 2,
-        })
-    }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Ok(Self {
-            depth: self.depth + 1,
-        })
-    }
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Ok(Self {
-            depth: self.depth + 1,
-        })
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> Result<Self, Self::Error> {
-        Self::check_depth(self.depth)?;
-        Self::check_depth(self.depth + 1)?;
-        Ok(Self {
-            depth: self.depth + 2,
-        })
-    }
-}
-
-impl serde::ser::SerializeSeq for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_element<T: ?Sized + serde::Serialize>(
-        &mut self,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
-    }
-    fn end(self) -> Result<(), Self::Error> {
+    fn close(&mut self) -> std::io::Result<()> {
+        self.depth -= 1;
         Ok(())
     }
 }
 
-impl serde::ser::SerializeTuple for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_element<T: ?Sized + serde::Serialize>(
-        &mut self,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
+impl serde_json::ser::Formatter for &mut AstGuard {
+    fn write_i64<W: ?Sized + std::io::Write>(&mut self, _: &mut W, n: i64) -> std::io::Result<()> {
+        self.number(n)
     }
-    fn end(self) -> Result<(), Self::Error> {
-        Ok(())
+    fn write_u64<W: ?Sized + std::io::Write>(&mut self, _: &mut W, n: u64) -> std::io::Result<()> {
+        self.number(n)
     }
-}
-
-impl serde::ser::SerializeTupleStruct for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_field<T: ?Sized + serde::Serialize>(
-        &mut self,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
+    fn write_f64<W: ?Sized + std::io::Write>(&mut self, _: &mut W, n: f64) -> std::io::Result<()> {
+        self.number(n)
     }
-    fn end(self) -> Result<(), Self::Error> {
-        Ok(())
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        self.open()
     }
-}
-
-impl serde::ser::SerializeTupleVariant for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_field<T: ?Sized + serde::Serialize>(
-        &mut self,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
+    fn end_array<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        self.close()
     }
-    fn end(self) -> Result<(), Self::Error> {
-        Ok(())
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        self.open()
     }
-}
-
-impl serde::ser::SerializeMap for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
-        key.serialize(*self)
-    }
-    fn serialize_value<T: ?Sized + serde::Serialize>(
-        &mut self,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
-    }
-    fn end(self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeStruct for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_field<T: ?Sized + serde::Serialize>(
-        &mut self,
-        _: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
-    }
-    fn end(self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-}
-
-impl serde::ser::SerializeStructVariant for AstNumberCheck {
-    type Ok = ();
-    type Error = AstCheckError;
-    fn serialize_field<T: ?Sized + serde::Serialize>(
-        &mut self,
-        _: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        value.serialize(*self)
-    }
-    fn end(self) -> Result<(), Self::Error> {
-        Ok(())
+    fn end_object<W: ?Sized + std::io::Write>(&mut self, _: &mut W) -> std::io::Result<()> {
+        self.close()
     }
 }
 
@@ -1011,7 +749,7 @@ mod tests {
         for (open, core, close, wrappers) in [
             ("{a: ", "1", "}", 1),
             ("{a: [", "1", "]}", 1),
-            ("(:s, \"p\", ", ":o", ")", 24),
+            ("(:s, \"p\", ", ":o", ")", 1),
         ] {
             let brackets = open.matches(['{', '[', '(']).count();
             let value = nest(open, core, close, (max - wrappers - 1) / brackets);
@@ -1047,6 +785,41 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// A transported tree has no text to measure: its JSON nesting is what
+    /// bounds every walk over it.
+    #[test]
+    fn a_transported_tree_is_bounded_by_its_json_nesting() {
+        use crate::ast::{FilterExpression, WhereClause};
+        let nested = |levels: usize| {
+            let mut query = parse_kql("FIND(?x) WHERE { FILTER(?x.a == 1) }").unwrap();
+            let Some(WhereClause::Filter { expression }) = query.where_clauses.pop() else {
+                panic!("expected FILTER");
+            };
+            let expression = (0..levels).fold(expression, |inner, _| {
+                FilterExpression::Not(Box::new(inner))
+            });
+            query.where_clauses.push(WhereClause::Filter { expression });
+            Command::Kql(query)
+        };
+        validate_ast_numbers(&nested(100)).unwrap();
+        assert_eq!(
+            validate_ast_numbers(&nested(200)).unwrap_err().code,
+            crate::error::KipErrorCode::ResourceExhausted
+        );
+    }
+
+    /// Size is bounded by the text itself, not by a second count of its parts.
+    #[test]
+    fn a_long_list_is_an_ordinary_literal() {
+        let ids = vec!["1"; 70_000].join(",");
+        for command in [
+            format!("FIND(?x) WHERE {{ ?x {{a: [{ids}]}} }}"),
+            format!("FIND(?x) WHERE {{ FILTER(IN(?x.a, [{ids}])) }}"),
+        ] {
+            assert!(parse_kip(&command).is_ok());
+        }
     }
 
     #[test]
