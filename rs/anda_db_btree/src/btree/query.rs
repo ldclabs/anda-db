@@ -809,8 +809,9 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                 walk(entries, descending, |entry| visit(&entry))
             }
             query => {
+                let spans = compile(&query);
                 let btree = self.btree.read();
-                let entries = compile(&query)
+                let entries = spans
                     .into_iter()
                     .flat_map(|span| btree.range::<FV, _>(span));
                 walk(entries, descending, |entry| visit(entry))

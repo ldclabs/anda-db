@@ -30,8 +30,9 @@ a different PK for an occupied FV returns `BTreeError::AlreadyExists`.
   unknown, in one pass over the index. Pass all ids in one call.
 
 `insert_array` inserts all values or, on a uniqueness conflict or a value that
-cannot be serialized, none. Batch update inserts before removing; an insertion
-error leaves old associations in place.
+cannot be serialized, none. `batch_update` holds the writer lock across both
+insertion and removal. An insertion error leaves old associations in place.
+Concurrent queries can observe intermediate results.
 
 IDs are unique and always in ascending order, in memory and on disk.
 Membership is a binary search. Postings written by earlier releases in arrival

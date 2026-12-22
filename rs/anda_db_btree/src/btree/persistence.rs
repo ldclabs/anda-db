@@ -63,19 +63,17 @@ impl<PK: BTreeKey, FV: BTreeKey> BucketLoad<'_, PK, FV> {
                 // Legacy layouts only: this bucket has a newer copy of a key
                 // that an earlier one lists too, or a tombstone for it.
                 if let Some(previous) = index.postings.remove(&entry) {
-                    writer.detach(&previous, entry_size(&previous));
+                    // Recount repaired buckets once in finish().
+                    writer.detach(&previous, 0);
                 }
                 if empty {
                     // Rewrite the bucket without the tombstone.
-                    bucket.shrink(entry_size(&entry));
+                    bucket.mark_dirty();
                     continue;
                 }
                 index.postings.insert(entry.clone());
             }
             bucket.entries.insert(entry);
-        }
-        if bucket.entries.is_empty() {
-            bucket.size = 0;
         }
         writer.buckets.insert(id, bucket);
         Ok(())
@@ -85,6 +83,13 @@ impl<PK: BTreeKey, FV: BTreeKey> BucketLoad<'_, PK, FV> {
     fn finish(mut self) -> Vec<BucketObject> {
         let index = &mut *self.index;
         if self.missing.is_empty() {
+            // The on-disk length uses variable-width bucket ids. Subtracting
+            // fixed-width packing estimates can erase the size of live keys.
+            for bucket in index.writer.get_mut().buckets.values_mut() {
+                if bucket.dirty || bucket.entries.is_empty() {
+                    bucket.size = bucket.entries.iter().map(|entry| entry_size(entry)).sum();
+                }
+            }
             index.load_state = LoadState::Ready;
         }
         if index.legacy_format {

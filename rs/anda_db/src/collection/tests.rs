@@ -5142,6 +5142,33 @@ async fn oversized_legacy_history_can_reindex_and_update_status_but_not_be_newly
 }
 
 #[tokio::test]
+async fn sparse_id_pages_probe_only_the_requested_ids() -> Result<(), DBError> {
+    let db = setup_test_db().await?;
+    let c = create_test_collection(&db, async |c| c.create_btree_index_nx(&["age"]).await).await?;
+    for id in 1..=64 {
+        let age = if id == 2 { 40 } else { 30 };
+        c.add_from(&create_test_doc(0, "same", age, vec![])).await?;
+    }
+    c.remove(3).await?;
+    let filter = Filter::And(vec![
+        Box::new(Filter::Field(("age".into(), RangeQuery::Eq(Fv::U64(30))))),
+        Box::new(Filter::Field((
+            "_id".into(),
+            RangeQuery::Include(vec![64, 3, 1, 2, 1, 60].into_iter().map(Fv::U64).collect()),
+        ))),
+    ]);
+    let (page, stats) = c.query_ids_with_stats(filter.clone(), Some(2)).await?;
+    assert_eq!(page, [1, 60]);
+    assert!(
+        stats.posting_ids + stats.membership_probes <= 5,
+        "{stats:?}"
+    );
+    assert_eq!(c.query_last_ids(filter, Some(2)).await?, [60, 64]);
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn nested_multi_index_pages_remain_ordered_after_deletion() -> Result<(), DBError> {
     let db = setup_test_db().await?;
     let c = create_test_collection(&db, async |c| {

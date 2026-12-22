@@ -3127,10 +3127,9 @@ async fn test_load_buckets_skips_empty_posting_ghost_key() {
 
     let mut postings = FxHashMap::default();
     postings.insert("alive".to_string(), (0u32, 1u64, vec![1u64].into()));
-    postings.insert(
-        "ghost".to_string(),
-        (0u32, 2u64, PostingList::<u64>::default()),
-    );
+    for key in ["ghost", "ghost2", "ghost3", "ghost4"] {
+        postings.insert(key.to_string(), (0u32, 2u64, PostingList::<u64>::default()));
+    }
     let mut bucket_buf = Vec::new();
     cbor2::to_writer(&BucketOwned { postings }, &mut bucket_buf).unwrap();
 
@@ -3148,6 +3147,11 @@ async fn test_load_buckets_skips_empty_posting_ghost_key() {
 
     assert_eq!(loaded.len(), 1, "empty posting must not count as a key");
     assert_eq!(loaded.keys(None, None), vec!["alive".to_string()]);
+    assert_eq!(
+        loaded.with_bucket(0, |bucket| bucket.size),
+        entry_size(&loaded.postings.get("alive").unwrap()),
+        "tombstones must not cancel the size of the surviving posting"
+    );
     assert_eq!(
         loaded.query_with(&"ghost".to_string(), |ids| Some(ids.clone())),
         None

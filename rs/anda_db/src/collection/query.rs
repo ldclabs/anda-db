@@ -978,16 +978,29 @@ impl Collection {
             stats.ordered_snapshot_ids += ids.len();
             let first = ids.partition_point(|id| *id < lo);
             let last = ids.partition_point(|id| *id <= hi);
+            let posting = &ids[first..last];
+            // A short Include can span the entire posting. Both lists are
+            // sorted and unique, so walk the smaller one in page order.
+            let (scan, probe_posting) = match &id_query {
+                RangeQuery::Include(keys) if keys.len() < posting.len() => (keys.as_slice(), true),
+                _ => (posting, false),
+            };
             let live = self.doc_ids.read();
             let mut result = Vec::new();
             let walk: Box<dyn Iterator<Item = &u64>> = if order.is_descending() {
-                Box::new(ids[first..last].iter().rev())
+                Box::new(scan.iter().rev())
             } else {
-                Box::new(ids[first..last].iter())
+                Box::new(scan.iter())
             };
             for &id in walk {
-                stats.posting_ids += 1;
-                if !live.contains(&id) || !matches_id_query(&id_query, id) {
+                let matched = if probe_posting {
+                    stats.membership_probes += 1;
+                    posting.binary_search(&id).is_ok()
+                } else {
+                    stats.posting_ids += 1;
+                    matches_id_query(&id_query, id)
+                };
+                if !matched || !live.contains(&id) {
                     continue;
                 }
                 let mut matches = true;

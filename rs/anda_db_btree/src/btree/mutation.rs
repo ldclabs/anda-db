@@ -191,15 +191,24 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         now_ms: u64,
     ) -> Result<usize, BTreeError> {
         self.ensure_ready()?;
+        self.insert_array_locked(&mut self.writer.lock(), &doc_id, field_values, now_ms)
+    }
+
+    fn insert_array_locked(
+        &self,
+        writer: &mut Writer<PK, FV>,
+        doc_id: &PK,
+        field_values: Vec<FV>,
+        now_ms: u64,
+    ) -> Result<usize, BTreeError> {
         if field_values.is_empty() {
             return Ok(0);
         }
         let limit = self.config.bucket_overload_size;
-        let mut writer = self.writer.lock();
 
         // Phase 1: validate everything before changing anything.
         let id_size =
-            try_cbor_serialized_size(&doc_id).map_err(|err| self.serialization_error(err))?;
+            try_cbor_serialized_size(doc_id).map_err(|err| self.serialization_error(err))?;
         let mut existing = Vec::new();
         let mut new = Vec::new();
         for field_value in field_values {
@@ -207,8 +216,8 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                 new.push(field_value);
                 continue;
             };
-            if !self.config.allow_duplicates && !entry.docs.read().contains(&doc_id) {
-                return Err(self.already_exists(&doc_id, &field_value));
+            if !self.config.allow_duplicates && !entry.docs.read().contains(doc_id) {
+                return Err(self.already_exists(doc_id, &field_value));
             }
             existing.push(entry);
         }
@@ -264,7 +273,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         }
 
         if inserted > 0 {
-            self.record_inserts(&writer, inserted, now_ms);
+            self.record_inserts(writer, inserted, now_ms);
         }
         Ok(inserted)
     }
@@ -287,10 +296,19 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         if self.load_state != LoadState::Ready || field_values.is_empty() {
             return 0;
         }
-        let mut writer = self.writer.lock();
+        self.remove_array_locked(&mut self.writer.lock(), &doc_id, &field_values, now_ms)
+    }
+
+    fn remove_array_locked(
+        &self,
+        writer: &mut Writer<PK, FV>,
+        doc_id: &PK,
+        field_values: &[FV],
+        now_ms: u64,
+    ) -> usize {
         let mut removed = 0;
-        for field_value in &field_values {
-            let Some((entry, size, gone)) = self.take_id(&doc_id, field_value) else {
+        for field_value in field_values {
+            let Some((entry, size, gone)) = self.take_id(doc_id, field_value) else {
                 continue;
             };
             removed += 1;
@@ -387,17 +405,11 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         // 需要删除的值 = 旧集合 - 新集合
         let to_remove: Vec<_> = old_set.difference(&new_set).cloned().collect();
 
-        let inserted = if !to_insert.is_empty() {
-            self.insert_array(doc_id.clone(), to_insert, now_ms)?
-        } else {
-            0
-        };
-
-        let removed = if !to_remove.is_empty() {
-            self.remove_array(doc_id, to_remove, now_ms)
-        } else {
-            0
-        };
+        // Insert first so validation errors preserve the old keys. Keep other
+        // writers, including purge_ids, out until the old keys are gone.
+        let mut writer = self.writer.lock();
+        let inserted = self.insert_array_locked(&mut writer, &doc_id, to_insert, now_ms)?;
+        let removed = self.remove_array_locked(&mut writer, &doc_id, &to_remove, now_ms);
 
         Ok((removed, inserted))
     }

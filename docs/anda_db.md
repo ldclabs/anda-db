@@ -147,10 +147,10 @@ writing data. Changed documents are encoded and size-checked before their
 intent or indexes are modified. A `PayloadTooLarge` rejection at this stage
 leaves the collection active.
 
-Bounded conjunctions of one indexed equality and ID predicates scan the matching
-posting once, retaining only the requested page. This bounds additional result
-memory by the page size even for a common owner/status key. Posting scans still
-visit all candidate IDs; general intersections keep their existing strategy.
+For a bounded AND of indexed equalities and ID predicates, the planner seeks
+into the shortest matching posting using the ID bounds. When the ID filter is
+an `Include` list shorter than that slice, the planner walks the list and
+binary-searches the posting. Both directions stop when the page is full.
 
 ### Schema
 
@@ -819,10 +819,9 @@ AndaDB is best understood as a schema-aware, embeddable, multi-index document st
 For agent builders, that combination is the core value proposition: one collection model, one persistence layer, and multiple retrieval paths that can be fused into a single memory access pattern.
 
 
-Equality postings now provide mutation-invalidated ordered snapshots and small-set
-membership probes. AND can page through multiple equality predicates and an
-ID cursor without materializing the full intersection. The first ordered read
-still prepares that posting; later reads reuse it. `query_ids_with_stats`
+Equality postings keep IDs in ascending order. Readers share an immutable
+snapshot for postings longer than 32 IDs. A writer copies the posting only
+when a reader still holds the snapshot. `query_ids_with_stats`
 reports posting visits, membership probes, snapshot cardinality and intermediate
 IDs. Broad owned-handle scans can use the bounded query worker pool. Custom
 B-tree hooks that read additional columns must override
