@@ -36,8 +36,8 @@ fn path(object: HnswObject) -> ObjectPath {
 }
 
 /// Flushes the index and returns whether there was something to write.
-/// `version` is the one of the stored metadata: replacing it conditionally
-/// keeps a second writer from overwriting this one.
+/// `version` protects the metadata write. Segment uploads happen first,
+/// so the caller must ensure there is only one writer.
 async fn save(
     index: &HnswIndex,
     store: &dyn ObjectStore,

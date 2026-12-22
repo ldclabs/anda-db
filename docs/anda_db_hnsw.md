@@ -82,17 +82,12 @@ register: NEON on AArch64, AVX2 with FMA on x86-64 when the CPU has it, and
 
 ## Exact scan and graph
 
-A vector is either linked into the graph or waits in a list of unlinked
-vectors. A search scans the unlinked vectors and walks the graph, so it always
-sees every vector.
-
-- Up to `graph_threshold` vectors there is no graph. Inserting costs under a
-  microsecond, and a scan of 10,000 vectors with 384 dimensions about 0.3 ms on
-  an Apple M1 Pro. Results are exact.
-- Above the threshold, each insertion links two of the waiting vectors. The
-  graph therefore takes over gradually, without a pause to build it, and no
-  vector waits once it has caught up.
-- When half of the threshold or fewer vectors are left, the graph is dropped.
+- Up to `graph_threshold` live vectors, searches scan every vector. Scanning
+  10,000 vectors with 384 dimensions takes about 0.3 ms on an Apple M1 Pro.
+- Above the threshold, each insertion links up to two waiting vectors.
+  Searches combine a scan of the waiting vectors with a walk of the graph.
+- When deletions bring the count back to the threshold, exact scans resume
+  immediately. The next sweep at or below half the threshold drops the graph.
 
 Removing a linked vector only marks it as dead. Searches still walk through it
 and leave it out of their results. When dead nodes exceed a sixteenth of the
@@ -118,9 +113,10 @@ Writers take turns. A writer plans the links of a new vector while searches
 continue, and holds the lock that excludes them only to store the result.
 Searches run in parallel.
 
-A flush must not run next to a write or another flush; `flush_with` then fails
-without committing, and the changes stay pending. A `Collection` of AndaDB
-already guarantees that.
+The caller must exclude writes for the entire flush, including the metadata
+callback. `flush_with` rejects overlapping flushes and checks for writes
+before calling the metadata callback. AndaDB's `Collection` serializes these
+operations.
 
 ## Persistence
 
@@ -162,24 +158,26 @@ commit:
 A flush writes the segments that changed, then the metadata. New vectors share a
 segment, while each changed or removed old vector can rewrite one of its own, of
 256 KiB at most plus the ids. An interrupted
-flush leaves the previous commit as it was, and at most some objects that
-nothing refers to. The same index can repeat a failed flush.
+flush before the metadata write leaves the previous commit intact and can
+be retried. If the outcome of the metadata write is unknown, reload the index.
 `outcome.saved` tells whether there was anything to write.
 
-Links can be computed from the vectors, so they are not written every time: a
-flush stores all of them once more than a sixteenth of the linked nodes, and at
-least 256, have changed. After loading, vectors that are newer than the stored
-links count as unlinked: they are scanned, and linked by later insertions. No
-search is worse for it, and loading never builds a graph.
+After the first link snapshot, a flush rewrites it when changes exceed both
+256 and a sixteenth of the linked nodes. Vectors already waiting when the
+snapshot was taken do not count as changes on reload. Later insertions link
+the waiting vectors. After a batch of deletions, loading also puts nodes cut
+off from the entry on the base layer back on the waiting list.
 
 `HnswIndex::load_all(metadata, concurrency, f)` reads the objects through `f`.
-Missing or invalid vectors are an error. Missing or invalid links only cause a
-warning, and are computed again over time.
+Missing or invalid vector segments and inconsistent vector counts are errors.
+If a link snapshot is missing or unreadable, searches fall back to scanning.
+The next flush clears the stale reference even without further insertions.
 
-The caller must be the only writer. Replacing the metadata conditionally, as
-AndaDB does, turns a second writer into an error. The
-[demo](../rs/anda_db_hnsw/examples/hnsw_demo.rs) shows this with
-`object_store`.
+The caller must be the only writer. Conditional metadata writes detect a
+conflict only after the segment uploads. Two writers could overwrite each
+other's segments if they use the same generation. The
+[demo](../rs/anda_db_hnsw/examples/hnsw_demo.rs) shows a single writer using
+conditional metadata writes with `object_store`.
 
 ### Indexes of older releases
 
@@ -189,8 +187,9 @@ links are ignored. Above `graph_threshold`, searches scan all vectors at first,
 and later insertions build the graph. The first flush replaces all old objects and reports them as
 obsolete. Older releases cannot read the result.
 
-Vectors beyond the range above are skipped with a warning, and so are ids
-without an object, which older releases tolerated.
+Conversion skips missing objects and warns about skipped finite vectors above
+the norm limit. An id mismatch, wrong dimension or non-finite component fails
+the load.
 
 ## Testing and benchmarks
 

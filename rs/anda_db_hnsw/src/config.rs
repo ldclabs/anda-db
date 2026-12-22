@@ -33,10 +33,9 @@ pub struct HnswConfig {
     /// Neighbor selection strategy. Default [`SelectNeighborsStrategy::Heuristic`].
     pub select_neighbors_strategy: SelectNeighborsStrategy,
 
-    /// Number of vectors up to which there is no graph and a search compares
-    /// the query with every vector. That is exact, makes inserts far cheaper,
-    /// and is not slower than the graph at this size. `0` always uses the
-    /// graph. Default `10_000`.
+    /// Maximum number of live vectors for an exact scan, including after
+    /// deletions. Above it, insertions start building a graph. Set to `0`
+    /// to use the graph from the first insertion. Default `10_000`.
     #[serde(default = "default_graph_threshold")]
     pub graph_threshold: usize,
 }

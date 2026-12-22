@@ -268,6 +268,46 @@ fn results_are_exact_distances_in_ascending_order() {
     }
 }
 
+#[test]
+fn equal_distances_are_ordered_by_id_before_truncation() {
+    for threshold in [0, 10] {
+        let index = index_with(config(threshold));
+        // The squared distances differ by one ULP, but both distances round to 1.
+        index.insert_f32(9, vec![1.0, 0.0], 1).unwrap();
+        index.insert_f32(3, vec![1.0, 0.00035], 1).unwrap();
+        index.insert_f32(1, vec![1.0, 0.0], 1).unwrap();
+        let query = [0.0, 0.0];
+        let expected = [(1, 1.0), (3, 1.0)];
+        assert_eq!(index.search_f32(&query, 1).unwrap(), expected[..1]);
+        assert_eq!(index.search_f32(&query, 2).unwrap(), expected);
+        assert_eq!(
+            index.search_f32_in_ids(&query, 2, &[9, 3, 1]).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn shrinking_to_the_threshold_restores_exact_search() {
+    let index = line(
+        HnswConfig {
+            max_layers: 1,
+            ..config(40)
+        },
+        80,
+    );
+    for id in 20..60 {
+        assert!(index.remove(id, 2));
+    }
+    let mut store = Store::default();
+    store.flush(&index).await;
+    let loaded = store.load().await.unwrap();
+    for index in [&index, &loaded] {
+        assert_eq!(index.len(), 40);
+        assert_eq!(index.search_f32(&[79.0, 0.0], 1).unwrap(), [(79, 0.0)]);
+    }
+}
+
 /// The graph appears above the threshold, takes over step by step, and goes
 /// again when few vectors are left.
 #[test]
@@ -478,6 +518,12 @@ async fn flush_writes_only_what_changed() {
         assert_eq!(loaded.search(&vector, 1).unwrap()[0].1, 0.0);
     }
 
+    // Vectors already waiting when the links were saved are not new changes.
+    let mut restarted = store.clone();
+    loaded.insert_f32(5001, vector(1), 1).unwrap();
+    restarted.flush(&loaded).await;
+    assert_eq!(restarted.links(), links);
+
     // The links are stored again once enough of them changed.
     for id in 6000..6300 {
         index.insert_f32(id, vector(id), 1).unwrap();
@@ -568,6 +614,14 @@ async fn unreadable_links_are_built_again() {
         assert_eq!(loaded.state.read().graph.linked(), 0);
         let hits = loaded.search_f32(&[30.2, 0.0], 3).unwrap();
         assert_eq!(ids(&hits), [30, 31, 29]);
+        // Even without another insert a flush should retire the discarded snapshot.
+        assert!(loaded.has_pending_flush());
+        let mut repaired = store.clone();
+        let without_inserts = repaired.load().await.unwrap();
+        assert!(repaired.flush(&without_inserts).await.saved);
+        assert!(repaired.links().is_empty());
+        assert!(!repaired.load().await.unwrap().has_pending_flush());
+
         for id in 60..130 {
             loaded.insert_f32(id, vec![id as f32, 0.0], 1).unwrap();
         }
@@ -581,6 +635,30 @@ async fn unreadable_links_are_built_again() {
         let reloaded = store.load().await.unwrap();
         assert_eq!(reloaded.state.read().graph.linked(), 130);
     }
+}
+
+#[tokio::test]
+async fn stale_links_do_not_hide_survivors_after_reload() {
+    let index = line(
+        HnswConfig {
+            max_layers: 1,
+            ..config(0)
+        },
+        40,
+    );
+    let mut store = Store::default();
+    store.flush(&index).await;
+    for id in 1..39 {
+        assert!(index.remove(id, 2));
+    }
+    let query = [39.0, 0.0];
+    assert_eq!(index.search_f32(&query, 1).unwrap(), [(39, 0.0)]);
+    store.flush(&index).await;
+    let loaded = store.load().await.unwrap();
+    assert_eq!(loaded.search_f32(&query, 1).unwrap(), [(39, 0.0)]);
+    loaded.insert_f32(40, vec![40.0, 0.0], 3).unwrap();
+    check(&loaded);
+    assert_eq!(loaded.state.read().graph.linked(), 3);
 }
 
 #[tokio::test]
@@ -624,6 +702,16 @@ async fn invalid_vectors_objects_are_errors() {
     metadata.metadata.truncate(10);
     assert!(metadata.load().await.is_err());
 
+    // A segment from an earlier flush can be well-formed but lack a vector.
+    let mut stale = store.clone();
+    index.insert_f32(20, vec![20.0, 0.0], 1).unwrap();
+    stale.flush(&index).await;
+    let latest = *stale.objects.keys().find(is_vectors).unwrap();
+    stale
+        .objects
+        .insert(latest, store.objects[&vectors].clone());
+    assert!(stale.load().await.is_err());
+
     let Value::Map(columns) = cbor2::from_slice(&store.objects[&vectors]).unwrap() else {
         panic!("an object with vectors is a map");
     };
@@ -635,6 +723,7 @@ async fn invalid_vectors_objects_are_errors() {
         ("ids", Value::Array(vec![int(1); 20])),
         ("ids", Value::Array(vec![])),
         ("stamps", Value::Array(vec![int(0); 20])),
+        ("stamps", Value::Array(vec![int(index.stats().version); 20])),
         ("vectors", Value::Bytes(vec![0; 79])),
         ("vectors", Value::Bytes(vec![0; 78])),
         ("vectors", Value::Bytes(vec![0xff; 80])),
@@ -746,6 +835,16 @@ async fn indexes_of_older_releases_are_converted() {
     assert!(skipped.is_empty());
     let odd = Value::Bytes(vec![0; 3]);
     assert!(legacy_store(&[(1, odd)], &[]).load().await.is_err());
+    let short = Value::Bytes(vec![0; 2]);
+    assert!(legacy_store(&[(1, short)], &[]).load().await.is_err());
+    let nonfinite = Value::Bytes(vec![0xff; 4]);
+    assert!(legacy_store(&[(1, nonfinite)], &[]).load().await.is_err());
+    let mut swapped = legacy_store(&vectors, &[]);
+    let other = swapped.objects[&HnswObject::LegacyNode { id: 2 }].clone();
+    swapped
+        .objects
+        .insert(HnswObject::LegacyNode { id: 1 }, other);
+    assert!(swapped.load().await.is_err());
     store.objects.clear();
     let mut without_ids = legacy_store(&[], &[]);
     without_ids.objects.clear();

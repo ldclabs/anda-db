@@ -243,6 +243,8 @@ impl Graph {
         let mut linked = vec![false; self.used() as usize];
         for slot in &live {
             linked[*slot as usize] = self.node(*slot).stamp <= version;
+            // Vectors already waiting at snapshot time have not changed.
+            self.changes += usize::from(!linked[*slot as usize]);
         }
         let stored = nodes.len();
         let mut nodes: Vec<_> = nodes
@@ -253,6 +255,8 @@ impl Graph {
             })
             .collect();
         nodes.sort_unstable_by_key(|(slot, _)| *slot);
+        let dropped = stored - nodes.len();
+        self.changes += dropped;
         linked.fill(false);
         for (slot, layers) in &nodes {
             linked[*slot as usize] = true;
@@ -285,9 +289,43 @@ impl Graph {
         self.unlinked = live;
         self.unlinked.retain(|slot| !linked[*slot as usize]);
         self.entry = self.find_entry();
-        // Unlinked vectors and dropped stored nodes both mean the stored links
-        // lag behind the live vectors.
-        self.changes = self.unlinked.len() + (stored - nodes.len());
+        // Only a sweep could have repaired links missing from this snapshot.
+        if dropped * SWEEP_FRACTION > self.linked()
+            && let Some(entry) = self.entry
+        {
+            self.unlink_unreachable(entry, linked);
+        }
+    }
+
+    /// A stale snapshot lacks the replacement links made by a sweep. Scan
+    /// components cut off from the entry until they can be linked again.
+    fn unlink_unreachable(&mut self, entry: u32, mut unseen: Vec<bool>) {
+        let mut pending = vec![entry];
+        unseen[entry as usize] = false;
+        while let Some(slot) = pending.pop() {
+            for &next in self.links(0, slot) {
+                if std::mem::take(&mut unseen[next as usize]) {
+                    pending.push(next);
+                }
+            }
+        }
+        if !unseen.contains(&true) {
+            return;
+        }
+        for (slot, &missing) in unseen.iter().enumerate() {
+            if missing {
+                self.set_links(0, slot as u32, &[]);
+                self.unlinked.push(slot as u32);
+                self.changes += 1;
+            }
+        }
+        self.unlinked.sort_unstable();
+        for layer in &mut self.upper {
+            layer.retain(|&slot, links| {
+                links.retain(|&next| !unseen[next as usize]);
+                !unseen[slot as usize]
+            });
+        }
     }
 
     /// Any node of the highest layer. The choice is the same on every run.

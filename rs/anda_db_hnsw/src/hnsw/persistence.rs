@@ -125,9 +125,11 @@ struct VectorsObject {
 /// difference to the one before.
 type NodeLinks = (u32, Vec<Vec<u32>>);
 
-/// A node written before 0.15, of which only the vector is used.
+/// A node written before 0.15. Its old graph links are ignored.
 #[derive(Deserialize)]
 struct LegacyNode {
+    #[serde(rename = "i")]
+    id: u64,
     #[serde(rename = "vec", with = "packed")]
     vector: Vec<bf16>,
 }
@@ -232,10 +234,18 @@ impl HnswIndex {
                 if !root.segment_slots.is_power_of_two() || root.segment_slots > 1 << 16 {
                     return Err(index.error("invalid stored segment size"));
                 }
+                if manifest
+                    .segments
+                    .values()
+                    .any(|&generation| generation > state.saved_version)
+                {
+                    return Err(index.error("segment is newer than the committed index"));
+                }
                 index
                     .load_objects(root.segment_slots, manifest, concurrency, f)
                     .await?;
             }
+            None if root.segment_slots != 0 => return Err(index.error("missing segment manifest")),
             None => {
                 index
                     .load_legacy(root.removed_nodes, concurrency, f)
@@ -271,9 +281,13 @@ impl HnswIndex {
             }
             let decoded = match (object, data) {
                 (_, None) => Err("it does not exist".into()),
-                (HnswObject::Vectors { segment, .. }, Some(data)) => {
-                    restore_vectors(&mut graph, segment, &data)
-                }
+                (
+                    HnswObject::Vectors {
+                        segment,
+                        generation,
+                    },
+                    Some(data),
+                ) => restore_vectors(&mut graph, segment, generation, &data),
                 (_, Some(data)) => decode_links(&data).map(|links| nodes.extend(links)),
             };
             match (object, decoded) {
@@ -288,6 +302,9 @@ impl HnswIndex {
             }
         }
         drop(objects);
+        if graph.slots.len() as u64 != self.state.get_mut().stats.num_elements {
+            return Err(self.error("stored vector count differs from the committed index"));
+        }
         if let Some((object, err)) = links_error {
             log::warn!(index = self.name.as_str();
                 "HNSW links cannot be read and will be built again, {object:?}: {err}");
@@ -299,6 +316,8 @@ impl HnswIndex {
         if manifest.links.is_some() && graph.entry.is_none() {
             manifest.links = None;
             state.legacy.extend(present_links);
+            // Publish the repaired manifest even if there are no more writes.
+            state.stats.version += 1;
         }
         state.graph = graph;
         state.manifest = manifest;
@@ -347,12 +366,22 @@ impl HnswIndex {
                     name: self.name.clone(),
                     source: format!("node {id}: {err}").into(),
                 })?;
+            if node.id != id {
+                return Err(self.error(format!("expected node {id}, found {}", node.id)));
+            }
             match self.check_vector(&node.vector) {
                 Ok(scale) => {
                     let graph = &mut self.state.get_mut().graph;
                     graph.insert(Node { id, stamp, scale }, &node.vector);
                 }
-                Err(err) => log::warn!("Skipped a stored HNSW vector, id {id}: {err}"),
+                // Older releases allowed larger finite norms. Wrong dimensions
+                // and non-finite components were never valid.
+                Err(err @ HnswError::Generic { .. })
+                    if node.vector.iter().all(|v| v.is_finite()) =>
+                {
+                    log::warn!("Skipped a stored HNSW vector, id {id}: {err}");
+                }
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -589,7 +618,12 @@ fn vectors_of(graph: &Graph, segment: u32) -> VectorsObject {
     object
 }
 
-fn restore_vectors(graph: &mut Graph, segment: u32, data: &[u8]) -> Result<(), BoxError> {
+fn restore_vectors(
+    graph: &mut Graph,
+    segment: u32,
+    generation: u64,
+    data: &[u8],
+) -> Result<(), BoxError> {
     let object: VectorsObject = cbor2::from_slice(data)?;
     let count = object.offsets.len();
     let slots = graph.segment_slots();
@@ -602,7 +636,10 @@ fn restore_vectors(graph: &mut Graph, segment: u32, data: &[u8]) -> Result<(), B
             .last()
             .is_some_and(|last| *last as usize >= slots)
         || !object.offsets.is_sorted_by(|a, b| a < b)
-        || object.stamps.contains(&0)
+        || object
+            .stamps
+            .iter()
+            .any(|&stamp| stamp == 0 || stamp > generation)
     {
         return Err("inconsistent columns".into());
     }
