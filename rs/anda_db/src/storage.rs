@@ -640,15 +640,25 @@ impl Storage {
     where
         T: DeserializeOwned,
     {
+        self.fetch_with(doc_path, |bytes| from_slice(bytes)).await
+    }
+
+    /// Like [`Storage::fetch`], decoding the plaintext with `decode`.
+    pub(crate) async fn fetch_with<T>(
+        &self,
+        doc_path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, cbor2::de::Error>,
+    ) -> Result<(T, ObjectVersion), DBError> {
         let path = self.full_path(doc_path);
-        // Try to get the document
         let (bytes, version) = self.inner_fetch(&path).await?;
-        let doc: T = from_slice(&bytes).map_err(|err| DBError::Serialization {
+        Ok((self.decoded(decode(&bytes))?, version))
+    }
+
+    fn decoded<T>(&self, result: Result<T, cbor2::de::Error>) -> Result<T, DBError> {
+        result.map_err(|err| DBError::Serialization {
             name: self.inner.base_path.to_string(),
             source: err.into(),
-        })?;
-
-        Ok((doc, version))
+        })
     }
 
     /// Fetches the raw bytes of a document directly from the object store, bypassing the cache.
@@ -786,25 +796,22 @@ impl Storage {
     where
         T: DeserializeOwned,
     {
-        let path = self.full_path(doc_path);
-
-        self.inner_get(&path).await
+        self.get_with(doc_path, |bytes| from_slice(bytes)).await
     }
 
-    /// Internal helper to get a document, handling cache logic.
-    async fn inner_get<T>(&self, path: &Path) -> Result<(T, ObjectVersion), DBError>
-    where
-        T: DeserializeOwned,
-    {
+    /// Like [`Storage::get`], decoding the plaintext with `decode`.
+    pub(crate) async fn get_with<T>(
+        &self,
+        doc_path: &str,
+        decode: impl FnOnce(&[u8]) -> Result<T, cbor2::de::Error>,
+    ) -> Result<(T, ObjectVersion), DBError> {
+        let path = &self.full_path(doc_path);
         if let Some(cache) = &self.inner.cache
             && let Some(arc) = cache.get(path).await
             && std::ptr::eq(arc.owner.as_ptr(), Arc::as_ptr(&self.inner))
             && arc.write_seq == self.inner.cache_write_seq(path)
         {
-            let doc: T = from_slice(&arc.bytes).map_err(|err| DBError::Serialization {
-                name: self.inner.base_path.to_string(),
-                source: err.into(),
-            })?;
+            let doc = self.decoded(decode(&arc.bytes))?;
             self.inner
                 .stats
                 .total_cache_get_count
@@ -814,10 +821,7 @@ impl Storage {
 
         let cache_write_seq = self.inner.cache_write_seq(path);
         let (bytes, version) = self.inner_fetch(path).await?;
-        let doc: T = from_slice(&bytes).map_err(|err| DBError::Serialization {
-            name: self.inner.base_path.to_string(),
-            source: err.into(),
-        })?;
+        let doc = self.decoded(decode(&bytes))?;
 
         if let Some(cache) = &self.inner.cache
             && bytes.len() <= self.inner.metadata.config.max_small_object_size
@@ -1348,7 +1352,7 @@ impl InnerStorage {
     }
 
     /// Records a deletion that just became visible: bumps the generation
-    /// before evicting, so a concurrent `inner_get` that fetched the
+    /// before evicting, so a concurrent `get_with` that fetched the
     /// pre-delete bytes cannot re-populate the cache afterwards.
     async fn published_delete(&self, path: &Path) {
         self.bump_cache_write_seq(path);
@@ -1419,7 +1423,7 @@ impl InnerStorage {
     ///
     /// Every write path must call this. The generation bump is what makes the
     /// cache coherent (a cached entry whose `write_seq` no longer matches is
-    /// not served, and `inner_get` refuses to insert an entry across a
+    /// not served, and `get_with` refuses to insert an entry across a
     /// concurrent bump); the eviction only reclaims memory earlier.
     async fn published_write(&self, path: &Path, bytes: u64) {
         self.bump_cache_write_seq(path);

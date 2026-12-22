@@ -676,3 +676,90 @@ fn json_integers_read_into_float_fields() {
     // A typed integer field keeps its CBOR major type.
     assert!(Fv::U64(1).deserialized::<f64>().is_err());
 }
+
+/// Reading vectors by their declared type must not change what a stored
+/// document means, nor how a damaged one is reported.
+#[test]
+fn from_stored_agrees_with_schema_less_decoding() {
+    let mut builder = Schema::builder();
+    for (name, ft) in [
+        ("embedding", Ft::Vector),
+        ("optional", Ft::Option(Box::new(Ft::Vector))),
+        ("note", Ft::Option(Box::new(Ft::Text))),
+    ] {
+        builder
+            .add_field(Fe::new(name.into(), ft).unwrap())
+            .unwrap();
+    }
+    let schema = Arc::new(builder.build().unwrap());
+    let idx = |name: &str| Cbor::from(schema.get_field(name).unwrap().idx() as u64);
+    let read = |doc: Result<DocumentOwned, cbor2::de::Error>| match doc {
+        Ok(doc) => format!("{:?}", Document::try_from_doc(schema.clone(), doc)),
+        Err(err) => format!("undecodable: {err:?}"),
+    };
+    let check = |bytes: &[u8]| {
+        let expected = read(cbor2::from_slice(bytes));
+        assert_eq!(read(DocumentOwned::from_stored(&schema, bytes)), expected);
+        expected
+    };
+    let bits = |values: &[u64]| Cbor::Array(values.iter().map(|v| Cbor::from(*v)).collect());
+
+    let good = bits(&[0, 0x3f80, 0x7fc0, 0xffff]);
+    for optional in [None, Some(Cbor::Null), Some(good.clone())] {
+        let mut fields = vec![
+            (idx("_id"), 1.into()),
+            (idx("embedding"), good.clone()),
+            (idx("note"), "text".into()),
+        ];
+        fields.extend(optional.map(|value| (idx("optional"), value)));
+        let doc = Cbor::Map(vec![
+            ("unknown".into(), bits(&[1])),
+            ("f".into(), Cbor::Map(fields)),
+        ]);
+        let bytes = cbor2::to_vec(&doc).unwrap();
+        let expected = check(&bytes);
+        assert!(expected.starts_with("Ok("), "{expected}");
+        let doc = DocumentOwned::from_stored(&schema, &bytes).unwrap();
+        let embedding = &doc.fields[&schema.get_field("embedding").unwrap().idx()];
+        assert!(matches!(embedding, Fv::Vector(v) if v.len() == 4));
+        for len in 0..bytes.len() {
+            check(&bytes[..len]);
+        }
+    }
+
+    for bad in [
+        Cbor::Null,
+        bits(&[1, 0x1_0000]),
+        Cbor::Array(vec![1.into(), (-1).into()]),
+        Cbor::Array(vec![1.into(), 1.5.into()]),
+        Cbor::Array(vec![1.into(), Cbor::Null]),
+        Cbor::Array(vec![good.clone()]),
+        Cbor::Bytes(vec![1, 2]),
+        "text".into(),
+        Cbor::Map(vec![(1.into(), 1.into())]),
+        Cbor::Tag(1, Box::new(good.clone())),
+    ] {
+        for name in ["embedding", "optional"] {
+            let mut fields = vec![(idx("_id"), 1.into()), (idx(name), bad.clone())];
+            if name == "optional" {
+                fields.push((idx("embedding"), good.clone()));
+            }
+            let doc = Cbor::Map(vec![("f".into(), Cbor::Map(fields))]);
+            check(&cbor2::to_vec(&doc).unwrap());
+        }
+    }
+
+    let twice = Cbor::Map(vec![
+        (idx("embedding"), good.clone()),
+        (idx("embedding"), good),
+    ]);
+    let fields: (Cbor, Cbor) = ("f".into(), Cbor::Map(vec![]));
+    for doc in [
+        Cbor::Map(vec![("f".into(), twice)]),
+        Cbor::Map(vec![fields.clone(), fields]),
+        Cbor::Map(vec![]),
+        Cbor::Null,
+    ] {
+        assert!(check(&cbor2::to_vec(&doc).unwrap()).starts_with("undecodable"));
+    }
+}

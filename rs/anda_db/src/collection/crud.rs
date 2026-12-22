@@ -299,10 +299,7 @@ impl Collection {
         let _doc_guard = self.doc_lock(id).lock().await;
         self.ensure_mutable()?;
 
-        let (doc, ver) = self
-            .storage
-            .get::<DocumentOwned>(&Self::doc_path(id))
-            .await?;
+        let (doc, ver) = self.load_document(id).await?;
         let mut doc = Document::try_from_doc(self.schema(), doc)?;
 
         let indexed = |name: &str| {
@@ -528,7 +525,7 @@ impl Collection {
         // deleted with the same id sweep instead of value-keyed index cleanup.
         let mut undecodable = false;
         let mut dead = false;
-        let doc = match self.storage.get::<DocumentOwned>(&path).await {
+        let doc = match self.load_document(id).await {
             Ok((doc, _)) => match Document::try_from_doc(self.schema(), doc) {
                 Ok(doc) => Some(doc),
                 Err(err) => {

@@ -24,10 +24,7 @@ impl Collection {
         let schema = self.schema();
         let mut docs = Vec::with_capacity(ids.len());
         let mut stream = futures::stream::iter(ids)
-            .map(|id| {
-                let storage = self.storage.clone();
-                async move { (id, storage.get::<DocumentOwned>(&Self::doc_path(id)).await) }
-            })
+            .map(|id| async move { (id, self.load_document(id).await) })
             .buffered(self.io_concurrency());
         while let Some((id, result)) = stream.next().await {
             match result {
@@ -616,6 +613,16 @@ impl Collection {
         Ok((ids, stats))
     }
 
+    /// Reads a stored document, through the cache. The caller checks it
+    /// against the schema with [`Document::try_from_doc`].
+    pub(super) async fn load_document(
+        &self,
+        id: DocumentId,
+    ) -> Result<(DocumentOwned, ObjectVersion), DBError> {
+        let decode = |bytes: &[u8]| DocumentOwned::from_stored(&self.schema, bytes);
+        self.storage.get_with(&Self::doc_path(id), decode).await
+    }
+
     /// Gets a document by its ID.
     ///
     /// # Arguments
@@ -628,8 +635,7 @@ impl Collection {
         if self.doc_ids.read().contains(&id) {
             self.get_count.fetch_add(1, Ordering::Relaxed);
 
-            let path = Self::doc_path(id);
-            match self.storage.get::<DocumentOwned>(&path).await {
+            match self.load_document(id).await {
                 Ok((doc, _)) => {
                     let doc = Document::try_from_doc(self.schema(), doc)?;
                     return Ok(doc);

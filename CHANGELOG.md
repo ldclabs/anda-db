@@ -2,6 +2,32 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [Unreleased]
+
+No storage-format changes. `anda_db` calls `DocumentOwned::from_stored`, so its
+next release must require the `anda_db_schema` release that adds it.
+
+- `anda_db`, `anda_db_schema`: collection reads decode a field declared as
+  `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
+  a value per component first. Loading a document with a 1536-dimension
+  embedding measured about 5x faster at `opt-level = 3` and 1.6x at `"z"`.
+- `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
+  a typed or `Json` field either stores what they stand for or fails, as the
+  CBOR route does. Some of these writes used to store the marker's internal
+  name as data.
+- `anda_db_schema`: an integer inside a stored `Json` value now deserializes
+  into an `f32` or `f64` target, like an integer in a float field does.
+- `anda_db_schema`: field names and map keys quoted in error messages are
+  truncated like values already were, and out-of-range integers are printed as
+  they are. The wording of several errors changed.
+- `anda_db_derive`: `char` fields and map keys are inferred as `Text`, which is
+  how serde writes them; `#[field_type = "char"]` is accepted as well.
+- `anda_db_schema`, `anda_db_derive`: typed, untyped and `Json` serialization
+  share one implementation, checked against the CBOR route by
+  `tests/serde_equivalence.rs`. Converting `Json`, untyped and small struct or
+  enum values measured up to about 20% slower (at most 2.6 µs per value in the
+  benchmark); typed writes are unchanged and vectors are faster at `"z"`.
+
 ## [anda_db 0.14.6 / anda_db_schema 0.14.4 / anda_object_store 0.14.4 / anda_db_btree 0.14.4 / anda_db_tfs 0.14.4 / anda_db_hnsw 0.14.3] — 2026-12-14
 
 Serialization performance release on `cbor2` 1.3; no storage-format or API

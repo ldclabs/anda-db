@@ -556,6 +556,11 @@ its schema). `DocumentOwned` is the on-disk and over-the-wire shape; its
 serialized form is `{ "f": IndexedFieldValues }` — a single short key
 to keep records compact.
 
+When the schema is at hand, read stored bytes with
+`DocumentOwned::from_stored(&schema, &bytes)`. The result matches generic CBOR
+deserialization, except that a field declared as `Vector` is read straight
+into one, which makes documents with embeddings much cheaper to load.
+
 ### 6.2 Construction
 
 ```rust

@@ -1,9 +1,12 @@
 //! [`Document`] and [`DocumentOwned`] — the runtime and on-disk
 //! representations of an Anda DB document.
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::sync::Arc;
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeOwned},
+};
+use std::{collections::btree_map::Entry, fmt, sync::Arc};
 
-use super::{Fv, IndexedFieldValues, Schema, SchemaError};
+use super::{FieldType, Fv, IndexedFieldValues, Schema, SchemaError, bf16};
 
 /// The unique identifier for a document within a collection.
 ///
@@ -44,6 +47,148 @@ pub struct DocumentOwned {
     /// The `_id` field (`idx == 0`) is required.
     #[serde(rename = "f", deserialize_with = "crate::value_serde::unique_map")]
     pub fields: IndexedFieldValues,
+}
+
+impl DocumentOwned {
+    /// Decodes a stored document whose fields are described by `schema`.
+    ///
+    /// The result is the same as deserializing `DocumentOwned` from the CBOR
+    /// bytes, except that a field declared as a `Vector` holds one instead of
+    /// an array with a value per component, which makes documents with
+    /// embeddings much cheaper to load. Nothing is validated: pass the result
+    /// to [`Document::try_from_doc`].
+    pub fn from_stored(schema: &Schema, bytes: &[u8]) -> Result<Self, cbor2::de::Error> {
+        let is_vector = |ft: &FieldType| matches!(ft, FieldType::Vector);
+        let vectors: Vec<usize> = schema
+            .iter()
+            .filter(|field| match field.r#type() {
+                FieldType::Option(ft) => is_vector(ft),
+                ft => is_vector(ft),
+            })
+            .map(|field| field.idx())
+            .collect();
+        if !vectors.is_empty() {
+            let mut input = cbor2::de::Deserializer::from_slice(bytes);
+            let doc = de::DeserializeSeed::deserialize(StoredDocument(&vectors), &mut input);
+            if doc.is_ok() {
+                return doc;
+            }
+        }
+        // Also the way out for a `Vector` field that holds something else,
+        // which is for the schema validation to report.
+        cbor2::from_slice(bytes)
+    }
+}
+
+/// Reads a [`DocumentOwned`], given the indexes of its `Vector` fields.
+struct StoredDocument<'a>(&'a [usize]);
+
+impl<'de> de::DeserializeSeed<'de> for StoredDocument<'_> {
+    type Value = DocumentOwned;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, input: D) -> Result<DocumentOwned, D::Error> {
+        input.deserialize_map(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for StoredDocument<'_> {
+    type Value = DocumentOwned;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a stored document")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut access: A) -> Result<DocumentOwned, A::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier)]
+        enum Key {
+            #[serde(rename = "f")]
+            Fields,
+            #[serde(other)]
+            Unknown,
+        }
+
+        let mut fields = None;
+        while let Some(key) = access.next_key()? {
+            match key {
+                Key::Fields if fields.is_some() => return Err(de::Error::duplicate_field("f")),
+                Key::Fields => fields = Some(access.next_value_seed(StoredFields(self.0))?),
+                Key::Unknown => {
+                    access.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+        let fields = fields.ok_or_else(|| de::Error::missing_field("f"))?;
+        Ok(DocumentOwned { fields })
+    }
+}
+
+struct StoredFields<'a>(&'a [usize]);
+
+impl<'de> de::DeserializeSeed<'de> for StoredFields<'_> {
+    type Value = IndexedFieldValues;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, input: D) -> Result<Self::Value, D::Error> {
+        input.deserialize_map(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for StoredFields<'_> {
+    type Value = IndexedFieldValues;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map with unique keys")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut fields = IndexedFieldValues::new();
+        while let Some(idx) = access.next_key()? {
+            let Entry::Vacant(entry) = fields.entry(idx) else {
+                return Err(de::Error::custom("duplicate map key"));
+            };
+            entry.insert(if self.0.contains(&idx) {
+                access.next_value_seed(StoredVector)?
+            } else {
+                access.next_value()?
+            });
+        }
+        Ok(fields)
+    }
+}
+
+/// Reads a sequence of bf16 bit patterns, or null.
+struct StoredVector;
+
+impl<'de> de::DeserializeSeed<'de> for StoredVector {
+    type Value = Fv;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, input: D) -> Result<Fv, D::Error> {
+        input.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for StoredVector {
+    type Value = Fv;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a stored vector")
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut access: A) -> Result<Fv, A::Error> {
+        let mut vector = Vec::with_capacity(access.size_hint().unwrap_or(0).min(4096));
+        while let Some(bits) = access.next_element()? {
+            vector.push(bf16::from_bits(bits));
+        }
+        Ok(Fv::Vector(vector))
+    }
+
+    fn visit_unit<E>(self) -> Result<Fv, E> {
+        Ok(Fv::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Fv, E> {
+        Ok(Fv::Null)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

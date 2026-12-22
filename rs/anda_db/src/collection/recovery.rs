@@ -15,7 +15,8 @@ impl Collection {
     {
         futures::stream::iter(ids)
             .map(move |id| async move {
-                let result = self.storage.fetch(&Self::doc_path(id)).await;
+                let decode = |bytes: &[u8]| DocumentOwned::from_stored(&self.schema, bytes);
+                let result = self.storage.fetch_with(&Self::doc_path(id), decode).await;
                 (id, result.map(|(doc, _)| doc))
             })
             .buffered(self.io_concurrency())

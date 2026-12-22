@@ -456,7 +456,7 @@ pub struct DocumentOwned { pub fields: IndexedFieldValues } // 可序列化
 pub type   DocumentId = u64;
 ```
 
-`Document` 是运行时操作接口（可逐字段对照 Schema 进行实时校验）。`DocumentOwned` 是磁盘存储与网络传输形态；其序列化结构为 `{ "f": IndexedFieldValues }` —— 采用单一短键以保持记录极度紧凑。
+`Document` 是运行时操作接口（可逐字段对照 Schema 进行实时校验）。`DocumentOwned` 是磁盘存储与网络传输形态；其序列化结构为 `{ "f": IndexedFieldValues }` —— 采用单一短键以保持记录极度紧凑。从存储字节读取时，若已有 Schema，请使用 `DocumentOwned::from_stored(&schema, &bytes)`：结果与通用 CBOR 反序列化一致，但声明为 `Vector` 的字段会直接读成向量，加载带嵌入向量的文档要快得多。
 
 ### 6.2 构造
 
