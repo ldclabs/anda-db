@@ -712,7 +712,6 @@ mod tests {
                 "`}`",
                 "the end of the input",
             ),
-            ("FIND(?x) WHERE { ?x {a: 01} }", 25, "a JSON number", "01}"),
             (
                 "CREATE CONCEPT ?c { SET ATTRIBUTES { a: 1 b: 2 } }",
                 43,
@@ -987,6 +986,15 @@ mod tests {
         assert_eq!(
             parse_json("9007199254740991").unwrap(),
             Json::from(9_007_199_254_740_991u64)
+        );
+        // Neither is what only looks like a number.
+        for source in ["01", "1.", ".5", "+1", "1e", "-"] {
+            assert!(parse_json(source).is_err(), "{source}");
+        }
+        let message = parse_json("[1, 01]").unwrap_err().message;
+        assert!(
+            message.contains("column 5: expected a JSON number"),
+            "{message}"
         );
         // `-0` has no fraction or exponent, so it is the integer 0.
         assert_eq!(parse_json("-0").unwrap(), Json::from(0));
