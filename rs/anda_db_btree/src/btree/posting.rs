@@ -1,302 +1,110 @@
-//! Posting storage: a compact small-list path, a zero-hash-table sorted path
-//! for monotonic append-only/loaded postings (`len > SMALL_LIMIT`), and a
-//! lazily allocated position map (`FxHashMap<PK, usize>`) for constant-time
-//! membership and swap-removal after out-of-order inserts or non-tail deletes.
-//! Only the ids are persisted.
-use rustc_hash::FxHashMap;
+//! The ids of one key, strictly ascending. That makes membership a binary
+//! search, and lets readers page through a posting without sorting it.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{
-    hash::Hash,
-    ops::Deref,
-    sync::{Arc, OnceLock},
-};
+use std::{ops::Deref, sync::Arc};
 
-const SMALL_LIMIT: usize = 8;
+/// Longer postings are shared with readers instead of being copied for them.
+const SHARED_LEN: usize = 32;
 const MIN_RETAINED_CAPACITY: usize = 32;
 
 #[derive(Clone, Debug)]
-pub(super) struct PostingList<PK> {
-    ids: Vec<PK>,
-    // State machine kept in a single nullable pointer so small postings retain
-    // a compact header:
-    // - `None`: linear scan (`len <= SMALL_LIMIT`, or fallback after a `Hash` panic).
-    // - `Some(Lookup { positions: None, .. })`: `ids` is strictly ascending
-    //   (`ids[0] < ids[1] < ...`), served via binary search with zero hash-table RAM.
-    // - `Some(Lookup { positions: Some(map), .. })`: `map` tracks exact `id -> index`
-    //   for O(1) lookup, push, and swap-removal.
-    positions: Option<Box<Lookup<PK>>>,
-}
-
-// Allocated only for large postings; singleton keys retain the compact header.
-#[derive(Clone, Debug)]
-struct Lookup<PK> {
-    positions: Option<FxHashMap<PK, usize>>,
-    ordered: OnceLock<Arc<[PK]>>,
-}
-
-impl<PK> Lookup<PK> {
-    fn sorted() -> Self {
-        Self {
-            positions: None,
-            ordered: OnceLock::new(),
-        }
-    }
-
-    fn indexed(positions: FxHashMap<PK, usize>) -> Self {
-        Self {
-            positions: Some(positions),
-            ordered: OnceLock::new(),
-        }
-    }
-
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.positions.as_ref().map_or(0, FxHashMap::capacity)
-    }
-}
-
-fn build_position_map<PK: Eq + Hash + Clone>(ids: &[PK]) -> FxHashMap<PK, usize> {
-    let mut map = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
-    for (i, id) in ids.iter().enumerate() {
-        map.insert(id.clone(), i);
-    }
-    map
-}
-
-impl<PK: Ord + Clone> PostingList<PK> {
-    pub(super) fn cached_ordered(&self) -> Option<Arc<[PK]>> {
-        self.positions.as_ref()?.ordered.get().cloned()
-    }
-    pub(super) fn ordered(&self) -> Arc<[PK]> {
-        match &self.positions {
-            Some(lookup) => lookup
-                .ordered
-                .get_or_init(|| {
-                    if lookup.positions.is_none() {
-                        // Invariant: `positions: None` guarantees `ids` is already strictly sorted.
-                        Arc::<[PK]>::from(self.ids.as_slice())
-                    } else {
-                        let mut ids = self.ids.clone();
-                        ids.sort_unstable();
-                        Arc::<[PK]>::from(ids)
-                    }
-                })
-                .clone(),
-            None => {
-                let mut ids = self.ids.clone();
-                ids.sort_unstable();
-                Arc::<[PK]>::from(ids)
-            }
-        }
-    }
+pub(super) enum PostingList<PK> {
+    Short(Vec<PK>),
+    /// Changed in place unless a reader still holds a snapshot of it.
+    Shared(Arc<Vec<PK>>),
 }
 
 impl<PK> Default for PostingList<PK> {
     fn default() -> Self {
-        Self {
-            ids: Vec::new(),
-            positions: None,
-        }
+        Self::Short(Vec::new())
     }
 }
 
 impl<PK> Deref for PostingList<PK> {
     type Target = Vec<PK>;
     fn deref(&self) -> &Self::Target {
-        &self.ids
+        match self {
+            Self::Short(ids) => ids,
+            Self::Shared(ids) => ids,
+        }
     }
 }
 
-impl<PK: Ord + Hash + Clone> PostingList<PK> {
+impl<PK: Ord + Clone> PostingList<PK> {
     pub(super) fn contains(&self, id: &PK) -> bool {
-        match &self.positions {
-            Some(lookup) => match &lookup.positions {
-                Some(positions) => positions.contains_key(id),
-                None => self.ids.binary_search(id).is_ok(),
-            },
-            None => self.ids.contains(id),
+        self.binary_search(id).is_ok()
+    }
+
+    pub(super) fn snapshot(&self) -> Arc<Vec<PK>> {
+        match self {
+            Self::Short(ids) => Arc::new(ids.clone()),
+            Self::Shared(ids) => ids.clone(),
+        }
+    }
+
+    fn ids_mut(&mut self) -> &mut Vec<PK> {
+        match self {
+            Self::Short(ids) => ids,
+            Self::Shared(ids) => Arc::make_mut(ids),
         }
     }
 
     pub(super) fn push(&mut self, id: PK) -> bool {
-        if let Some(lookup) = &mut self.positions {
-            if let Some(positions) = &mut lookup.positions {
-                // One hash lookup on the large-posting append path.
-                let std::collections::hash_map::Entry::Vacant(entry) = positions.entry(id.clone())
-                else {
-                    return false;
-                };
-                let index = self.ids.len();
-                self.ids.push(id);
-                entry.insert(index);
-                lookup.ordered.take();
-                return true;
+        // Document ids usually arrive in ascending order.
+        let index = if self.last().is_none_or(|last| *last < id) {
+            self.len()
+        } else {
+            match self.binary_search(&id) {
+                Ok(_) => return false,
+                Err(index) => index,
             }
-            // Strictly sorted fast path: O(1) append for monotonic ids with zero hashing.
-            if let Some(last) = self.ids.last() {
-                match id.cmp(last) {
-                    std::cmp::Ordering::Greater => {
-                        self.ids.push(id);
-                        lookup.ordered.take();
-                        return true;
-                    }
-                    std::cmp::Ordering::Equal => return false,
-                    std::cmp::Ordering::Less => {}
-                }
-            }
-            if self.ids.binary_search(&id).is_ok() {
-                return false;
-            }
-            // Out-of-order insert on a large posting: materialize the position map.
-            let mut positions =
-                FxHashMap::with_capacity_and_hasher(self.ids.len() + 1, Default::default());
-            for (i, existing) in self.ids.iter().enumerate() {
-                positions.insert(existing.clone(), i);
-            }
-            let index = self.ids.len();
-            positions.insert(id.clone(), index);
-            self.ids.push(id);
-            lookup.positions = Some(positions);
-            lookup.ordered.take();
-            return true;
+        };
+        self.ids_mut().insert(index, id);
+        if let Self::Short(ids) = self
+            && ids.len() > SHARED_LEN
+        {
+            *self = Self::Shared(Arc::new(std::mem::take(ids)));
         }
-        if self.ids.contains(&id) {
-            return false;
-        }
-        if self.ids.len() == SMALL_LIMIT {
-            let strictly_sorted = self.ids.windows(2).all(|w| w[0] < w[1])
-                && self.ids.last().is_none_or(|last| *last < id);
-            if strictly_sorted {
-                self.ids.push(id);
-                self.positions = Some(Box::new(Lookup::sorted()));
-                return true;
-            }
-            let positions = self
-                .ids
-                .iter()
-                .cloned()
-                .chain(std::iter::once(id.clone()))
-                .enumerate()
-                .map(|(i, id)| (id, i))
-                .collect();
-            self.ids.reserve(1);
-            self.positions = Some(Box::new(Lookup::indexed(positions)));
-        }
-        self.ids.push(id);
         true
     }
 
-    pub(super) fn remove(&mut self, id: &PK) -> Option<PK> {
-        let index = match &self.positions {
-            Some(lookup) => match &lookup.positions {
-                Some(positions) => *positions.get(id)?,
-                None => self.ids.binary_search(id).ok()?,
-            },
-            None => self.ids.iter().position(|candidate| candidate == id)?,
+    pub(super) fn remove(&mut self, id: &PK) -> bool {
+        let Ok(index) = self.binary_search(id) else {
+            return false;
         };
-        // Work on the position map out of place. If a user-defined Hash/Eq
-        // implementation panics below, unwinding drops the map and leaves the
-        // still-unchanged id vector as the authoritative linear fallback.
-        if let Some(mut lookup) = self.positions.take() {
-            lookup.ordered.take();
-            if index + 1 == self.ids.len() {
-                if let Some(positions) = &mut lookup.positions {
-                    positions.remove(id);
-                }
-                self.positions = Some(lookup);
-            } else {
-                let mut positions = match lookup.positions.take() {
-                    Some(map) => map,
-                    None => build_position_map(&self.ids),
-                };
-                positions.remove(id);
-                *positions
-                    .get_mut(self.ids.last().expect("nonempty posting"))
-                    .expect("position exists") = index;
-                lookup.positions = Some(positions);
-                self.positions = Some(lookup);
-            }
-        }
-        let removed = self.ids.swap_remove(index);
-        // Hysteresis avoids repeatedly building/dropping the map at the cutoff.
-        if self.ids.len() <= SMALL_LIMIT / 2 {
-            self.positions = None;
-        }
+        let ids = self.ids_mut();
+        ids.remove(index);
         // Reclaim peak allocations after substantial deletion, with slack for
-        // regrowth. Geometric thresholds amortize reallocation/rehashing over
-        // many removals instead of shrinking on every delete.
-        let len = self.ids.len();
-        let threshold = len.max(MIN_RETAINED_CAPACITY).saturating_mul(4);
-        let target = len.max(MIN_RETAINED_CAPACITY).saturating_mul(2);
-        if self.ids.capacity() > threshold {
-            self.ids.shrink_to(target);
+        // regrowth, so that shrinking stays amortized over many removals.
+        let retained = ids.len().max(MIN_RETAINED_CAPACITY);
+        if ids.capacity() > retained.saturating_mul(4) {
+            ids.shrink_to(retained * 2);
         }
-        if let Some(lookup) = &mut self.positions
-            && let Some(positions) = &mut lookup.positions
-            && positions.capacity() > threshold
-        {
-            positions.shrink_to(target);
-        }
-        Some(removed)
-    }
-
-    #[cfg(test)]
-    pub(super) fn swap_remove_if(&mut self, predicate: impl FnMut(&PK) -> bool) -> Option<PK> {
-        let index = self.ids.iter().position(predicate)?;
-        let id = self.ids[index].clone();
-        self.remove(&id)
+        true
     }
 }
 
-impl<PK: Ord + Hash + Clone> From<Vec<PK>> for PostingList<PK> {
+impl<PK: Ord> From<Vec<PK>> for PostingList<PK> {
     fn from(mut ids: Vec<PK>) -> Self {
-        // Retain the input allocation, especially for singleton postings.
-        if ids.len() <= SMALL_LIMIT {
-            let mut unique = 0;
-            for i in 0..ids.len() {
-                if !ids[..unique].contains(&ids[i]) {
-                    ids.swap(unique, i);
-                    unique += 1;
-                }
-            }
-            ids.truncate(unique);
-            Self {
-                ids,
-                positions: None,
-            }
-        } else if ids.windows(2).all(|w| w[0] < w[1]) {
-            // Already strictly ascending (common for monotonic document ids):
-            // skip allocating the FxHashMap completely.
-            Self {
-                ids,
-                positions: Some(Box::new(Lookup::sorted())),
-            }
+        // Older releases stored ids in arrival order.
+        if !ids.is_sorted_by(|a, b| a < b) {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        if ids.len() > SHARED_LEN {
+            Self::Shared(Arc::new(ids))
         } else {
-            let mut positions = FxHashMap::default();
-            let mut next = 0;
-            ids.retain(|id| {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    positions.entry(id.clone())
-                {
-                    entry.insert(next);
-                    next += 1;
-                    true
-                } else {
-                    false
-                }
-            });
-            let positions = (ids.len() > SMALL_LIMIT).then(|| Box::new(Lookup::indexed(positions)));
-            Self { ids, positions }
+            Self::Short(ids)
         }
     }
 }
 
 impl<PK: Serialize> Serialize for PostingList<PK> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.ids.serialize(s)
+        (**self).serialize(s)
     }
 }
-impl<'de, PK: Ord + Hash + Clone + Deserialize<'de>> Deserialize<'de> for PostingList<PK> {
+impl<'de, PK: Ord + Deserialize<'de>> Deserialize<'de> for PostingList<PK> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Vec::<PK>::deserialize(d).map(Self::from)
     }
@@ -305,116 +113,51 @@ impl<'de, PK: Ord + Hash + Clone + Deserialize<'de>> Deserialize<'de> for Postin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        cell::Cell,
-        hash::{Hash, Hasher},
-    };
 
     #[test]
-    fn short_postings_only_pay_for_a_vector_and_optional_pointer() {
-        assert_eq!(
-            std::mem::size_of::<PostingList<u64>>(),
-            std::mem::size_of::<Vec<u64>>() + std::mem::size_of::<usize>(),
-            "an unused position table must not inflate every distinct key"
-        );
+    fn postings_cost_no_more_than_a_vector() {
+        assert_eq!(size_of::<PostingList<u64>>(), size_of::<Vec<u64>>());
     }
 
     #[test]
-    fn monotonic_postings_skip_position_map_until_non_tail_mutation() {
-        let mut posting = PostingList::default();
-        for id in 0..1024u64 {
-            assert!(posting.push(id));
-        }
-        assert_eq!(posting.positions.as_ref().unwrap().capacity(), 0);
-        assert!(posting.contains(&512));
-        assert!(!posting.push(512));
-        // Tail removal keeps sorted mode without building a hash table.
-        assert_eq!(posting.remove(&1023), Some(1023));
-        assert_eq!(posting.positions.as_ref().unwrap().capacity(), 0);
-        // Non-tail removal transitions to indexed swap-remove.
-        assert_eq!(posting.remove(&10), Some(10));
-        assert!(posting.positions.as_ref().unwrap().capacity() > 0);
-        assert!(!posting.contains(&10));
-        assert!(posting.contains(&1022));
-    }
-
-    #[test]
-    fn heavy_deletion_reclaims_capacity_and_preserves_positions_through_regrowth() {
-        let mut posting = PostingList::from((0..100_000u64).collect::<Vec<_>>());
-        assert_eq!(posting.positions.as_ref().unwrap().capacity(), 0);
-        for id in 0..99_995 {
-            assert_eq!(posting.remove(&id), Some(id));
-        }
-        assert_eq!(posting.len(), 5);
-        assert!(
-            posting.ids.capacity() <= 128,
-            "vector retained its peak capacity"
-        );
-        assert!(
-            posting.positions.as_ref().unwrap().capacity() <= 128,
-            "position map retained its peak capacity"
-        );
-        for id in 99_995..100_000 {
-            assert!(posting.contains(&id));
-            assert!(!posting.push(id));
-        }
-        assert_eq!(posting.remove(&99_995), Some(99_995));
-        assert!(posting.positions.is_none());
-
-        for id in 100_000..110_000 {
-            assert!(posting.push(id));
-        }
-        // Remove non-tail ids too: shrinking must preserve swap-remove positions.
-        for id in (99_996..110_000).step_by(2) {
-            assert_eq!(posting.remove(&id), Some(id));
-        }
-        for id in (99_997..110_000).step_by(2) {
-            assert!(posting.contains(&id));
-            assert_eq!(posting.remove(&id), Some(id));
-        }
-        assert!(posting.is_empty());
-        assert!(posting.ids.capacity() <= 128);
-        assert!(posting.positions.is_none());
-    }
-
-    thread_local! {
-        static HASH_PANIC_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    struct Key(u8);
-
-    impl Hash for Key {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            HASH_PANIC_AFTER.with(|countdown| {
-                if let Some(remaining) = countdown.get() {
-                    if remaining == 0 {
-                        countdown.set(None);
-                        panic!("intentional hash panic");
-                    }
-                    countdown.set(Some(remaining - 1));
-                }
-            });
-            self.0.hash(state);
+    fn ids_stay_sorted_and_unique_through_any_order_of_changes() {
+        let mut posting = PostingList::from(vec![9u64, 3, 3, 7]);
+        assert_eq!(*posting, [3, 7, 9]);
+        let mut model = std::collections::BTreeSet::from([3, 7, 9]);
+        let mut state = 1u64;
+        for _ in 0..4_000 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let id = (state >> 33) % 200;
+            if state >> 63 == 0 {
+                assert_eq!(posting.push(id), model.insert(id));
+            } else {
+                assert_eq!(posting.remove(&id), model.remove(&id));
+            }
+            assert_eq!(posting.contains(&id), model.contains(&id));
+            assert!(posting.iter().eq(&model));
         }
     }
 
     #[test]
-    fn hash_panic_during_remove_falls_back_to_the_id_vector() {
-        let mut posting = PostingList::from((0..10).map(Key).collect::<Vec<_>>());
-        HASH_PANIC_AFTER.with(|countdown| countdown.set(Some(2)));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            posting.remove(&Key(3));
-        }));
-        HASH_PANIC_AFTER.with(|countdown| countdown.set(None));
+    fn snapshots_are_shared_until_the_posting_changes() {
+        let mut posting = PostingList::from((0..1_000u64).collect::<Vec<_>>());
+        let before = posting.snapshot();
+        assert!(Arc::ptr_eq(&before, &posting.snapshot()));
+        assert!(posting.remove(&0));
+        assert_eq!((before[0], posting[0]), (0, 1));
+        // Nobody holds the new allocation, so later changes happen in place.
+        let ids = posting.as_ptr();
+        assert!(posting.remove(&1));
+        assert_eq!(posting.as_ptr(), ids);
+    }
 
-        assert!(result.is_err());
-        assert!(posting.positions.is_none());
-        assert_eq!(posting.ids, (0..10).map(Key).collect::<Vec<_>>());
-        assert!(
-            !posting.push(Key(3)),
-            "the existing id must not be duplicated"
-        );
-        assert_eq!(posting.remove(&Key(3)), Some(Key(3)));
+    #[test]
+    fn heavy_deletion_reclaims_capacity() {
+        let mut posting = PostingList::from((0..10_000u64).collect::<Vec<_>>());
+        for id in 0..9_995 {
+            assert!(posting.remove(&id));
+        }
+        assert_eq!(*posting, [9_995, 9_996, 9_997, 9_998, 9_999]);
+        assert!(posting.capacity() <= 128, "retained its peak capacity");
     }
 }

@@ -955,9 +955,8 @@ impl Collection {
                 indexes.push((len, index, value));
             }
             indexes.sort_by_key(|(len, ..)| *len);
-            let (driver_len, driver, value) = indexes[0];
+            let (_, driver, value) = indexes[0];
             stats.index_keys += indexes.len();
-            let has_id_filter = !id_queries.is_empty();
             let mut id_query = if id_queries.is_empty() {
                 RangeQuery::Ge(0)
             } else {
@@ -975,46 +974,7 @@ impl Collection {
             let Some((lo, hi)) = id_envelope(&id_query) else {
                 return Ok(Vec::new());
             };
-            let id_count = match &id_query {
-                RangeQuery::Eq(_) => 1,
-                RangeQuery::Include(ids) => ids.len(),
-                _ => self.doc_ids.read().range_len(lo..=hi),
-            };
-            let cached = driver.cached_ordered_ids(value)?;
-            if cached.is_none() && has_id_filter && id_count <= 4096 && id_count < driver_len {
-                let ids = self.filter_by_id(id_query, None, 0, order);
-                let mut selected = Vec::new();
-                let walk: Box<dyn Iterator<Item = &u64>> = if order.is_descending() {
-                    Box::new(ids.iter().rev())
-                } else {
-                    Box::new(ids.iter())
-                };
-                for &id in walk {
-                    stats.bitmap_ids += 1;
-                    let mut matched = true;
-                    for (_, index, value) in &indexes {
-                        stats.membership_probes += 1;
-                        if !index.contains_id(value, id)? {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if matched {
-                        selected.push(id);
-                    }
-                    if limit > 0 && selected.len() == limit {
-                        break;
-                    }
-                }
-                if order.is_descending() {
-                    selected.reverse();
-                }
-                return Ok(selected);
-            }
-            let ids = match cached {
-                Some(ids) => ids,
-                None => driver.ordered_ids(value)?.unwrap_or_default(),
-            };
+            let ids = driver.ordered_ids(value)?.unwrap_or_default();
             stats.ordered_snapshot_ids += ids.len();
             let first = ids.partition_point(|id| *id < lo);
             let last = ids.partition_point(|id| *id <= hi);

@@ -5170,9 +5170,8 @@ async fn nested_multi_index_pages_remain_ordered_after_deletion() -> Result<(), 
     };
     assert_eq!(c.query_ids(page(), Some(3)).await?, ids[5..8]);
     let (_, stats) = c.query_ids_with_stats(page(), Some(3)).await?;
-    assert_eq!(stats.posting_ids + stats.bitmap_ids, 3);
-    assert_eq!(stats.membership_probes, 6);
-    assert_eq!(stats.ordered_snapshot_ids, 0);
+    assert_eq!(stats.posting_ids, 3);
+    assert_eq!(stats.membership_probes, 3);
     assert_eq!(stats.returned_ids, 3);
     c.remove(ids[5]).await?;
     assert_eq!(c.query_ids(page(), Some(3)).await?, ids[6..9]);

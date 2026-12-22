@@ -3282,7 +3282,7 @@ async fn test_flush_filters_transiently_empty_posting() {
     index.insert(2, "b".to_string(), now_ms()).unwrap();
     {
         let mut posting = index.postings.get_mut(&"a".to_string()).unwrap();
-        posting.docs.swap_remove_if(|id| *id == 1);
+        posting.docs.remove(&1);
     }
 
     let mut written: HashMap<u32, Vec<u8>> = Default::default();

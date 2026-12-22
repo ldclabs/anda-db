@@ -33,12 +33,14 @@ serialization failure mid-insertion, may leave an applied prefix. Its
 bookkeeping is completed before returning the error. Batch update inserts
 before removing; an insertion error leaves old associations in place.
 
-IDs are unique. Appends preserve order, but deletion swaps the last ID into
-the removed position; callers cannot rely on insertion order after a deletion.
-Small postings use a compact vector. Larger ones add an ID-to-position map
-for average constant-time membership and amortized deletion. After substantial
-deletion, both allocations shrink geometrically, retaining room for regrowth;
-the position map is dropped at four remaining IDs. Only IDs are serialized.
+IDs are unique and always in ascending order, in memory and on disk.
+Membership is a binary search. Postings written by earlier releases in arrival
+order are sorted while loading. After substantial deletion the vector shrinks
+geometrically, retaining room for regrowth.
+
+`ordered_ids` returns an immutable snapshot of a posting. One of more than 32
+IDs is shared instead of copied, so opening it is O(1); the next mutation of
+that posting copies it only while a snapshot is still held.
 
 ## Queries and pagination
 
@@ -234,7 +236,7 @@ N = indexed FVs, D = IDs in one posting, B = buckets, K = visited matches.
 | Operation | Main cost, excluding callbacks |
 |---|---|
 | Point lookup | Average O(1) |
-| Posting add/remove by ID | Amortized average O(1); occasional capacity shrinking and bounded scans for tiny vectors |
+| Posting add/remove by ID | O(log D) search; adding the highest ID is amortized O(1), any other change moves the IDs after it (about 0.1 ms in the middle of 1,000,000) |
 | New/last-removed FV | Additional O(log N) ordered-key change; average O(1) bucket membership insertion/removal |
 | Primitive range/prefix page | O(log N + K) |
 | Boolean range | Input-dependent interval algebra, then range scans; no full-index candidate materialization |
@@ -245,8 +247,7 @@ N = indexed FVs, D = IDs in one posting, B = buckets, K = visited matches.
 
 FVs exist in the posting map, ordered set and bucket membership hash set:
 long keys have three owned copies. Bucket membership has no insertion-order
-contract; queries use the global ordered key set. Larger postings have a boxed
-auxiliary PK map, so small postings only reserve one optional pointer for it.
+contract; queries use the global ordered key set.
 Hash-table capacity remains a material memory cost; bucket iteration during
 flush can scan unused capacity after extensive deletions.
 

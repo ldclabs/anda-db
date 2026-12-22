@@ -46,15 +46,14 @@ pub async fn run_query_task<T: Send + 'static>(
 }
 
 /// Work performed by a collection filter. Counts expose plan regressions
-/// without relying on wall-clock timings; cached posting ordering is separate
-/// from visited ids because building a first ordered snapshot can be O(N).
+/// without relying on wall-clock timings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueryStats {
     pub index_keys: usize,
     pub posting_ids: usize,
-    /// Bitmap ids tested by a multi-equality plan driven by an ID range.
-    pub bitmap_ids: usize,
     pub membership_probes: usize,
+    /// Total length of the postings opened as id-ordered snapshots. Opening one
+    /// does not visit its ids.
     pub ordered_snapshot_ids: usize,
     pub peak_intermediate_ids: usize,
     pub returned_ids: usize,

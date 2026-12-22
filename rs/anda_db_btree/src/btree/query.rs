@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 // Boolean predicates over one ordered field are exactly representable as
 // disjoint ranges. Compile the *query* only, never the index's matching keys.
@@ -601,19 +602,13 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             .is_some_and(|posting| posting.docs.contains(id))
     }
 
-    /// An immutable id-ordered snapshot of one posting, cached until mutation.
-    /// The first read sorts the posting; later pages share the allocation.
-    pub fn ordered_ids(&self, field_value: &FV) -> Option<std::sync::Arc<[PK]>> {
+    /// The ids of one posting in ascending order, as an immutable snapshot.
+    /// Long postings are shared rather than copied; the next mutation of such
+    /// a posting copies it only while a snapshot is still held.
+    pub fn ordered_ids(&self, field_value: &FV) -> Option<Arc<Vec<PK>>> {
         self.postings
             .get(field_value)
-            .map(|posting| posting.docs.ordered())
-    }
-
-    /// Borrows an already prepared ordering without building one.
-    pub fn cached_ordered_ids(&self, field_value: &FV) -> Option<std::sync::Arc<[PK]>> {
-        self.postings
-            .get(field_value)
-            .and_then(|posting| posting.docs.cached_ordered())
+            .map(|posting| posting.docs.snapshot())
     }
 
     /// Intersects candidates with a range by probing the smaller side of each

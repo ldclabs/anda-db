@@ -372,9 +372,8 @@ pub struct FlushOutcome {
 ///   id of the bucket it actually read instead.
 /// - `counter`   — update counter of earlier releases; ignored on load and
 ///   written as `0`.
-/// - `doc_ids`   — unique list of primary keys. Appends preserve order,
-///   but removals use swap-remove, so the remaining ids may be reordered
-///   after any deletion. Do not rely on insertion order.
+/// - `doc_ids`   — unique primary keys in ascending order. Earlier releases
+///   wrote them in arrival order; loading sorts those.
 type StoredPosting<PK> = (u32, u64, PostingList<PK>);
 
 /// Configuration parameters for the B-tree index

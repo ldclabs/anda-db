@@ -637,8 +637,9 @@ impl BTree {
         })
     }
 
-    /// Cached immutable id-ordered equality posting, safe to use outside locks.
-    pub fn ordered_ids(&self, value: &Fv) -> Result<Option<Arc<[u64]>>, DBError> {
+    /// Ids of an equality posting in ascending order, as an immutable snapshot
+    /// that is safe to use outside locks.
+    pub fn ordered_ids(&self, value: &Fv) -> Result<Option<Arc<Vec<u64>>>, DBError> {
         with_typed_inner!(self, |btree, Key| {
             let RangeQuery::Eq(key) = RangeQuery::<Key>::try_convert_from(RangeQuery::Eq(
                 value.clone(),
@@ -651,23 +652,6 @@ impl BTree {
                 unreachable!()
             };
             Ok(btree.index.ordered_ids(&key))
-        })
-    }
-
-    /// Reuses an existing posting ordering without sorting on a cold lookup.
-    pub fn cached_ordered_ids(&self, value: &Fv) -> Result<Option<Arc<[u64]>>, DBError> {
-        with_typed_inner!(self, |btree, Key| {
-            let RangeQuery::Eq(key) = RangeQuery::<Key>::try_convert_from(RangeQuery::Eq(
-                value.clone(),
-            ))
-            .map_err(|source| DBError::Index {
-                name: self.name().into(),
-                source,
-            })?
-            else {
-                unreachable!()
-            };
-            Ok(btree.index.cached_ordered_ids(&key))
         })
     }
 

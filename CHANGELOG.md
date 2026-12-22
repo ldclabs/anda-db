@@ -36,6 +36,15 @@ that adds it.
   20,000 keys and 400,000 documents, 14,645 buckets for 2.5 MB are now 4. Run
   `Collection::compact_btree_index` once to repack an index that is already
   fragmented.
+- `anda_db_btree`: ids of a posting are kept in ascending order. After a
+  deletion, every write to a posting used to make the next `ordered_ids` (an
+  `Eq` filter) copy and sort it again: 11 ms for 1,000,000 ids, now O(1). Such
+  postings also take 8 bytes per id instead of 30 to 44. Removing an id costs
+  about 0.1 ms in the middle of 1,000,000. Postings of older releases are sorted
+  while loading. `ordered_ids` returns `Arc<Vec<_>>`; `cached_ordered_ids` is
+  gone from `BTreeIndex` and from `BTree` in `anda_db`, and so is
+  `QueryStats::bitmap_ids`, because opening a posting no longer has a cold path
+  to plan around.
 - `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
   a typed or `Json` field either stores what they stand for or fails, as the
   CBOR route does. Some of these writes used to store the marker's internal

@@ -66,9 +66,6 @@ impl DocumentIds {
     pub(super) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
         self.bitmap.iter()
     }
-    pub(super) fn range_len(&self, range: RangeInclusive<u64>) -> usize {
-        self.range(range).remaining as usize
-    }
     pub(super) fn range(&self, range: RangeInclusive<u64>) -> IdRange<'_> {
         let (lo, hi) = (*range.start(), *range.end());
         if lo > hi {
@@ -229,7 +226,7 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                assert_eq!(ids.range_len(lo..=hi), expected.len());
+                assert_eq!(ids.range(lo..=hi).remaining as usize, expected.len());
                 assert_eq!(ids.range(lo..=hi).collect::<Vec<_>>(), expected);
                 assert_eq!(
                     ids.range(lo..=hi).rev().collect::<Vec<_>>(),

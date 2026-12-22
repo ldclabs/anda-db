@@ -37,7 +37,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                     [only] if only == doc_id => posting_entry_size(&field_value, &*posting),
                     _ => 0,
                 };
-                if posting.docs.remove(doc_id).is_none() {
+                if !posting.docs.remove(doc_id) {
                     return false;
                 }
                 let empty = posting.docs.is_empty();
