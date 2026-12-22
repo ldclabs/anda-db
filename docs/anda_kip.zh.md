@@ -512,6 +512,7 @@ extension 值必须是对象，其中 `critical` 若存在则必须是布尔值�
 
 批处理 helper 将 independent/sequence 中每次事务的回执放在 `results[i].receipt`；
 顶层回执留给 atomic 执行，该 helper 不实现 atomic。恢复未知结果时应读取对应操作的回执。
+已执行的操作若都报告同一个 `context`，响应顶层也会带上它；各操作不一致时省略。
 
 Core 类型保留 Concept 的结构关系、合并引用及 Evidence 的 payload 清除标记。
 生命周期引用数组使用 `Vec<Json>`，兼容 portable `{id}` 对象和已有 native view 的 ID 字符串；

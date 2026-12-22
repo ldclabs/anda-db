@@ -24,7 +24,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::Write;
 
 use crate::ast::{Json, Map};
 use crate::error::{KipError, KipErrorCode};
@@ -336,10 +335,9 @@ fn write_canonical(value: &Json, out: &mut String) {
                 ryu_js::Buffer::new().format(number.as_f64().expect("JSON number is finite")),
             );
         }
-        Json::Null | Json::Bool(_) | Json::String(_) => {
-            // serde_json already emits these in the form JCS prescribes.
-            write!(out, "{value}").expect("writing to a String cannot fail");
-        }
+        Json::Null => out.push_str("null"),
+        Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        Json::String(text) => write_string(text, out),
         Json::Array(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
@@ -356,29 +354,38 @@ fn write_canonical(value: &Json, out: &mut String) {
             // with 0xD800..=0xDBFF, below the U+E000..=U+FFFF range whose
             // UTF-8 sorts above it. Rare, but a digest that depends on which
             // one you picked is not deterministic.
-            // Cached rather than plain `sort_by_key`: the key is an allocated
-            // `Vec<u16>`, and recomputing it on every comparison would turn a
-            // digest of a large Capsule into O(n log n) allocations.
-            let mut keys: Vec<&String> = members.keys().collect();
-            keys.sort_by_cached_key(|key| utf16_units(key));
+            let mut entries: Vec<_> = members.iter().collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| {
+                if a.is_ascii() && b.is_ascii() {
+                    a.cmp(b)
+                } else {
+                    a.encode_utf16().cmp(b.encode_utf16())
+                }
+            });
 
             out.push('{');
-            for (index, key) in keys.into_iter().enumerate() {
+            for (index, (key, member)) in entries.into_iter().enumerate() {
                 if index > 0 {
                     out.push(',');
                 }
-                write!(out, "{}", Json::String(key.clone()))
-                    .expect("writing to a String cannot fail");
+                write_string(key, out);
                 out.push(':');
-                write_canonical(&members[key], out);
+                write_canonical(member, out);
             }
             out.push('}');
         }
     }
 }
 
-fn utf16_units(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
+/// Quotes a string with the minimal escaping JCS shares with serde_json.
+fn write_string(text: &str, out: &mut String) {
+    if text.bytes().any(|b| matches!(b, 0..=0x1f | b'"' | b'\\')) {
+        out.push_str(&Json::from(text).to_string());
+    } else {
+        out.push('"');
+        out.push_str(text);
+        out.push('"');
+    }
 }
 
 impl Capsule {
@@ -530,6 +537,18 @@ mod tests {
             canonical_json(&one),
             r#"{"a":"x","b":[1,{"a":null,"z":true}],"é":1}"#
         );
+    }
+
+    #[test]
+    fn canonical_strings_escape_only_what_json_requires() {
+        for text in ["", "plain", "é ✓ \u{10000} / \u{7f}", "\"\\", "\n\t\u{1}é"] {
+            let quoted = serde_json::to_string(text).unwrap();
+            let value = serde_json::json!({text: [text, null, true]});
+            assert_eq!(
+                canonical_json(&value),
+                format!("{{{quoted}:[{quoted},null,true]}}")
+            );
+        }
     }
 
     #[test]

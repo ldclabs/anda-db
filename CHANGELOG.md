@@ -233,6 +233,17 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
 - `anda_kip`: rejects two spellings the grammar and the TypeScript parser never
   had: a list or object that holds only a comma (`{,}`, `[,]`), and a space
   other than ASCII between `CREATE` and `EVIDENCE`, `ASSERTION` or `ACTIVITY`.
+- `anda_kip`: `PreparedRequest::execute_readonly`, so that a host which inspects
+  a request before running it on a read-only path parses it once.
+- `anda_kip`: `execute_request` and its variants report the top-level response
+  `context` when every operation that ran reported the same one. It was always
+  missing.
+- `anda_kip`: `memory::binding::Request::intent` applies the limits of
+  `kip-memory.schema.json` to `request_id`, `space`, `budget` and repeated
+  `requires`, which it used to accept unchecked.
+- `anda_kip`: checking 20,000 `ingest.evidence` entries takes 1.7 ms instead of
+  253 ms, and `canonical_json` of 1,000 records (164 KB) 0.44 ms instead of
+  1.5 ms.
 
 - `anda_object_store`: an object of at most 16 KiB is stored inside its metadata
   document, so a put is one backend write instead of a payload write, a metadata

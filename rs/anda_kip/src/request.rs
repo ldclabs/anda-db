@@ -20,7 +20,7 @@
 //!   `atomic` (§75.4).
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::ast::{Command, CommandType, Json, Map};
 use crate::error::{ErrorObject, KipError, KipErrorCode};
@@ -264,16 +264,15 @@ impl Request {
             ));
         }
 
-        let mut seen_ops: Vec<&str> = Vec::new();
+        let mut seen_ops = HashSet::new();
         for operation in &self.operations {
             operation.validate()?;
-            if let Some(op_id) = &operation.op_id {
-                if seen_ops.contains(&op_id.as_str()) {
-                    return Err(KipError::invalid_request_envelope(format!(
-                        "op_id {op_id:?} is used by two operations in one request"
-                    )));
-                }
-                seen_ops.push(op_id);
+            if let Some(op_id) = &operation.op_id
+                && !seen_ops.insert(op_id.as_str())
+            {
+                return Err(KipError::invalid_request_envelope(format!(
+                    "op_id {op_id:?} is used by two operations in one request"
+                )));
             }
         }
 
@@ -828,16 +827,15 @@ impl IngestContext {
             ));
         }
         validate_extensions(&self.extensions, "ingest.extensions")?;
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen = HashSet::with_capacity(self.evidence.len());
         for entry in &self.evidence {
             entry.validate()?;
-            if seen.contains(&entry.key.as_str()) {
+            if !seen.insert(entry.key.as_str()) {
                 return Err(KipError::invalid_request_envelope(format!(
                     "ingest key {:?} is claimed by two Evidence entries",
                     entry.key
                 )));
             }
-            seen.push(&entry.key);
         }
         Ok(())
     }
@@ -993,7 +991,7 @@ impl IngestEvidence {
 /// decides only what no single block can: how the operations relate, whether
 /// their ids collide, whether an `ingest` block has a transaction to be minted
 /// into.
-trait EnvelopeBlock {
+pub(crate) trait EnvelopeBlock {
     /// The block's own rules.
     fn validate(&self) -> Result<(), KipError>;
 }

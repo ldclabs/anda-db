@@ -20,7 +20,7 @@ use crate::error::KipError;
 use crate::parser::parse_kip;
 use crate::request::{
     ExecutionMode, OnError, Operation, OperationResult, OperationStatus, Request, Response,
-    ResponseExecution, TopLevelStatus,
+    ResponseContext, ResponseExecution, TopLevelStatus,
 };
 
 /// How a KIP command is executed against a Cognitive Nexus.
@@ -240,6 +240,13 @@ impl PreparedRequest {
     pub async fn execute(self, executor: &impl Executor) -> Response {
         run_prepared_request(executor, &self.request, self.parsed, |_| Ok(())).await
     }
+
+    /// Executes the prepared commands on a read-only path (§76), refusing the
+    /// whole request when any of them changes state, as
+    /// [`execute_request_readonly`] does.
+    pub async fn execute_readonly(self, executor: &impl Executor) -> Response {
+        run_prepared_request(executor, &self.request, self.parsed, admits_readonly).await
+    }
 }
 
 /// Runs a whole request envelope on a read-only path (§76).
@@ -309,6 +316,7 @@ async fn run_prepared_request(
     let mut results = Vec::with_capacity(request.operations.len());
     let mut stopped = false;
     let mut snapshot = None;
+    let mut contexts: Vec<ResponseContext> = Vec::new();
     let mut outcome_unknown_error = None;
 
     for (operation, parsed) in request.operations.iter().zip(parsed) {
@@ -325,7 +333,7 @@ async fn run_prepared_request(
 
         let result = match parsed {
             Ok(command) => {
-                let response = executor.execute(command, request, operation).await;
+                let mut response = executor.execute(command, request, operation).await;
                 if response.status == TopLevelStatus::OutcomeUnknown
                     && outcome_unknown_error.is_none()
                 {
@@ -339,6 +347,7 @@ async fn run_prepared_request(
                 if response.snapshot.is_some() {
                     snapshot = response.snapshot.clone();
                 }
+                contexts.extend(response.context.take());
                 operation_result_from(response)
             }
             Err(err) => OperationResult::failed(err),
@@ -375,6 +384,14 @@ async fn run_prepared_request(
             extensions: None,
         }),
         results,
+        // One context describes the whole request only while every operation
+        // reports the same: a `DEFINE` in the middle of a sequence moves the
+        // Schema Environment version under the operations after it.
+        context: contexts
+            .windows(2)
+            .all(|pair| pair[0] == pair[1])
+            .then(|| contexts.pop())
+            .flatten(),
         snapshot,
         error: outcome_unknown_error,
         ..Default::default()
@@ -592,6 +609,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_reports_the_context_its_operations_share() {
+        /// Reports a Schema Environment version that a `DEFINE` moves.
+        struct Versioned(std::sync::atomic::AtomicU64);
+
+        #[async_trait]
+        impl Executor for Versioned {
+            async fn execute(
+                &self,
+                command: Command,
+                _request: &Request,
+                _operation: &Operation,
+            ) -> Response {
+                let moved = u64::from(command.is_mutation());
+                let before = self.0.fetch_add(moved, std::sync::atomic::Ordering::SeqCst);
+                Response {
+                    context: Some(ResponseContext {
+                        space_id: Some("space-1".into()),
+                        schema_environment_version: Some(before + moved),
+                        ..Default::default()
+                    }),
+                    ..Response::ok(Json::Bool(true))
+                }
+            }
+        }
+
+        let run = async |commands: &[&str]| {
+            let request = Request {
+                execution: Some(Execution::new(ExecutionMode::Independent)),
+                operations: commands.iter().copied().map(Operation::new).collect(),
+                ..Default::default()
+            };
+            execute_request(&Versioned(7.into()), &request)
+                .await
+                .context
+        };
+        // An operation that never ran reports nothing and hides nothing.
+        let shared = run(&["DESCRIBE PRIMER", "DESCRIBE PROTOCOL", "nonsense"])
+            .await
+            .expect("every operation ran under one context");
+        assert_eq!(shared.space_id.as_deref(), Some("space-1"));
+        assert_eq!(shared.schema_environment_version, Some(7));
+
+        let define = r#"DEFINE PREDICATE "likes" { description: "x" }"#;
+        assert_eq!(run(&["DESCRIBE PRIMER", define]).await, None);
+        assert_eq!(run(&["nonsense"]).await, None);
+    }
+
+    #[tokio::test]
     async fn the_readonly_envelope_path_rejects_writes_by_semantics() {
         // The label says KQL; the command is a mutation. §73.1: what it parses
         // as is what decides, so the declared language cannot talk it through.
@@ -605,6 +670,8 @@ mod tests {
         };
 
         let response = execute_request_readonly(&EchoNexus, &request).await;
+        let prepared = PreparedRequest::new(request).unwrap();
+        assert_eq!(prepared.execute_readonly(&EchoNexus).await, response);
         assert_eq!(response.status, TopLevelStatus::Failed);
         assert_eq!(
             response.error.as_ref().unwrap().parsed_code(),
@@ -630,6 +697,8 @@ mod tests {
         };
 
         let response = execute_request_readonly(&EchoNexus, &request).await;
+        let prepared = PreparedRequest::new(request).unwrap();
+        assert_eq!(prepared.execute_readonly(&EchoNexus).await, response);
         assert_eq!(response.status, TopLevelStatus::Succeeded, "{response:#?}");
         assert_eq!(response.results.len(), 3);
     }

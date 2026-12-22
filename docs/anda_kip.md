@@ -609,6 +609,8 @@ The batch helpers return each independent/sequence transaction's receipt in
 `results[i].receipt`. The top-level receipt is reserved for atomic execution,
 which these helpers do not implement. Clients recovering an unknown outcome
 must inspect the correlated operation, not the most recent unrelated commit.
+The top-level `context` is set when every operation that ran reported the same
+one, and omitted when they differ.
 
 Core element types preserve Concept structural/merge fields and purged Evidence
 payloads. Lifecycle reference arrays use `Vec<Json>` to retain both portable
@@ -624,7 +626,8 @@ ingest timestamps and command constraints, and retains each parsed operation.
 For raw JSON, call `parse_canonical_json` first to preserve duplicate-key and
 numeric-source checks. Hosts inspect `request()` and `operations()` for timeout
 classification and bounded logging, then consume `execute()` to run the same
-commands. Preparation failures are envelope errors; command syntax failures
+commands, or `execute_readonly()` to refuse the whole request when one of them
+changes state, as `execute_request_readonly` does. Preparation failures are envelope errors; command syntax failures
 remain individual batch results. Independent/sequence receipts, request
 correlation, skipped results and atomic refusal match `execute_request`.
 

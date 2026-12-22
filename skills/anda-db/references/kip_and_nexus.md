@@ -106,7 +106,7 @@ For transports that classify commands before executing them, use
 `PreparedRequest::from_value` after strict raw JSON decoding. Its read-only
 `request()` and `operations()` views share the validated envelope and parsed
 commands; consuming `execute()` keeps ordinary batch/receipt semantics without
-another parse. It does not add atomic execution or authenticated authority.
+another parse, and `execute_readonly()` refuses state-changing requests. It does not add atomic execution or authenticated authority.
 
 `CapsuleRecords(Vec<Json>)` preserves array order; `by_kind` borrows a filtered
 view. Do not regroup records before computing or verifying a Capsule digest.

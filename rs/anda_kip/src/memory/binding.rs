@@ -16,6 +16,7 @@
 //! until a trusted recall accounts for it, and the attention cursor is kept by
 //! the host (§4). It grants nothing and never claims that processing finished.
 
+use crate::request::EnvelopeBlock;
 use crate::{Json, KipError, MAX_SAFE_INTEGER, SpaceSelector};
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,8 @@ impl Scope {
 }
 
 /// Output and deadline budgets; the tokenizer defaults to the advertised one.
+///
+/// A request's budget is checked by [`Request::intent`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
@@ -68,6 +71,25 @@ pub struct Budget {
     pub deadline_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<String>,
+}
+
+impl Budget {
+    fn validate(&self) -> Result<(), KipError> {
+        for (name, limit) in [
+            ("max_output_tokens", self.max_output_tokens),
+            ("deadline_ms", self.deadline_ms),
+        ] {
+            if limit.is_some_and(|limit| !(1..=MAX_SAFE_INTEGER).contains(&limit)) {
+                return Err(KipError::invalid_request_envelope(format!(
+                    "budget {name} must be a positive safe integer"
+                )));
+            }
+        }
+        if let Some(tokenizer) = &self.tokenizer {
+            check_text("budget tokenizer", tokenizer)?;
+        }
+        Ok(())
+    }
 }
 
 wire_enum! {
@@ -194,12 +216,8 @@ impl RecallInput {
             ("goal", &self.goal),
             ("context", &self.context),
         ] {
-            if let Some(text) = text
-                && (text.is_empty() || text.chars().count() > 4096)
-            {
-                return Err(KipError::invalid_request_envelope(format!(
-                    "recall {name} must be 1..=4096 characters"
-                )));
+            if let Some(text) = text {
+                check_text(&format!("recall {name}"), text)?;
             }
         }
         check_refs("after", &self.after)?;
@@ -313,7 +331,8 @@ pub struct Request {
 impl Request {
     /// The typed input for this request's operation, after the envelope
     /// rules the schema states: the version, an idempotency key on every
-    /// mutation and none on a recall, and each input's own rules.
+    /// mutation and none on a recall, the limits of each envelope member, and
+    /// each input's own rules.
     pub fn intent(&self) -> Result<Intent, KipError> {
         if self.kip_memory != KIP_MEMORY_VERSION {
             return Err(KipError::invalid_request_envelope(format!(
@@ -336,8 +355,25 @@ impl Request {
             (Some(key), true) => check_ref(key)?,
             (None, false) => {}
         }
+        if let Some(request_id) = &self.request_id {
+            check_ref(request_id)?;
+        }
+        if let Some(space) = &self.space {
+            EnvelopeBlock::validate(space)?;
+        }
         if let Some(scope) = &self.scope {
             scope.validate()?;
+        }
+        if let Some(budget) = &self.budget {
+            budget.validate()?;
+        }
+        for (index, bundle) in self.requires.iter().enumerate() {
+            if self.requires[..index].contains(bundle) {
+                return Err(KipError::invalid_request_envelope(format!(
+                    "requires names {} twice",
+                    bundle.as_str()
+                )));
+            }
         }
         let input = &self.input;
         let parse = |error: serde_json::Error| {
@@ -1024,6 +1060,15 @@ fn check_ref(reference: &str) -> Result<(), KipError> {
     Ok(())
 }
 
+fn check_text(name: &str, text: &str) -> Result<(), KipError> {
+    if text.is_empty() || text.chars().count() > 4096 {
+        return Err(KipError::invalid_request_envelope(format!(
+            "{name} must be 1..=4096 characters"
+        )));
+    }
+    Ok(())
+}
+
 fn check_refs(name: &str, references: &[String]) -> Result<(), KipError> {
     if references.len() > MAX_AFTER {
         return Err(KipError::invalid_request_envelope(format!(
@@ -1141,6 +1186,43 @@ mod tests {
         }));
         assert!(bad_time.intent().is_err());
         assert_eq!(keyed.required_bundles(), vec![Bundle::MemoryBasic]);
+    }
+
+    /// An Adapter that reads a request by [`Request::intent`] alone refuses
+    /// the envelope members the published schema refuses.
+    #[test]
+    fn the_envelope_members_keep_the_limits_of_the_schema() {
+        let ok = |member: &str, value: Json| (member.to_string(), value, true);
+        let bad = |member: &str, value: Json| (member.to_string(), value, false);
+        for (member, value, accepted) in [
+            ok("request_id", json!("r-1")),
+            bad("request_id", json!("")),
+            bad("request_id", json!("x".repeat(1025))),
+            ok("space", json!({"id": "space-1"})),
+            bad("space", json!({})),
+            bad("space", json!({"id": ""})),
+            ok("budget", json!({})),
+            ok(
+                "budget",
+                json!({"max_output_tokens": 1, "deadline_ms": MAX_SAFE_INTEGER}),
+            ),
+            bad("budget", json!({"max_output_tokens": 0})),
+            bad("budget", json!({"deadline_ms": MAX_SAFE_INTEGER + 1})),
+            ok("budget", json!({"tokenizer": "o200k_base"})),
+            bad("budget", json!({"tokenizer": ""})),
+            bad("budget", json!({"tokenizer": "x".repeat(4097)})),
+            ok("requires", json!(["memory_basic", "memory_learning"])),
+            bad("requires", json!(["memory_basic", "memory_basic"])),
+        ] {
+            let mut envelope = json!({
+                "kip_memory": "2.0", "operation": "recall", "input": {"query": "q"}
+            });
+            envelope[&member] = value;
+            #[cfg(feature = "schema-validation")]
+            assert_eq!(validate_request(&envelope).is_ok(), accepted, "{envelope}");
+            let read = request(envelope.clone()).intent();
+            assert_eq!(read.is_ok(), accepted, "{envelope}: {read:?}");
+        }
     }
 
     #[test]
