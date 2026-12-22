@@ -9,6 +9,9 @@ All notable changes to this workspace are documented in this file.
 releases cannot read what this one writes. They fail to open a collection with
 a BM25 or HNSW index; without one, `get` fails and `search` skips documents
 with a `Vector` field. There is no way back after the first flush.
+The layout of `MetaStore` and `EncryptedStore` changes as well: a store that
+this release has written to does not open in an older one, which reports
+"invalid generation identifier".
 Release it as a new minor version with its own format fixture. `anda_db` calls
 `DocumentOwned::from_stored` and the new `load_all` of the BM25 and HNSW
 indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
@@ -175,6 +178,43 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   `tests/serde_equivalence.rs`. Converting `Json`, untyped and small struct or
   enum values measured up to about 20% slower (at most 2.6 µs per value in the
   benchmark); typed writes are unchanged and vectors are faster at `"z"`.
+
+- `anda_object_store`: an object of at most 16 KiB is stored inside its metadata
+  document, so a put is one backend write instead of a payload write, a metadata
+  write and a delete. `with_inline_limit` on both builders changes the limit, and
+  `0` turns it off. Existing objects stay readable and change form when they are
+  next written. Measured on a local disk at `opt-level = 3`, with other work
+  running on the machine:
+  - `MetaStore`, 1 KiB with fsync: create 28.8 to 13.1 ms, overwrite 25.1 to 12.2 ms
+  - without fsync: create 504 to 229 µs, cold read 88 to 47 µs, cached read 40 to
+    0.7 µs, delete 146 to 92 µs
+  - `anda_db` with fsync: insert 30 to 12 ms per document, remove 30 to 14 ms,
+    flush of 30 documents 780 to 306 ms
+- `anda_object_store`: fixed a leak of empty directories on local file systems.
+  Every key had its own directory under `gen/`, which outlived the key, and
+  AndaDB creates and deletes a key per mutation: 500 updates of one document
+  left 512 directories. Payloads are now sibling files. Directories of older
+  versions stay; delete them while the store is closed with
+  `find <root>/gen -type d -empty -delete`. Do not use the
+  `with_automatic_cleanup` option of `LocalFileSystem` for this, because it makes
+  concurrent writes fail.
+- `anda_object_store`: `MetaStore` reports a payload that is shorter or longer
+  than its metadata says. It used to return the damaged data without an error.
+- `anda_object_store`: `collect_garbage` checks every payload object on its own
+  and needs no memory budgets, so `max_metadata_entries` and `max_candidates` are
+  gone from `GarbageCollectionOptions`. Small objects cost it nothing: 5,000 of
+  them took 420 ms and now take less than 1 ms; 5,000 objects of 20 KB took 440 to
+  620 ms and now take 170 to 220 ms.
+- `anda_db_server`, `anda_cognitive_nexus_server`: collect garbage in the
+  background after opening a local store. Nothing in this workspace called it
+  before, so payloads left by a crash were never reclaimed.
+- `anda_object_store`: a read whose payload was replaced meanwhile takes the newer
+  commit from the cache, and retries for as long as the key keeps changing
+  instead of once.
+- `anda_object_store`: `MetaStore` and `EncryptedStore` are aliases of one generic
+  `Store`, and so are their uploaders. Removed:
+  `EncryptedStoreBuilder::with_meta_cache` (use `with_meta_cache_bytes` and
+  `with_meta_cache_ttl`) and the deprecated `with_conditional_put`.
 
 ## [anda_db 0.14.6 / anda_db_schema 0.14.4 / anda_object_store 0.14.4 / anda_db_btree 0.14.4 / anda_db_tfs 0.14.4 / anda_db_hnsw 0.14.3] — 2026-12-14
 

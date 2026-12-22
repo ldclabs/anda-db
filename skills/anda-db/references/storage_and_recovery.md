@@ -45,18 +45,24 @@ fn encrypted_local(
 
 Strict metadata authentication is suitable for a new encrypted store. It
 rejects legacy unauthenticated metadata; for an existing store, migrate those
-objects before enabling it. `with_conditional_put()` is a deprecated no-op
-and should be omitted.
+objects before enabling it. AES-GCM is about 40 times slower at
+`opt-level = 'z'` than at `3`; see the
+[design document](../../../docs/anda_object_store.md#encryption-and-range-access)
+for optimizing only the crates involved.
 
 Logical ETags identify commits, not content hashes; identical successive
-writes can have different ETags. Immutable payload generations are committed
-by switching the metadata pointer. This prevents torn generations but does
-not create multi-writer transactions. Use clones of the same store instance;
+writes can have different ETags. An object of at most 16 KiB is written inside
+its metadata document, with one backend write; `with_inline_limit(bytes)`
+changes the limit. Larger payloads are immutable objects of their own,
+committed by switching the metadata pointer. This prevents torn generations but
+does not create multi-writer transactions. Use clones of the same store instance;
 separately built wrappers do not share their per-key coordination.
 
 Local fsync durability depends on the backend and platform. In the reviewed
 `object_store 0.14.1`, `with_fsync(true)` covers writes but does not fsync
 standalone deletes; do not describe it as complete host-power-loss durability.
+Do not enable `with_automatic_cleanup(true)`: it can remove a directory while
+another key is being created in it, and that write fails.
 Check the resolved dependency's implementation when that guarantee matters.
 
 ## Storage configuration and budgets
@@ -185,6 +191,7 @@ the [core reference](anda_db_quick_ref.md#index-configuration-and-maintenance).
 
 `MetaStore` and `EncryptedStore` expose `collect_garbage()` and
 `collect_garbage_with_options(GarbageCollectionOptions)` for unreferenced
-payload generations. Run them while the store is quiescent. Use a logical
-prefix and explicit budgets for large stores; garbage collection is not a
-replacement for collection recovery and should not race application traffic.
+payload generations, which an interrupted write can leave behind. Readers and
+writers of the same instance may run concurrently, so run it in the background
+after opening; another process must not write. A logical prefix limits its
+scope. Garbage collection is not a replacement for collection recovery.

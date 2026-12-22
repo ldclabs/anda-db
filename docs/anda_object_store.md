@@ -9,13 +9,23 @@ protocol. Choose one wrapper; nesting both usually adds redundant metadata I/O.
 ## Storage layout and commit protocol
 
 ```text
-meta/<key>              CBOR metadata: the logical object's commit point
-gen/<key>/<generation> payload, immutable once published
+meta/<key>             CBOR metadata: the logical object's commit point.
+                       Holds the payload itself for an object of at most 16 KiB
+gen/<key>.<id>         payload of a larger object, immutable once published
+gen/<key>/<id>         the same, as written before 0.15
 data/<key>             legacy payload for metadata without a generation
 ```
 
-A normal put writes a new generation, publishes its metadata, then removes the
-replaced payload best-effort. Every generation path is fresh, so payload puts,
+A put of a small object is one backend write: its metadata document carries the
+payload, so there is no second object to write, read or clean up. A put of a
+larger object writes a new generation, publishes its metadata, then removes the
+replaced payload best-effort. `with_inline_limit(bytes)` on either builder
+changes the 16 KiB limit; `0` gives every object its own payload, as before
+0.15. Reads accept both forms at any setting. Multipart uploads, and puts that
+carry attributes or tags, always get their own payload. The limit is also kept
+below half of `max_metadata_bytes`.
+
+Every generation path is fresh, so payload puts,
 copies and multipart uploads write it in overwrite mode with a single request:
 no existence probe, no conditional create and no collision retry. The 128-bit
 random salt plus the process sequence below make a collision negligible, and
@@ -31,7 +41,17 @@ New generation IDs contain a 16-digit hexadecimal millisecond timestamp, a
 The sequence prevents reuse within the process even if the clock moves backward
 or the random source repeats. Randomness separates independent processes.
 Readers and GC also recognize the older `<16 hex>-<8 hex>` form. Both formats
-require hexadecimal characters and a single path component.
+require hexadecimal characters.
+
+The stored generation starts with a dot when the payload is a sibling of the
+other keys' payloads, `gen/<key>.<id>`. Until 0.15 each key had a directory of
+its own instead. A file system backend does not remove directories, so every
+deleted key left an empty one behind; AndaDB creates and deletes a mutation
+intent per update, which made that one directory per update. Generations without
+the dot are still read, replaced and collected, and new writes still use that
+form for a final path segment longer than 180 bytes, because file systems limit
+a name to 255. Directories left by older versions are not removed. Delete them
+while the store is closed: `find <root>/gen -type d -empty -delete`.
 
 A failure before metadata publication leaves the previous committed object
 readable. A failure after publication may mean the new write took effect even
@@ -43,13 +63,16 @@ eviction, so it invalidates the whole cache. Successful operations update only
 their own key.
 
 Readers resolve a commit point and read its immutable payload. If that payload
-has been replaced and reclaimed, `get`, range reads and copy refresh metadata and
-retry once on `NotFound`; a key deleted meanwhile is evicted and reported as
-`NotFound`, and other refresh failures leave the cache untouched. This is not a
-general network retry policy. Older payloads are reclaimed, so historical
+has been replaced and reclaimed, `get`, range reads and copy resolve the key again
+and retry on `NotFound`. A newer commit in the cache is used directly, without
+waiting for a writer of the key; otherwise the backend is read. The retry repeats
+only while the key's commit keeps changing, so a read that races several
+overwrites does not report an existing object as missing. A key deleted
+meanwhile is evicted and reported as `NotFound`, and other refresh failures leave
+the cache untouched. This is not a general network retry policy. Older payloads are reclaimed, so historical
 version addressing is unavailable.
 
-A HEAD request (`get_opts` with `head` and no range) is answered from the commit
+A HEAD request (`get_opts` with `head`; a range is ignored) is answered from the commit
 point alone, without a payload request, once its logical timestamp is known.
 It therefore does not prove that the payload is still present and returns no
 backend attributes; like listings, it reports the logical object, which exists
@@ -68,7 +91,7 @@ mutations of the same key are serialized, and every commit, reload and eviction
 of a key happens inside its per-key section. A cached commit point is therefore
 the committed truth for that instance: puts, copies and deletes resolve the
 current document from the cache when it holds the key and read the backend only
-on a miss or an entry that no longer validates. Across independent instances,
+on a miss. Across independent instances,
 `PutMode::Create` on an absent commit point is arbitrated by the backend's
 conditional metadata put. Cross-instance `Overwrite`, `Update` and GC require
 external single-writer coordination.
@@ -92,7 +115,8 @@ conditional metadata puts therefore cannot provide cross-instance logical
   validates existence and mode without deleting the object.
 
 Conditional copy/rename checks the target commit point before copying any payload.
-An existing target therefore fails without allocating a garbage generation. The
+An existing target therefore fails without allocating a garbage generation. A
+small source has no payload to copy and skips the check. The
 final conditional metadata put still arbitrates a target created after this check.
 
 ### Logical ETags
@@ -116,7 +140,8 @@ Metadata uses compact CBOR and `cbor2` serialization. Common fields are:
 | --- | --- |
 | `s` | Logical size in bytes |
 | `e` | Optional opaque logical ETag |
-| `g` | Optional generation; absent means legacy `data/<key>` |
+| `g` | Optional generation: identity of the commit and pointer to its payload; absent means legacy `data/<key>` |
+| `p` | Optional payload of a small object, encrypted by `EncryptedStore`; no `gen/` object exists |
 | `m` | Optional commit timestamp in Unix milliseconds |
 | `o`, `v` | Legacy backend ETag/version fields |
 
@@ -135,15 +160,17 @@ adds these fields:
 The sidecar's authenticated fields include its logical path, size, ETag, nonce,
 tags, chunk settings, generation and commit time. New optional fields are added
 to the AAD only when present, preserving verification of older sealed documents.
-The in-memory validation certificate is never serialized; cloning metadata
-clears it, and resealing clears any previous certificate.
+`p` is not part of the AAD: the chunk tags in `t` already authenticate every byte
+of it, and its length must equal the authenticated size.
 
 Pre-0.10 documents without `g` remain readable. An overwrite migrates them to a
 new generation and removes the legacy payload best-effort. Copy and rename
 retain the source's chunk-AAD mode, explicitly record its actual chunk size (even
 when old metadata lacked `c`), and reseal for the target path. Reconfiguring a
 store's default chunk size therefore does not change how migrated objects read.
-A pre-0.10 binary cannot read the generational layout.
+The format only rolls forward: a pre-0.10 binary cannot read the generational
+layout, and versions 0.10 to 0.14 reject documents written by 0.15 or later with
+"invalid generation identifier".
 
 `m` provides the same logical timestamp for get/head/list. Early generational
 metadata without `m` falls back to the generation timestamp. Older metadata
@@ -156,6 +183,23 @@ The cipher is AES-256-GCM. Ciphertext has the plaintext's length because tags ar
 stored in the sidecar. The default encryption chunk size is 256 KiB; zero is
 normalized to one byte. Choose a chunk size suited to expected range accesses
 and configure metadata limits if using unusually small chunks.
+
+Throughput depends on the build profile, because the cipher is generic code
+compiled with its caller. On an Apple M1 Pro, AES-GCM reaches about 3,400 MB/s at
+`opt-level = 3`, but 86 MB/s at `opt-level = 'z'`. A size-optimized build that uses
+`EncryptedStore` should raise the level for the crates involved, which gave about
+1,300 MB/s:
+
+```toml
+[profile.release.package]
+anda_object_store.opt-level = 3
+aes.opt-level = 3
+aes-gcm.opt-level = 3
+cipher.opt-level = 3
+ctr.opt-level = 3
+ghash.opt-level = 3
+polyval.opt-level = 3
+```
 
 Each object receives a random 96-bit base nonce. A chunk nonce keeps the first
 four bytes and adds the chunk index to the trailing 64-bit counter. Indices
@@ -233,34 +277,22 @@ remaining backend resources. Dropping it releases the local GC registration,
 while provider-side incomplete multipart sessions remain subject to that
 provider's lifecycle cleanup. GC does not enumerate or abort those sessions.
 
-`with_conditional_put()` remains a deprecated no-op. The wrappers always check
-logical preconditions; backend conditional metadata writes provide the
-cross-instance arbitration described above. Remove calls to this method.
-
 ## Metadata cache and resource limits
 
 Both builders retain the historical entry-count parameter and also use a default
-64 MiB **estimated key/value byte budget**. Weighted admission limits large tag
-tables. Moka eviction is asynchronous and bookkeeping/allocator overhead is
+64 MiB **estimated key/value byte budget**. The payloads of small objects are
+cached with their metadata and count towards it. Weighted admission limits large
+tag tables. Moka eviction is asynchronous and bookkeeping/allocator overhead is
 additional; this is not an exact process-RSS bound.
 
 - Metadata TTL defaults to one hour.
 - Encrypted metadata additionally has a 20-minute idle timeout.
-- `with_meta_cache_bytes(bytes)` selects the built-in weighted cache budget.
-- `with_meta_cache_ttl(ttl)` preserves the original entry and byte budgets.
-- `EncryptedStoreBuilder::with_meta_cache(custom)` replaces the cache wholesale;
-  its own capacity/eviction policy applies. A subsequent TTL/byte-budget setter
-  replaces that custom cache, so builder order is meaningful.
+- `with_meta_cache_bytes(bytes)` sets the byte budget.
+- `with_meta_cache_ttl(ttl)` sets the time-to-live.
 
-Builders defer constructing the built-in cache until `build()`, so repeated
-configuration calls do not allocate and discard caches.
-
-Decoded encrypted metadata is certified only after authentication, encoded-size
-checks and layout checks succeed. The private certificate binds the exact
-validation context (cipher, policy, configured legacy chunk size and limits) and
-logical path. Repeated reads of a valid cached value skip scanning and
-reauthenticating all tags. A raw external cache, another key/path, or a strict
-reader cannot inherit unearned trust from an earlier context.
+The cache is private to a store and its clones. A document enters it only after
+authentication, encoded-size and layout checks, or by this instance's own commit,
+so a cache hit is not verified again.
 
 Cold reads and listings load and validate metadata under the same per-key lock as
 commits, then fill the cache. Repeated listings and subsequent reads can reuse
@@ -286,15 +318,18 @@ publishing an unreadable object.
 ## Garbage collection and corrupt metadata
 
 `collect_garbage()` uses `GarbageCollectionOptions::default()`; the configurable
-variant accepts a logical prefix, concurrency and memory-related cardinality
-budgets. Defaults are eight concurrent requests, one million marked metadata
-entries and 100,000 candidate payloads. A budget failure occurs before any
-payload deletion. Use a narrower prefix or explicitly raise the budget.
+variant accepts a logical prefix and the number of concurrent requests (eight by
+default).
 
-GC completes its mark phase, then collects candidates, then sweeps. Metadata
-loads are concurrent; candidates are grouped by key. Each key's current metadata
-is reread and authenticated under the per-key mutation lock before its candidates
-are deleted. This avoids a metadata read for every historical generation.
+GC lists the payload objects under `gen/` and `data/` and checks each one against
+its key's metadata, reread and authenticated under the per-key mutation lock. A
+payload that the document does not reference is deleted inside the same section.
+Memory stays constant, and small objects cost nothing because they have no
+payload object. Metadata is read once per payload. A failure stops the pass; what
+it has deleted until then was verified garbage.
+
+In-process readers and writers may run concurrently, so a service can collect in
+the background after opening its store, as both servers in this workspace do.
 
 Unrecognized generation IDs, generations minted at/after collection start, and
 registered in-flight payloads are skipped. A decodable but unauthenticated or
@@ -354,7 +389,10 @@ The reviewed service entry points and storage demo enable fsync for local writes
 In object_store 0.14.1, this synchronizes written files and affected directories
 on supported platforms for put/copy/rename/multipart completion. It trades write
 latency for durability. **It does not fsync standalone deletes**, and directory
-fsync is platform dependent. Accordingly, neither this option nor FaultStore
+fsync is platform dependent. Do not enable `with_automatic_cleanup(true)`: when a
+delete empties a directory, it can remove it while another key is being created
+there, and that write fails with "Unable to create dir" or "Unable to open file".
+Accordingly, neither this option nor FaultStore
 proves end-to-end host-power-loss durability for every operation. Deployments
 requiring durable standalone deletion need a backend that provides that guarantee.
 Actual device/controller power-loss testing is separate from process/future
@@ -447,3 +485,27 @@ Spans up to 1 MiB are read with one body read instead of 8 KiB blocks, and
 decrypted in the buffer the file backend returns. Commits of cached keys skip
 the metadata GET, payload writes skip conditional creation, and HEAD skips the
 payload request.
+
+### Inline payload measurements (2026-12-22)
+
+Compared `30888d6` with this change on an Apple M1 Pro with macOS 27.3 and Rust
+1.99.1 at `opt-level = 3`, on a local file system. Runs of both versions
+alternated twice, and each value is the mean of the two medians. Other builds were
+running on the machine, so differences below about 20% are noise.
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| MetaStore create, 1 KiB, fsync on (ms) | 28.8 | 13.1 |
+| MetaStore overwrite, 1 KiB, fsync on (ms) | 25.1 | 12.2 |
+| MetaStore create, 1 KiB, fsync off (µs) | 504 | 229 |
+| MetaStore cold read, 1 KiB (µs) | 88 | 47 |
+| MetaStore cached read, 1 KiB (µs) | 40 | 0.7 |
+| EncryptedStore create, 1 KiB, fsync on (ms) | 32.1 | 11.1 |
+| EncryptedStore cached read, 1 KiB (µs) | 41 | 1.1 |
+| AndaDB insert with fsync, per document (ms) | 30.3 | 11.6 |
+| AndaDB flush of 30 documents with fsync (ms) | 779 | 306 |
+| Directories after 500 updates of one document | 533 | 7 |
+
+A create without a wrapper takes about 10.5 ms with fsync, so a small put now costs
+little more than the one file it writes. Objects of 64 KiB still need two writes
+and show no difference beyond noise.

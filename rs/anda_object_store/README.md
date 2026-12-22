@@ -68,27 +68,29 @@ updates, so it does not need a `MetaStore` underneath.
 
 ## Storage protocol
 
-Both wrappers store one logical object as two backend objects:
+Both wrappers use the same two kinds of backend objects:
 
 - `meta/<location>`: a small metadata document and the **only commit
-  point**, pointing at the current payload generation;
-- `gen/<location>/<generation>`: an immutable payload.
+  point**. It holds the payload itself for an object of at most 16 KiB
+  (`with_inline_limit`), and points at the payload otherwise;
+- `gen/<location>.<id>`: the immutable payload of a larger object.
 
-A put writes a fresh generation, then switches the metadata pointer with a
-single backend write. A crash before the switch leaves the previous version
-intact; a crash after it means the put took effect; torn reads are
-impossible because readers resolve the pointer and then read an immutable
-object. Replaced generations are deleted best-effort and otherwise reclaimed
-by `collect_garbage`, which is meant to run while the store is quiescent
-(for example at open).
+A put of a small object is a single backend write. Any other put writes a
+fresh payload, then switches the metadata pointer with a single backend
+write. A crash before the switch leaves the previous version intact; a crash
+after it means the put took effect; torn reads are impossible because readers
+resolve the pointer and then read an immutable object. Replaced payloads are
+deleted best-effort. An interrupted write can leave one behind, which
+`collect_garbage` reclaims; run it in the background after opening a store.
 
 ETags are opaque commit identities derived from fresh generation ids, not
 content hashes, so identical payloads written by successive commits get
 distinct tokens and ABA lost updates are detected.
 
 Stores written before 0.10 keep payloads at `data/<location>`; they stay
-readable and migrate on their first overwrite. The format only rolls
-forward: data written by 0.10 or later cannot be read by older versions.
+readable and migrate on their first overwrite. So do stores written before
+0.15, which used one directory per key: `gen/<location>/<id>`. The format only
+rolls forward: data written by 0.15 or later cannot be read by older versions.
 
 ## Contracts
 
@@ -102,7 +104,11 @@ forward: data written by 0.10 or later cannot be read by older versions.
   failed has an unknown outcome: the key is evicted from the cache, and a
   cancellation invalidates the whole cache.
 - **Durability** still depends on the backend, such as `with_fsync(true)` on
-  `LocalFileSystem`.
+  `LocalFileSystem`. Leave its `with_automatic_cleanup` off: it can remove a
+  directory in which another key is just being created, and that write fails.
+- **Build profile.** AES-GCM needs `opt-level = 3`: it reached 3,400 MB/s on an
+  Apple M1 Pro, but 86 MB/s at `opt-level = 'z'`. A size-optimized build can
+  [raise the level of single crates](../../docs/anda_object_store.md#encryption-and-range-access).
 - **Metadata authentication.** Encrypted metadata is sealed to its logical
   path. Older unauthenticated metadata is accepted with a warning; call
   `with_strict_metadata_auth()` once every legacy object has been rewritten
