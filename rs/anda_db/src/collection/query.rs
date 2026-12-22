@@ -721,14 +721,18 @@ impl Collection {
             return Ok(page);
         }
         if let Filter::Field((name, query)) = filter {
-            let index = self.filter_index(name)?;
-            if limit > 0 {
-                return self.range_page(index, query, limit, order, stats);
-            }
             let settled = self.settled_below();
-            let mut ids = Self::scan_field(index, query, stats)?;
+            let index = self.filter_index(name)?;
+            // A page holds no other ids of a sorted posting than these.
+            let mut ids = Self::scan_field(index, query, stats, |posting| match posting.last() {
+                Some(last) if *last < settled => order.slice(posting, limit),
+                _ => posting,
+            })?;
             if ids.last().is_some_and(|last| *last >= settled) {
                 ids.retain(|id| *id < settled || self.contains(*id));
+            }
+            if limit > 0 && ids.len() > limit {
+                ids = order.slice(&ids, limit).to_vec();
             }
             return Ok(ids);
         }
@@ -863,7 +867,7 @@ impl Collection {
                 stats.membership_probes += probes;
                 return Ok(ids.into_iter().collect());
             }
-            id_set(&Self::scan_field(index, query, stats)?)
+            id_set(&Self::scan_field(index, query, stats, |posting| posting)?)
         };
         if let Some(within) = within {
             ids.and_inplace(within);
@@ -871,57 +875,17 @@ impl Collection {
         Ok(ids)
     }
 
-    /// Key order differs from id order, but each posting is sorted. Once an
-    /// id falls outside a full page, the rest of that posting does too.
-    fn range_page(
-        &self,
-        index: &BTree,
-        query: &RangeQuery<Fv>,
-        limit: usize,
-        order: ScanOrder,
-        stats: &mut QueryStats,
-    ) -> Result<Vec<DocumentId>, DBError> {
-        let settled = self.settled_below();
-        let mut page = BTreeSet::new();
-        index.try_range_query_ids(query.clone(), order.is_descending(), |mut posting| {
-            stats.index_keys += 1;
-            while let Some((&id, rest)) = match order {
-                ScanOrder::Ascending => posting.split_first(),
-                ScanOrder::Descending => posting.split_last(),
-            } {
-                stats.posting_ids += 1;
-                if page.len() == limit {
-                    match order {
-                        ScanOrder::Ascending if page.last() <= Some(&id) => break,
-                        ScanOrder::Descending if page.first() >= Some(&id) => break,
-                        _ => {}
-                    }
-                }
-                if id < settled || self.contains(id) {
-                    page.insert(id);
-                    if page.len() > limit {
-                        match order {
-                            ScanOrder::Ascending => page.pop_last(),
-                            ScanOrder::Descending => page.pop_first(),
-                        };
-                    }
-                }
-                posting = rest;
-            }
-            true
-        })?;
-        stats.peak_intermediate_ids = stats.peak_intermediate_ids.max(page.len());
-        Ok(page.into_iter().collect())
-    }
-
-    /// The ids a range query matches, ascending.
+    /// The ids a range query matches, ascending. `part` picks the ids of
+    /// interest from each posting.
     fn scan_field(
         index: &BTree,
         query: &RangeQuery<Fv>,
         stats: &mut QueryStats,
+        part: impl Fn(&[DocumentId]) -> &[DocumentId],
     ) -> Result<Vec<DocumentId>, DBError> {
         let mut ids = Vec::new();
         index.try_range_query_ids(query.clone(), false, |posting| {
+            let posting = part(posting);
             stats.index_keys += 1;
             stats.posting_ids += posting.len();
             ids.extend_from_slice(posting);

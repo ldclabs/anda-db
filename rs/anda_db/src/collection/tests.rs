@@ -29,7 +29,7 @@ struct TestDoc {
     pub vector: Vector,
 }
 
-/// The update/remove record written before 0.15.
+/// The update/remove record written before 0.15. Its images are ignored now.
 #[derive(Serialize)]
 struct LegacyIntent {
     sequence: u64,
@@ -168,8 +168,9 @@ async fn schema_upgrade_recovers_unregistered_documents() -> Result<(), DBError>
     Ok(())
 }
 
+/// No image is ever stored again, so an index only an image uses is free.
 #[tokio::test]
-async fn schema_upgrade_uses_only_valid_legacy_mutation_images() -> Result<(), DBError> {
+async fn schema_upgrade_ignores_legacy_mutation_images() -> Result<(), DBError> {
     let mut wire = serde_json::to_value(simple_upgrade_schema(1, false)).unwrap();
     wire.as_object_mut().unwrap().remove("next_idx");
     wire.as_object_mut().unwrap().remove("history");
@@ -238,7 +239,7 @@ async fn schema_upgrade_uses_only_valid_legacy_mutation_images() -> Result<(), D
     let collection = db
         .open_or_create_collection(simple_upgrade_schema(2, true), config, async |_| Ok(()))
         .await?;
-    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 13);
+    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 2);
     db.close().await?;
     Ok(())
 }
@@ -5129,8 +5130,7 @@ async fn range_pages_stop_within_sorted_postings() -> Result<(), DBError> {
     let (page, stats) = c.query_ids_with_stats(filter.clone(), Some(2)).await?;
     assert_eq!(page, [1, 2]);
     assert_eq!(stats.index_keys, 2);
-    assert!(stats.posting_ids <= 6, "{stats:?}");
-    assert_eq!(stats.peak_intermediate_ids, 2);
+    assert_eq!(stats.posting_ids, 4, "a page of each posting");
     assert_eq!(c.query_last_ids(filter, Some(2)).await?, [63, 64]);
     db.close().await
 }
@@ -5430,6 +5430,11 @@ async fn queries_leave_out_documents_that_are_still_being_written() -> Result<()
             assert_eq!(c.query_all_ids(filter.clone()).await?, expected);
             assert_eq!(c.query_ids(filter.clone(), Some(9)).await?, expected);
             assert_eq!(c.query_last_ids(filter.clone(), Some(1)).await?, [third]);
+            // An unfinished add must not take a place on a page either.
+            let first_two = c.query_ids(filter.clone(), Some(2)).await?;
+            assert_eq!(first_two, expected[..2]);
+            let last_two = c.query_last_ids(filter.clone(), Some(2)).await?;
+            assert_eq!(last_two, expected[expected.len() - 2..]);
         }
         for search in &searches {
             for filter in [None, Some(name())] {

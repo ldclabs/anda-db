@@ -4,7 +4,7 @@
 
 Review baseline: `c2a7077`. Completion date: 2026-09-06.
 
-Import paths for public types and document CBOR serialization layouts remain fully backward-compatible. Schemas incorporate upgrade history metadata; legacy serialized formats remain readable. When legacy databases upgrade for the first time, the core database scans raw documents and pending mutation records, reconstructing field assignment history prior to allocating new field indices.
+Import paths for public types and document CBOR serialization layouts remain fully backward-compatible. Schemas incorporate upgrade history metadata; legacy serialized formats remain readable. When legacy databases upgrade for the first time, the core database scans the stored documents, reconstructing field assignment history prior to allocating new field indices.
 
 - [x] **1. F32 JSON roundtrip.** Identifies read-back values using real JSON formatting and parsing semantics, preserving exact CBOR extension pathways; 200,000 bit-pattern samples with a fixed seed verify bitwise roundtrips for finite F32 values under both default parsing and `float_roundtrip` configurations.
 - [x] **2. Reassignment of legacy field indices.** Rejects direct allocation when history is indeterminate; `SchemaHistoryRecovery` derives high-water marks from raw data only when watermarks are absent, preventing trusted high-water marks from being artificially elevated by foreign fields. Collection upgrades scan unregistered documents and replay-verified mutation intent images, persisting upgraded schemas prior to write operations in open callbacks.

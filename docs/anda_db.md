@@ -132,8 +132,8 @@ Which end of the match set a bounded query keeps is decided by the method you
 call, never by the filter's shape: `_id < cursor` alone and
 `AND(user == u, _id < cursor)` page identically. Only `_id` filters and
 complements scan the id set in the requested direction and stop after one
-page; a B-tree field filter walks the key space, whose order is not id
-order, so it is evaluated in full and trimmed to the requested end.
+page; a range over a B-tree field visits every matching key, because key order
+is not id order, and takes at most one page of ids from each.
 - `create_btree_index`, `create_bm25_index`, `create_hnsw_index`
 - `compact_btree_index`, `compact_bm25_index`
 - `flush` and `close`

@@ -124,7 +124,7 @@ Supporting crates:
 - `query_last_ids`（返回匹配的最大 ID——即由新到旧的游标分页）
 - `query_all_ids`（无上限；适用于正确性依赖于完整结果集的进程内调用方）
 
-有界查询保留匹配集哪一端的结果由所调用的方法决定，而非过滤条件的语法形态：仅 `_id < cursor` 与 `AND(user == u, _id < cursor)` 的分页行为完全一致。仅有 `_id` 过滤条件及其补集会按请求方向扫描 ID 集合并在满足一页后终止；B-Tree 字段过滤器遍历的是 Key 空间，其顺序与 ID 顺序不同，因此会完整评估后再裁剪至请求的一端。
+有界查询保留匹配集哪一端的结果由所调用的方法决定，而非过滤条件的语法形态：仅 `_id < cursor` 与 `AND(user == u, _id < cursor)` 的分页行为完全一致。仅有 `_id` 过滤条件及其补集会按请求方向扫描 ID 集合并在满足一页后终止；B-Tree 字段上的范围过滤会访问每个匹配的 Key（Key 的顺序与 ID 顺序不同），每个 Key 最多取一页 ID。
 - `create_btree_index`、`create_bm25_index`、`create_hnsw_index`
 - `compact_btree_index`、`compact_bm25_index`
 - `flush` 与 `close`

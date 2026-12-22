@@ -220,7 +220,7 @@ impl IndexRegistry {
 /// in ascending id order — the direction decides *which* ids a bounded query
 /// selects, not how they are ordered. Walks over the id set and over equality
 /// postings run in the requested direction and stop early; a B-tree range scan
-/// visits each matching key and keeps a bounded page across its postings.
+/// visits every matching key and takes at most a page of each posting.
 ///
 /// Deriving it from the filter instead is what made 0.11.0 return opposite
 /// pages for the same predicate depending on where it sat: a bare
