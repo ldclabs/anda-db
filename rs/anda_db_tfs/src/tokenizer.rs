@@ -362,6 +362,35 @@ mod tests {
         );
     }
 
+    /// Stems words that exercise the rules of the stemmer. If a new `frostem`
+    /// changes the digest, indexes built before can no longer find some words.
+    #[test]
+    fn stems_are_stable() {
+        let roots = "abil accept act adjust agre argu berr bless body care class commun \
+                     control conflat creat cri dai deci defens depend die dictat digit easi \
+                     electr ey feed form fli formal gener good hop hum intern know li lov \
+                     nation necess oper own paper plaster ponder prob proc queri relat repl \
+                     roll rust seem siz ski sky structur succ tann troubl univers use valu";
+        let suffixes = " s es ed er ers ing ings ly ied ies y al ally ance ence ation ational \
+                        ations ative ble bly e ee eed eedly edly ement ent ful fulness ibl ic \
+                        ical icate icity iful iness ion ional ionally ism ist ity ive iveness \
+                        ization ize izer less li ment ness ous ously ousness ogi ogist";
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        let mut stem = default_tokenizer();
+        for root in roots.split_whitespace() {
+            for suffix in suffixes.split(' ') {
+                let word = format!("{root}{suffix}");
+                let mut stream = stem.token_stream(&word);
+                while let Some(token) = stream.next() {
+                    for byte in token.text.bytes().chain(*b" ") {
+                        digest = (digest ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(digest, 0x5120_bc51_4bdc_d867, "{digest:#018x}");
+    }
+
     #[test]
     fn collect_tokens_counts_and_filters() {
         let counts = |only: Option<&[&str]>| {

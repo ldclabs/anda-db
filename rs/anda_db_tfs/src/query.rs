@@ -98,6 +98,8 @@ struct Parser<'a> {
     lexemes: Vec<Lexeme<'a>>,
     next: usize,
     operands: usize,
+    /// Groups opened past the depth budget and not closed yet.
+    dropped_groups: usize,
     too_deep: bool,
 }
 
@@ -132,6 +134,7 @@ impl<'a> Parser<'a> {
             lexemes,
             next: 0,
             operands: 0,
+            dropped_groups: 0,
             too_deep: false,
         }
     }
@@ -182,7 +185,7 @@ impl<'a> Parser<'a> {
         let mut operands = Vec::new();
         while let Some(lexeme) = self.peek() {
             let ends = match lexeme {
-                Lexeme::Close => depth > 0,
+                Lexeme::Close => self.dropped_groups == 0,
                 Lexeme::Word(_) => {
                     !operands.is_empty() && (self.at_operator("OR") || self.at_operator("AND"))
                 }
@@ -200,8 +203,11 @@ impl<'a> Parser<'a> {
                         self.next += 1;
                     }
                 }
-                Lexeme::Open => self.too_deep = true,
-                Lexeme::Close => {}
+                Lexeme::Open => {
+                    self.too_deep = true;
+                    self.dropped_groups += 1;
+                }
+                Lexeme::Close => self.dropped_groups -= 1,
             }
         }
         self.operands += operands.len();
@@ -422,9 +428,12 @@ mod tests {
         );
         assert_eq!(QueryType::parse(&format!("x{}", " )".repeat(100_000))), x);
 
-        // Past the depth budget an opening parenthesis is dropped.
+        // Past the depth budget a pair of parentheses is dropped, and what
+        // follows it is not.
         let query = format!("{}x", "(".repeat(1_000_000));
         assert_eq!(QueryType::parse(&query), x);
+        let query = format!("NOT {}x{} OR y", "(".repeat(70), ")".repeat(70));
+        assert_eq!(QueryType::parse(&query), QueryType::parse("NOT x OR y"));
         let _ = QueryType::parse(&")(".repeat(500_000));
     }
 

@@ -24,7 +24,7 @@ require the `anda_db_schema` and `anda_db_tfs` releases that add them.
   paragraphs:
   - flush after adding one document: 115 to 5 ms, 165 to 5 ms
   - written by it, compressed: 7.2 to 0.56 MB, 9.7 to 0.59 MB
-  - load: 85 to 21 ms, 119 to 33 ms; the one-time conversion takes 0.11 and 0.17 s
+  - load: 85 to 25 ms, 119 to 37 ms; the one-time conversion takes 0.11 and 0.17 s
   - whole index, compressed: 7.2 to 3.7 MB, 9.7 to 6.0 MB
   - memory: 62 to 40 MB, 98 to 64 MB
   - search for several common words: 2.3 to 0.37 ms, 0.87 to 0.22 ms
@@ -39,12 +39,20 @@ require the `anda_db_schema` and `anda_db_tfs` releases that add them.
   now whole words next to spaces or parentheses. Any number of surplus `)` is
   ignored, and an operator without operands is an ordinary word.
 - `anda_db_tfs`: no longer depends on `tantivy`, which removes 56 crates from
-  the lock file. The built-in tokenizers produce the same tokens, offsets and positions
-  as before, compared over 48 MB of text including every Unicode character.
-  Tokenizers and filters of the `tantivy` crate still work with
+  the lock file. The built-in tokenizers produce the same tokens, offsets and
+  positions as before, compared over 48 MB of text including every Unicode
+  character. Tokenizers and filters of the `tantivy` crate still work with
   `TokenizerChain`. The features `tantivy` and `tantivy-jieba` are gone;
   `default_tokenizer` is always available, and `jieba` or `full` enable
   `jieba_tokenizer`.
+- `anda_db_tfs`: uses `frostem` 3 and `jieba-rs` 0.12, which segments Chinese
+  about 15% faster and keeps its dictionary in 20 MB instead of 34 MB. Indexes
+  need no rebuild. English stems are unchanged for 236,000 dictionary words, and
+  so are the segments of the text above and of all 349,000 Jieba dictionary
+  words. `jieba-rs` now guesses unknown words with `f32` instead of `f64`
+  probabilities, so a run of characters with two equally likely splits can come
+  out differently: about 1 in 100,000 runs of random characters, and 3 in 100
+  runs that only repeat two characters at random.
 - `anda_db_tfs`: a smaller API.
   - `BM25Index::load_all(tokenizer, metadata, concurrency, f)` is the only way
     to load and is strict. `load_all_strict`, `load_all_strict_concurrent`,

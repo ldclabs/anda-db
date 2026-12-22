@@ -92,12 +92,13 @@ log = { version = "0.4", default-features = false, features = [
   "kv_serde",
 ] }
 tantivy-tokenizer-api = { version = "0.7", default-features = false }
-# A new minor version of frostem changes stems, and with them the tokens that
-# existing BM25 indexes hold. Take one only together with an index rebuild.
-frostem = { version = "~1.20260821", default-features = false, features = [
+# The tokens in existing BM25 indexes come from these two. frostem releases a
+# new minor version whenever any language changes, so it is pinned; take a new
+# one only if the token tests of anda_db_tfs still pass.
+frostem = { version = "~3.20261220", default-features = false, features = [
   "english",
 ] }
-jieba-rs = "0.11"
+jieba-rs = "0.12"
 structured-logger = { version = "1", default-features = false }
 smallvec = { version = "1.15", default-features = false }
 criterion = { version = "0.8", default-features = false }

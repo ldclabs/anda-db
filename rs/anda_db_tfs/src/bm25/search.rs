@@ -508,25 +508,26 @@ impl Evaluator<'_> {
             Plan::And(operands) => {
                 let mut result: Option<Hits> = None;
                 for operand in operands {
-                    let Some(mut matched) = result else {
-                        result = Some(self.evaluate(operand, index, bucket, allowed)?);
-                        continue;
+                    let matched = match result.take() {
+                        None => self.evaluate(operand, index, bucket, allowed)?,
+                        // Each operand only looks at what the others left.
+                        Some(mut matched) => {
+                            if let Plan::Not(inner) = operand {
+                                self.exclude(&mut matched, inner, index, bucket);
+                            } else if let Some(hits) =
+                                self.evaluate(operand, index, bucket, Some(&matched.matched))
+                            {
+                                matched.restrict(|word| hits.matched[word]);
+                                matched.add(&hits);
+                                self.release(hits);
+                            } else {
+                                self.release(matched);
+                                return None;
+                            }
+                            matched
+                        }
                     };
-                    // Each operand only looks at what the others left.
-                    if let Plan::Not(inner) = operand {
-                        self.exclude(&mut matched, inner, index, bucket);
-                    } else {
-                        let Some(hits) =
-                            self.evaluate(operand, index, bucket, Some(&matched.matched))
-                        else {
-                            self.release(matched);
-                            return None;
-                        };
-                        matched.restrict(|word| hits.matched[word]);
-                        matched.add(&hits);
-                        self.release(hits);
-                    }
-                    if matched.matched.iter().all(|&word| word == 0) {
+                    if matched.matched.iter().all(|word| *word == 0) {
                         self.release(matched);
                         return None;
                     }
@@ -555,11 +556,11 @@ impl Evaluator<'_> {
             let Some(postings) = term.postings[index] else {
                 continue;
             };
+            let hits = result.get_or_insert_with(|| blank(&mut self.idle, bucket));
             for &(slot, freq) in postings {
                 if allowed.is_some_and(|allowed| !has(allowed, slot)) {
                     continue;
                 }
-                let hits = result.get_or_insert_with(|| blank(&mut self.idle, bucket));
                 let slot = slot as usize;
                 let freq = freq as f32;
                 let length = bucket.lengths[slot] as f32;
@@ -618,6 +619,8 @@ fn has(slots: &[u64], slot: u32) -> bool {
         .is_some_and(|word| word >> (slot % 64) & 1 == 1)
 }
 
+// Called for every 64 documents of a bucket, most of which match nothing.
+#[inline(always)]
 fn for_each_bit(word: usize, mut bits: u64, mut f: impl FnMut(usize)) {
     while bits != 0 {
         f(word * 64 + bits.trailing_zeros() as usize);

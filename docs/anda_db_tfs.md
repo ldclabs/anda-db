@@ -219,7 +219,7 @@ All tokenizers implement `tantivy_tokenizer_api::Tokenizer`:
 
 Words of 32 or more **bytes** (not characters) are dropped, before the case conversion. `collect_tokens` also drops tokens of a single byte, which removes isolated ASCII letters and digits; a Chinese character has at least 3 bytes.
 
-> **Tokens are part of the index format.** A document is found, and removed efficiently, only if its text still splits into the tokens that were indexed. The two built-in tokenizers produce exactly what the `tantivy` pipeline of earlier releases produced, and tests pin their output. The stemmer (`frostem`) is therefore pinned to one version of its algorithms in the workspace manifest.
+> **Tokens are part of the index format.** A document is found, and removed efficiently, only if its text still splits into the tokens that were indexed. The two built-in tokenizers produce what the `tantivy` pipeline of earlier releases produced. `frostem` (stems) and `jieba-rs` (segments) decide the tokens, so update them only if the token tests in `src/tokenizer.rs` still pass. `frostem` releases a new minor version whenever any language changes and is pinned to one in the workspace manifest.
 
 ---
 
