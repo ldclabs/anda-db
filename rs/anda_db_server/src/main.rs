@@ -17,10 +17,12 @@
 //! ```
 
 use anda_db_server::{AppState, ServerOptions, build_router, state::check_startup_api_key};
-use anda_object_store::{MetaStore, MetaStoreBuilder};
+use anda_object_store::{GarbageCollectionOptions, MetaStore, MetaStoreBuilder};
 use axum::BoxError;
 use clap::{Parser, Subcommand};
-use object_store::{ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory};
+use object_store::{
+    ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory, path::Path,
+};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use structured_logger::{Builder, async_json::new_writer, get_env_level};
 use tokio::signal;
@@ -167,10 +169,11 @@ async fn main() -> Result<(), BoxError> {
     let shutdown = CancellationToken::new();
     let gc_task = local.map(|store| {
         let cancel = shutdown.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
-                _ = collect_garbage(store) => {}
+                _ = collect_garbage(store, &state) => {}
             }
         })
     });
@@ -223,13 +226,18 @@ async fn main() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Deletes payload files that an interrupted write left unreferenced. This is
-/// safe beside the service and costs one metadata read per payload file.
-async fn collect_garbage(store: MetaStore<LocalFileSystem>) {
-    match store.collect_garbage().await {
-        Ok(0) => {}
-        Ok(n) => log::info!("deleted {n} unreferenced payload files"),
-        Err(err) => log::warn!("failed to collect storage garbage: {err}"),
+/// Only open databases share this writer's in-flight payload registry.
+async fn collect_garbage(store: MetaStore<impl ObjectStore>, state: &AppState) {
+    for name in state.db_names().await {
+        let options = GarbageCollectionOptions {
+            prefix: Some(Path::from(name.as_str())),
+            ..Default::default()
+        };
+        match store.collect_garbage_with_options(options).await {
+            Ok(0) => {}
+            Ok(n) => log::info!("deleted {n} unreferenced payload files in {name}"),
+            Err(err) => log::warn!("failed to collect storage garbage in {name}: {err}"),
+        }
     }
 }
 
@@ -258,4 +266,34 @@ async fn shutdown_signal() {
     }
 
     log::warn!("received termination signal, starting graceful shutdown");
+}
+
+#[tokio::test]
+async fn startup_gc_only_collects_open_databases() {
+    use anda_db_server::state::OpenMode;
+    use object_store::ObjectStoreExt;
+
+    let raw = InMemory::new();
+    let store = MetaStoreBuilder::new(raw.clone(), 100).build();
+    let options = ServerOptions {
+        primary_db: "primary".into(),
+        ..Default::default()
+    };
+    let state = AppState::connect(Arc::new(store.clone()), options)
+        .await
+        .unwrap();
+    state
+        .register_db(OpenMode::Create, "second", None, None)
+        .await
+        .unwrap();
+    let [first, second, other] =
+        ["data/primary/a", "data/second/b", "data/other/c"].map(Path::from);
+    for key in [&first, &second, &other] {
+        raw.put(key, "payload".into()).await.unwrap();
+    }
+    collect_garbage(store, &state).await;
+    assert!(raw.head(&first).await.is_err());
+    assert!(raw.head(&second).await.is_err());
+    assert!(raw.head(&other).await.is_ok());
+    state.shutdown().await.unwrap();
 }

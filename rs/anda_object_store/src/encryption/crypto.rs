@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteArray;
 use std::{ops::Range, sync::Arc};
 
-use super::ranges::{aligned_range, decrypt_chunk, decrypt_span, read_ranges, retain};
+use super::ranges::{aligned_range, decrypt_chunk, decrypt_span, read_ranges};
 use crate::{
-    codec::{Codec, SidecarMeta},
+    codec::{Codec, SidecarMeta, retain},
     generation::{commit_e_tag, unix_ms},
     limits::{MetadataLimits, limit_error},
     upload::CiphertextParts,
@@ -130,6 +130,10 @@ impl SidecarMeta for Metadata {
 
     fn inline(&self) -> Option<&Bytes> {
         self.inline.as_ref()
+    }
+
+    fn take_inline(&mut self) -> Option<Bytes> {
+        self.inline.take()
     }
 
     fn cache_weight(&self) -> usize {

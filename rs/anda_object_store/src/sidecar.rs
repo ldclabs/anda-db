@@ -66,12 +66,13 @@ impl<M: Send + Sync + 'static> Drop for CommitGuard<'_, M> {
     }
 }
 
-pub(crate) struct CommitResult<M> {
-    meta: Arc<M>,
-    extensions: Extensions,
+/// Only the document is cached. Response extensions belong to one request.
+pub(crate) struct MetaResult<M> {
+    pub(crate) meta: Arc<M>,
+    pub(crate) extensions: Extensions,
 }
 
-impl<M: SidecarMeta> CommitResult<M> {
+impl<M: SidecarMeta> MetaResult<M> {
     pub(crate) fn into_put_result(self) -> PutResult {
         PutResult {
             e_tag: self.meta.e_tag().map(String::from),
@@ -240,10 +241,11 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
     /// Whether a put of `size` bytes goes into the metadata document. Tags
     /// and attributes describe a backend payload object, so they need one.
     pub(crate) fn inlines(&self, size: u64, options: &PutOptions) -> bool {
-        self.inline_limit > 0
-            && size <= self.inline_limit
-            && options.attributes.is_empty()
-            && options.tags == TagSet::default()
+        self.fits_inline(size) && options.attributes.is_empty() && options.tags == TagSet::default()
+    }
+
+    fn fits_inline(&self, size: u64) -> bool {
+        self.inline_limit > 0 && size <= self.inline_limit
     }
 
     fn validate_meta(&self, location: &Path, meta: &C::Meta) -> Result<()> {
@@ -285,19 +287,20 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
     pub(crate) async fn put_new_generation(
         &self,
         location: &Path,
+        generation: &str,
         payload: PutPayload,
         mut options: PutOptions,
-    ) -> Result<(String, InFlightGuard)> {
-        let (generation, guard) = self.allocate_generation(location);
+    ) -> Result<InFlightGuard> {
+        let guard = self.track_in_flight(location, generation);
         options.mode = PutMode::Overwrite;
         self.store
             .put_opts(
-                &self.generation_path(location, &generation),
+                &self.generation_path(location, generation),
                 payload,
                 options,
             )
             .await?;
-        Ok((generation, guard))
+        Ok(guard)
     }
 
     /// Registers `(location, generation)` as **in-flight**: its payload is
@@ -375,9 +378,9 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         &self,
         location: &Path,
         extensions: Extensions,
-    ) -> Result<bytes::Bytes> {
+    ) -> Result<(bytes::Bytes, Extensions)> {
         let meta_path = self.meta_path(location);
-        let data = self
+        let mut data = self
             .store
             .get_opts(
                 &meta_path,
@@ -397,10 +400,11 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         if data.meta.size > self.codec.limits().max_metadata_bytes as u64 {
             return Err(limit_error(C::NAME, "metadata byte limit exceeded"));
         }
+        let reply = std::mem::take(&mut data.extensions);
         if !matches!(data.payload, GetResultPayload::Stream(_)) {
             // A local file. This is one blocking read of its checked size,
             // where the stream would take one per 8 KiB.
-            return data.bytes().await;
+            return Ok((data.bytes().await?, reply));
         }
         let mut stream = data.into_stream();
         let mut bytes = bytes::BytesMut::new();
@@ -416,7 +420,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes.freeze())
+        Ok((bytes.freeze(), reply))
     }
 
     /// Deserializes a metadata document fetched by
@@ -442,7 +446,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
             return Ok(Committed::Valid(meta));
         }
         match self.fetch_meta_bytes(location, extensions).await {
-            Ok(data) => Ok(match self.decode_valid_meta(location, &data) {
+            Ok((data, _)) => Ok(match self.decode_valid_meta(location, &data) {
                 Ok(meta) => Committed::Valid(Arc::new(meta)),
                 Err(err) => Committed::Invalid(err),
             }),
@@ -465,7 +469,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         &self,
         location: &Path,
         extensions: Extensions,
-    ) -> Result<Arc<C::Meta>> {
+    ) -> Result<MetaResult<C::Meta>> {
         Ok(self
             .cached_meta(location, extensions, false)
             .await?
@@ -479,11 +483,16 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         location: &Path,
         extensions: Extensions,
         listing: bool,
-    ) -> Result<Option<Arc<C::Meta>>> {
+    ) -> Result<Option<MetaResult<C::Meta>>> {
+        let mut reply = Extensions::default();
         if let Some(meta) = self.meta_cache.get(location).await {
-            return Ok(Some(meta));
+            return Ok(Some(MetaResult {
+                meta,
+                extensions: reply,
+            }));
         }
 
+        let reply_out = &mut reply;
         let rt = self
             .meta_cache
             .entry(location.clone())
@@ -494,7 +503,10 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
                     return Ok(Op::Nop);
                 }
                 let bytes = match self.fetch_meta_bytes(location, extensions).await {
-                    Ok(bytes) => bytes,
+                    Ok((bytes, extensions)) => {
+                        *reply_out = extensions;
+                        bytes
+                    }
                     Err(Error::NotFound { .. }) if listing => return Ok(Op::Nop),
                     Err(err) => return Err(err),
                 };
@@ -513,7 +525,10 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
                 Ok::<_, Error>(Op::Put(Arc::new(meta)))
             })
             .await?;
-        Ok(rt.into_entry().map(|entry| entry.value().clone()))
+        Ok(rt.into_entry().map(|entry| MetaResult {
+            meta: entry.into_value(),
+            extensions: reply,
+        }))
     }
 
     /// Resolves the commit that replaced `stale`, whose payload turned out to
@@ -529,18 +544,23 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         location: &Path,
         stale: &C::Meta,
         extensions: Extensions,
-    ) -> Result<Arc<C::Meta>> {
+    ) -> Result<MetaResult<C::Meta>> {
         let stale = &CommitIdentity::from_meta(stale);
+        let mut reply = Extensions::default();
         // An in-process commit is cached already. Taking it from there does
         // not wait for a writer, which holds the section for its whole put.
         if let Some(meta) = self.meta_cache.get(location).await
             && CommitIdentity::from_meta(&*meta) != *stale
         {
-            return Ok(meta);
+            return Ok(MetaResult {
+                meta,
+                extensions: reply,
+            });
         }
 
         let mut missing = None;
         let missing_out = &mut missing;
+        let reply_out = &mut reply;
         let rt = self
             .meta_cache
             .entry(location.clone())
@@ -549,7 +569,10 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
                     return Ok(Op::Nop);
                 }
                 match self.fetch_meta_bytes(location, extensions).await {
-                    Ok(bytes) => Ok(Op::Put(Arc::new(self.decode_valid_meta(location, &bytes)?))),
+                    Ok((bytes, extensions)) => {
+                        *reply_out = extensions;
+                        Ok(Op::Put(Arc::new(self.decode_valid_meta(location, &bytes)?)))
+                    }
                     Err(err @ Error::NotFound { .. }) => {
                         *missing_out = Some(err);
                         Ok(Op::Remove)
@@ -560,7 +583,10 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
             .await?;
         match missing {
             Some(err) => Err(err),
-            None => Ok(rt.unwrap().value().clone()),
+            None => Ok(MetaResult {
+                meta: rt.unwrap().into_value(),
+                extensions: reply,
+            }),
         }
     }
 
@@ -573,27 +599,28 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         &self,
         location: &Path,
         extensions: Extensions,
-        mut read: impl FnMut(Arc<C::Meta>) -> Fut,
+        mut read: impl FnMut(Arc<C::Meta>, Extensions) -> Fut,
     ) -> Result<R>
     where
         Fut: Future<Output = Result<R>>,
     {
-        let mut meta = self.get_meta(location, extensions.clone()).await?;
+        let mut loaded = self.get_meta(location, extensions.clone()).await?;
         loop {
-            let source = match read(meta.clone()).await {
+            let source = match read(loaded.meta.clone(), loaded.extensions).await {
                 Err(Error::NotFound { source, .. }) => source,
                 result => return result,
             };
             let current = self
-                .refresh_meta(location, &meta, extensions.clone())
+                .refresh_meta(location, &loaded.meta, extensions.clone())
                 .await?;
-            if CommitIdentity::from_meta(&*current) == CommitIdentity::from_meta(&*meta) {
+            if CommitIdentity::from_meta(&*current.meta) == CommitIdentity::from_meta(&*loaded.meta)
+            {
                 return Err(Error::NotFound {
                     path: location.to_string(),
                     source,
                 });
             }
-            meta = current;
+            loaded = current;
         }
     }
 
@@ -628,7 +655,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         create: bool,
         extensions: Extensions,
         f: F,
-    ) -> Result<CommitResult<C::Meta>>
+    ) -> Result<MetaResult<C::Meta>>
     where
         F: AsyncFnOnce(Option<&C::Meta>) -> Result<C::Meta>,
     {
@@ -656,7 +683,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
                         source: "object already exists".into(),
                     });
                 }
-                let val = match current {
+                let mut val = match current {
                     Committed::Valid(cur) => {
                         *replaced_out = self.referenced_payload(location, &cur);
                         f(Some(&cur)).await?
@@ -677,11 +704,32 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
                     Committed::Missing => f(None).await?,
                 };
 
-                let size = cbor2::serialized_size(&val).map_err(|err| Error::Generic {
-                    store: C::NAME,
-                    source: err.into(),
-                })?;
-                if size > self.codec.limits().max_metadata_bytes as u64 {
+                let encoded_size = |meta: &C::Meta| {
+                    cbor2::serialized_size(meta).map_err(|err| Error::Generic {
+                        store: C::NAME,
+                        source: err.into(),
+                    })
+                };
+                let limit = self.codec.limits().max_metadata_bytes as u64;
+                let mut size = encoded_size(&val)?;
+                let _flight;
+                // Tags can leave too little room for an inline put. A copy
+                // may also come from a store with a higher inline limit.
+                if (size > limit || !self.fits_inline(val.size()))
+                    && let Some(bytes) = val.take_inline()
+                {
+                    let generation = val.generation().expect("new commits carry a generation");
+                    let options = PutOptions {
+                        extensions: extensions.clone(),
+                        ..Default::default()
+                    };
+                    _flight = self
+                        .put_new_generation(location, generation, bytes.into(), options)
+                        .await?;
+                    self.codec.seal(location, &mut val)?;
+                    size = encoded_size(&val)?;
+                }
+                if size > limit {
                     return Err(limit_error(C::NAME, "metadata byte limit exceeded"));
                 }
                 let mut data = Vec::with_capacity(size as usize);
@@ -737,7 +785,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         {
             self.best_effort_delete(&old).await;
         }
-        Ok(CommitResult {
+        Ok(MetaResult {
             meta: rt,
             extensions: reply,
         })
@@ -760,7 +808,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         mut meta: C::Meta,
         baseline: &mut PublicationBaseline,
         extensions: Extensions,
-    ) -> Result<CommitResult<C::Meta>> {
+    ) -> Result<MetaResult<C::Meta>> {
         let retry = baseline.is_some();
         let baseline_out = baseline;
         self.update_meta_with(location, false, extensions.clone(), async |current| {
@@ -829,7 +877,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
                 // while holding the same per-key lock as writers before
                 // deleting a materialized generation.
                 let cache_op = match self.fetch_meta_bytes(location, extensions).await {
-                    Ok(data) => {
+                    Ok((data, _)) => {
                         let current = self.decode_valid_meta(location, &data)?;
                         if current.generation() == Some(generation) {
                             return Err(Error::Precondition {
@@ -1014,7 +1062,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         Ok(self
             .cached_meta(&location, Extensions::default(), true)
             .await?
-            .map(|meta| {
+            .map(|MetaResult { meta, .. }| {
                 committed_object_meta(&location, &*meta)
                     .unwrap_or_else(|| backend_object_meta(&location, &*meta, &obj))
             }))
@@ -1096,7 +1144,7 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         create: bool,
         extensions: Extensions,
     ) -> Result<(Arc<C::Meta>, String, Option<InFlightGuard>)> {
-        self.with_payload(from, extensions.clone(), |src| {
+        self.with_payload(from, extensions.clone(), |src, _| {
             let extensions = extensions.clone();
             async move {
                 if src.inline().is_some() {

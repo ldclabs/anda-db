@@ -8,11 +8,11 @@ use anda_db::{
     storage::StorageConfig,
     unix_ms,
 };
-use anda_object_store::{MetaStore, MetaStoreBuilder};
+use anda_object_store::{GarbageCollectionOptions, MetaStore, MetaStoreBuilder};
 use axum::BoxError;
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
-use object_store::{ObjectStore, local::LocalFileSystem, memory::InMemory};
+use object_store::{ObjectStore, local::LocalFileSystem, memory::InMemory, path::Path};
 use std::{fs::File, io, net::SocketAddr, sync::Arc, time::Duration};
 use structured_logger::{Builder, async_json::new_writer, get_env_level};
 use tokio::{signal, task::JoinHandle};
@@ -189,10 +189,11 @@ async fn main() -> Result<(), BoxError> {
 
     let gc_task = backend.local.clone().map(|store| {
         let cancel = background_cancel.clone();
+        let prefix = Path::from(db.name());
         tokio::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
-                _ = collect_garbage(store) => {}
+                _ = collect_garbage(store, prefix) => {}
             }
         })
     });
@@ -397,10 +398,13 @@ struct StorageBackend {
     _writer_lock: Option<File>,
 }
 
-/// Deletes payload files that an interrupted write left unreferenced. This is
-/// safe beside the service and costs one metadata read per payload file.
-async fn collect_garbage(store: MetaStore<LocalFileSystem>) {
-    match store.collect_garbage().await {
+/// Other databases under the same root may have independent writers.
+async fn collect_garbage(store: MetaStore<LocalFileSystem>, prefix: Path) {
+    let options = GarbageCollectionOptions {
+        prefix: Some(prefix),
+        ..Default::default()
+    };
+    match store.collect_garbage_with_options(options).await {
         Ok(0) => {}
         Ok(n) => log::info!("deleted {n} unreferenced payload files"),
         Err(err) => log::warn!("failed to collect storage garbage: {err}"),
@@ -497,6 +501,22 @@ mod tests {
                 .to_string();
             assert!(err.contains("out of range"), "unexpected error: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn startup_gc_leaves_other_namespaces_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let local = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        let store = MetaStoreBuilder::new(local, 100).build();
+        let own = root.path().join("data/anda_db/orphan");
+        let other = root.path().join("data/other/payload");
+        for file in [&own, &other] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"payload").unwrap();
+        }
+        collect_garbage(store, Path::from("anda_db")).await;
+        assert!(!own.exists());
+        assert!(other.exists());
     }
 
     #[tokio::test]

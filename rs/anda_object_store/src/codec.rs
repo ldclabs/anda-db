@@ -8,6 +8,15 @@ use object_store::{path::Path, *};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{ops::Range, sync::Arc};
 
+/// Copy out a small result so it does not pin an entire payload or crypto batch.
+pub(crate) fn retain(bytes: &Bytes, range: Range<usize>) -> Bytes {
+    if range.len() >= bytes.len().div_ceil(2) {
+        bytes.slice(range)
+    } else {
+        Bytes::copy_from_slice(&bytes[range])
+    }
+}
+
 /// The metadata document at `meta/<location>`, an object's commit point.
 ///
 /// Each implementor owns its serialized representation, so both wrappers keep
@@ -30,6 +39,9 @@ pub trait SidecarMeta: Clone + Serialize + DeserializeOwned + Send + Sync + 'sta
     /// The stored payload bytes of a small object. Such an object has no
     /// payload of its own in the backend.
     fn inline(&self) -> Option<&Bytes>;
+
+    /// Moves the stored bytes to a separate payload when they cannot stay inline.
+    fn take_inline(&mut self) -> Option<Bytes>;
 
     /// Estimated memory held by a cached document.
     fn cache_weight(&self) -> usize;

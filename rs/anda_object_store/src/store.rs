@@ -1,7 +1,7 @@
 //! The [`ObjectStore`] surface both wrappers share.
 
 use crate::{
-    codec::{Codec, SidecarMeta},
+    codec::{Codec, SidecarMeta, retain},
     generation::new_generation,
     limits::{GarbageCollectionOptions, limit_error},
     sidecar::{
@@ -85,6 +85,7 @@ impl<T: ObjectStore, C: Codec> Store<T, C> {
         &self,
         location: &Path,
         meta: Arc<C::Meta>,
+        reply: Extensions,
         mut options: GetOptions,
     ) -> Result<GetResult> {
         let core = &self.inner;
@@ -125,7 +126,7 @@ impl<T: ObjectStore, C: Codec> Store<T, C> {
             let object = object
                 .ok_or_else(|| limit_error(C::NAME, "invalid commit timestamp in metadata"))?;
             let data = core.codec.decode_inline(location, &meta, data)?;
-            let data = data.slice(range.start as usize..range.end as usize);
+            let data = retain(&data, range.start as usize..range.end as usize);
             return Ok(GetResult {
                 payload: GetResultPayload::Stream(
                     futures::stream::once(async move { Ok(data) }).boxed(),
@@ -133,7 +134,7 @@ impl<T: ObjectStore, C: Codec> Store<T, C> {
                 range,
                 meta: object,
                 attributes: Attributes::default(),
-                extensions: Extensions::default(),
+                extensions: reply,
             });
         }
 
@@ -182,16 +183,17 @@ impl<T: ObjectStore, C: Codec> ObjectStore for Store<T, C> {
                 }
                 let mut encoder = codec.encoder();
                 let data = codec.encode(&mut encoder, payload, location)?;
-                let (generation, inline) = if core.inlines(size, &opts) {
+                let generation = new_generation(location);
+                let inline = if core.inlines(size, &opts) {
                     // An own copy: the cache must not pin a larger buffer the
                     // caller's payload may be a slice of.
-                    let data = Bytes::copy_from_slice(&Bytes::from(data));
-                    (new_generation(location), Some(data))
+                    Some(Bytes::copy_from_slice(&Bytes::from(data)))
                 } else {
-                    let (generation, in_flight) =
-                        core.put_new_generation(location, data, opts).await?;
-                    *in_flight_out = Some(in_flight);
-                    (generation, None)
+                    *in_flight_out = Some(
+                        core.put_new_generation(location, &generation, data, opts)
+                            .await?,
+                    );
+                    None
                 };
                 let mut meta = codec.commit(encoder, size, generation, inline);
                 codec.seal(location, &mut meta)?;
@@ -230,8 +232,8 @@ impl<T: ObjectStore, C: Codec> ObjectStore for Store<T, C> {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let extensions = options.extensions.clone();
         self.inner
-            .with_payload(location, extensions, |meta| {
-                self.read_object(location, meta, options.clone())
+            .with_payload(location, extensions, |meta, reply| {
+                self.read_object(location, meta, reply, options.clone())
             })
             .await
     }
@@ -241,13 +243,13 @@ impl<T: ObjectStore, C: Codec> ObjectStore for Store<T, C> {
             return Ok(Vec::new());
         }
         let core = &self.inner;
-        core.with_payload(location, Extensions::default(), |meta| async move {
+        core.with_payload(location, Extensions::default(), |meta, _| async move {
             validate_ranges(C::NAME, ranges, meta.size())?;
             if let Some(data) = meta.inline() {
                 let data = core.codec.decode_inline(location, &meta, data)?;
                 return Ok(ranges
                     .iter()
-                    .map(|range| data.slice(range.start as usize..range.end as usize))
+                    .map(|range| retain(&data, range.start as usize..range.end as usize))
                     .collect());
             }
             let payload = core.payload_path(location, meta.generation());

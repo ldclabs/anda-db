@@ -1149,7 +1149,7 @@ async fn metadata_resource_limits_apply_to_read_write_and_multipart() {
 
 #[tokio::test]
 async fn options_and_response_extensions_follow_logical_operations() {
-    for encrypted in [false, true] {
+    for (encrypted, inline_limit) in [(false, 0), (true, 0), (false, 1024), (true, 1024)] {
         let controls = Arc::new(Controls::default());
         let backend = ProbeStore {
             inner: InMemory::new(),
@@ -1159,13 +1159,13 @@ async fn options_and_response_extensions_follow_logical_operations() {
         let store: Box<dyn ObjectStore> = if encrypted {
             Box::new(
                 EncryptedStoreBuilder::with_secret(backend, 0, [0; 32])
-                    .with_inline_limit(0)
+                    .with_inline_limit(inline_limit)
                     .build(),
             )
         } else {
             Box::new(
                 MetaStoreBuilder::new(backend, 0)
-                    .with_inline_limit(0)
+                    .with_inline_limit(inline_limit)
                     .build(),
             )
         };

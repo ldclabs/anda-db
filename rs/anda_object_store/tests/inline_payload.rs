@@ -3,6 +3,7 @@
 
 use anda_object_store::{
     EncryptedStoreBuilder, FaultKind, FaultOp, FaultRule, FaultStore, MetaStoreBuilder,
+    MetadataLimits,
 };
 use bytes::Bytes;
 use futures::TryStreamExt;
@@ -176,6 +177,83 @@ fn tagged() -> PutOptions {
     let mut tags = TagSet::default();
     tags.push("kind", "doc");
     tags.into()
+}
+
+#[tokio::test]
+async fn tiny_ranges_release_the_inline_buffer() {
+    for encrypted in [false, true] {
+        let store = open(&InMemory::new(), encrypted);
+        let path = Path::from("db/doc");
+        store.put(&path, vec![7; LIMIT].into()).await.unwrap();
+        let single = store.get_range(&path, 1..2).await.unwrap();
+        let ranges = store.get_ranges(&path, &[2..3, 4..5]).await.unwrap();
+        for bytes in [single].into_iter().chain(ranges) {
+            assert_eq!(bytes.as_ref(), &[7]);
+            assert!(bytes.try_into_mut().unwrap().capacity() <= 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_small_put_can_use_a_separate_payload_to_fit_the_metadata_budget() {
+    for encrypted in [false, true] {
+        let backend = InMemory::new();
+        let limits = MetadataLimits {
+            max_metadata_bytes: if encrypted { 1024 } else { 200 },
+            ..Default::default()
+        };
+        let store: Backend = if encrypted {
+            Arc::new(
+                EncryptedStoreBuilder::with_secret(backend.clone(), 100, [7; 32])
+                    .with_chunk_size(8)
+                    .with_metadata_limits(limits)
+                    .build(),
+            )
+        } else {
+            Arc::new(
+                MetaStoreBuilder::new(backend.clone(), 100)
+                    .with_metadata_limits(limits)
+                    .build(),
+            )
+        };
+        let path = Path::from("db/doc");
+        let value = vec![7; if encrypted { 320 } else { 100 }];
+        store.put(&path, value.clone().into()).await.unwrap();
+        assert_eq!(paths(&backend, "gen").await.len(), 1);
+        assert_eq!(read(&open(&backend, encrypted), &path).await, value);
+    }
+}
+
+#[tokio::test]
+async fn copying_an_inline_source_respects_the_current_limit() {
+    for encrypted in [false, true] {
+        let backend = InMemory::new();
+        let [a, b, c] = ["db/a", "db/b", "db/c"].map(Path::from);
+        open(&backend, encrypted)
+            .put(&a, SMALL.into())
+            .await
+            .unwrap();
+        let store: Backend = if encrypted {
+            Arc::new(
+                EncryptedStoreBuilder::with_secret(backend.clone(), 100, [7; 32])
+                    .with_inline_limit(0)
+                    .build(),
+            )
+        } else {
+            Arc::new(
+                MetaStoreBuilder::new(backend.clone(), 100)
+                    .with_inline_limit(0)
+                    .build(),
+            )
+        };
+        store.copy(&a, &b).await.unwrap();
+        store.rename(&a, &c).await.unwrap();
+        assert_eq!(paths(&backend, "gen").await.len(), 2);
+        let reopened = open(&backend, encrypted);
+        for path in [&b, &c] {
+            assert_eq!(read(&reopened, path).await, SMALL);
+        }
+    }
 }
 
 #[tokio::test]

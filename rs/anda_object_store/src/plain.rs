@@ -186,6 +186,10 @@ impl SidecarMeta for Metadata {
         self.inline.as_ref()
     }
 
+    fn take_inline(&mut self) -> Option<Bytes> {
+        self.inline.take()
+    }
+
     fn cache_weight(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.inline.as_ref().map_or(0, Bytes::len)

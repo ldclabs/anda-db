@@ -17,6 +17,8 @@ data/<key>       旧版无 generation 标记元数据所对应的遗留 payload
 
 小对象的 put 只有一次后端写入：元数据文档自带 payload，没有第二个对象需要写入、读取或清理。较大对象的 put 先写入新的 generation payload，发布对应的元数据，随后以尽力而为的方式移除被替换的旧 payload。两个 builder 都可以用 `with_inline_limit(bytes)` 调整 16 KiB 的上限；设为 `0` 时每个对象都有独立 payload，与 0.15 之前相同。无论如何设置，读取都兼容两种形式。分块上传以及带有 attributes 或 tags 的 put 始终使用独立 payload。该上限还会被限制在 `max_metadata_bytes` 的一半以内。
 
+如果内联后文档超过元数据字节预算，写入会改用独立 payload。复制或重命名内联对象时也会遵守当前的内联上限。
+
 每个 generation 路径都是全新的，因此 payload 的 put、复制与分块上传都以覆盖模式单次写入：不做存在性探测、不用条件创建、也不做碰撞重试。下文的 128 位随机盐加进程级序号使碰撞概率可以忽略，单写入进程契约则排除了同一 key 上的外部写入者。
 
 分块上传 (Multipart) 会先分配并注册全新 ID，随后直接启动后端的上传流程。它不会在磁盘持久化零字节的占位对象，因此中止操作 (abort) 或初始化失败绝不会泄露占位文件或产生多余的对象版本。在所有情况下，元数据始终是逻辑层面的唯一提交点。
@@ -150,7 +152,7 @@ Abort 操作在底层后端清理完成后才将句柄标记为 aborted，因此
 
 GC 列举 `gen/` 与 `data/` 下的 payload 对象，并在按 key 变更锁保护下重新读取、认证该 key 的元数据，逐个核对。未被文档引用的 payload 在同一临界区内删除。内存占用恒定；小对象没有 payload 对象，因此没有任何开销。每个 payload 读取一次元数据。出错时立即停止，此前删除的都是已核实的垃圾。
 
-同进程内的读写可以与 GC 并发，因此服务可以在打开存储后于后台执行，本工作区的两个 server 即是如此。
+同进程内的读写可以与 GC 并发。两个服务均在启动后于后台执行 GC，只回收已成功打开的数据库前缀下的文件。未指定前缀时，GC 会将整个存储空间视为自己管理的范围，包括 `data/` 下的所有文件。
 
 无法识别的 generation ID、在 GC 开始时或之后生成的 generation，以及已注册的在途 payload 均会被安全跳过。对于可解码但未通过认证、或结构非法的异常文档，系统采取保守策略（与完全无法解码的元数据相同）：保留其所有的 payload。拉取失败将直接中止 GC。
 
@@ -160,7 +162,7 @@ GC 列举 `gen/` 与 `data/` 下的 payload 对象，并在按 key 变更锁保�
 
 ## 请求上下文与错误处理
 
-调用方的 Extensions 会透传至元数据 get/put 子请求，以及支持 Extensions 的 payload API（包括 copy 与 multipart 发布）。Get 结果保留 payload 响应的 Extensions。Put/complete 结果暴露元数据提交响应的 Extensions。带分隔符的 listing 保留后端 listing 响应的 Extensions。
+调用方的 Extensions 会透传至元数据 get/put 子请求，以及支持 Extensions 的 payload API（包括 copy 与 multipart 发布）。Get 结果保留 payload 响应的 Extensions。内联对象读取保留本次元数据 GET 响应的 Extensions，直接命中缓存时则返回空 Extensions。Put/complete 结果暴露元数据提交响应的 Extensions。带分隔符的 listing 保留后端 listing 响应的 Extensions。
 
 ObjectStore 的 delete/list/get_ranges 接口不携带请求 Extensions；不要依赖它们实现每次命中元数据缓存时都必须执行的鉴权。鉴权应配置在调用方与 store 的边界处。
 

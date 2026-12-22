@@ -22,8 +22,10 @@ larger object writes a new generation, publishes its metadata, then removes the
 replaced payload best-effort. `with_inline_limit(bytes)` on either builder
 changes the 16 KiB limit; `0` gives every object its own payload, as before
 0.15. Reads accept both forms at any setting. Multipart uploads, and puts that
-carry attributes or tags, always get their own payload. The limit is also kept
-below half of `max_metadata_bytes`.
+carry attributes or tags, always get their own payload. The inline limit is
+capped at half of `max_metadata_bytes`. If the payload and metadata together
+exceed the byte budget, the payload is stored separately. Copying or renaming
+an inline object also respects the current inline limit.
 
 Every generation path is fresh, so payload puts,
 copies and multipart uploads write it in overwrite mode with a single request:
@@ -328,8 +330,10 @@ Memory stays constant, and small objects cost nothing because they have no
 payload object. Metadata is read once per payload. A failure stops the pass; what
 it has deleted until then was verified garbage.
 
-In-process readers and writers may run concurrently, so a service can collect in
-the background after opening its store, as both servers in this workspace do.
+In-process readers and writers may run concurrently. Both servers collect in
+the background at startup, scoped to the prefixes of databases they opened.
+An unscoped pass assumes ownership of the entire store, including all files
+under `data/`.
 
 Unrecognized generation IDs, generations minted at/after collection start, and
 registered in-flight payloads are skipped. A decodable but unauthenticated or
@@ -350,7 +354,9 @@ legacy objects; enable strict mode after migration to close that fallback.
 
 Caller Extensions are forwarded to metadata get/put subrequests as well as
 payload requests for APIs that accept them, including copy and multipart
-publication. Get results preserve payload response Extensions. Put/complete
+publication. Get results preserve payload response Extensions. Inline reads
+return the Extensions of the metadata GET that supplied the bytes. An inline
+read served entirely from cache returns empty Extensions. Put/complete
 results expose the metadata commit response Extensions. Delimiter listing
 preserves the backend listing response Extensions.
 

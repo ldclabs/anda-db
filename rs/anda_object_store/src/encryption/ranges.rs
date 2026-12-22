@@ -1,6 +1,6 @@
 //! Planning and decoding disjoint ranges with bounded per-request amplification.
 use super::crypto::{Metadata, chunk_aad_for_meta, derive_gcm_nonce};
-use crate::limits::limit_error;
+use crate::{codec::retain, limits::limit_error};
 use aes_gcm::{AeadInOut, Aes256Gcm, Nonce, Tag};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
@@ -67,16 +67,6 @@ pub(super) fn decrypt_span(
         decrypt_chunk(cipher, meta, chunk_size, first + i as u64, chunk, location)?;
     }
     Ok(Bytes::from(plaintext))
-}
-
-/// Returns `range` of `bytes`, copied out when it is less than half of the
-/// buffer so a small result does not pin a large allocation.
-pub(super) fn retain(bytes: &Bytes, range: Range<usize>) -> Bytes {
-    if range.len() >= bytes.len().div_ceil(2) {
-        bytes.slice(range)
-    } else {
-        Bytes::copy_from_slice(&bytes[range])
-    }
 }
 
 struct Fragment {

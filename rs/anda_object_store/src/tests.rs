@@ -72,7 +72,8 @@ async fn committed_e_tag<T: ObjectStore>(
         .inner
         .get_meta(location, Extensions::default())
         .await
-        .unwrap();
+        .unwrap()
+        .meta;
     commit_e_tag(meta.generation.as_deref().unwrap())
 }
 
@@ -82,7 +83,8 @@ async fn payload_backend_path<T: ObjectStore>(storage: &MetaStore<T>, location: 
         .inner
         .get_meta(location, Extensions::default())
         .await
-        .unwrap();
+        .unwrap()
+        .meta;
     storage
         .inner
         .payload_path(location, meta.generation.as_deref())
@@ -1685,7 +1687,8 @@ async fn legacy_layout_readable_and_upgraded_on_overwrite() {
         .inner
         .get_meta(&location, Extensions::default())
         .await
-        .unwrap();
+        .unwrap()
+        .meta;
     assert!(meta.generation.is_some());
     let bytes = storage.get(&location).await.unwrap().bytes().await.unwrap();
     assert_eq!(bytes, Bytes::from_static(b"upgraded"));
@@ -1986,7 +1989,8 @@ async fn failed_refresh_and_commit_evict_only_their_key() {
         .inner
         .get_meta(&a, Extensions::default())
         .await
-        .unwrap();
+        .unwrap()
+        .meta;
     inner.delete(&storage.inner.meta_path(&a)).await.unwrap();
     inner
         .delete(&storage.inner.payload_path(&a, meta.generation.as_deref()))
