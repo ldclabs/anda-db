@@ -56,27 +56,28 @@ impl<T: ObjectStore, C: Codec> Store<T, C> {
         }
     }
 
-    /// Runs mark-sweep garbage collection over the payload objects.
+    /// Deletes payload objects that no commit references, which an
+    /// interrupted write or a failed cleanup can leave behind.
     ///
-    /// All commit points (`meta/` documents) are read first; a payload is
-    /// only deleted when no commit point references it, with a fresh re-read
-    /// of the key's metadata right before each deletion. Generations minted
-    /// after the collection started are skipped. Run this when the store is
-    /// otherwise quiescent (e.g. at open), in line with the single-writer
-    /// contract.
+    /// Every payload is checked against its key's freshly read metadata, so
+    /// the cost grows with the number of payload objects; small objects have
+    /// none. Readers and writers of this instance and its clones may run
+    /// concurrently, so a service can collect in the background after opening
+    /// its store. No other process may write the store, in line with the
+    /// single-writer contract.
     ///
     /// Returns the number of payload objects deleted.
-    pub async fn collect_garbage(&self) -> Result<usize> {
+    pub fn collect_garbage(&self) -> impl Future<Output = Result<usize>> + Send {
         self.collect_garbage_with_options(GarbageCollectionOptions::default())
-            .await
     }
 
-    /// Collects a bounded logical namespace with configurable I/O concurrency.
-    pub async fn collect_garbage_with_options(
+    /// Like [`Store::collect_garbage`], for one logical namespace or with
+    /// another I/O concurrency.
+    pub fn collect_garbage_with_options(
         &self,
         options: GarbageCollectionOptions,
-    ) -> Result<usize> {
-        self.inner.collect_garbage(options).await
+    ) -> impl Future<Output = Result<usize>> + Send {
+        Box::pin(self.inner.collect_garbage(options))
     }
 
     /// Serves one `get_opts` attempt against a resolved commit point.

@@ -8,7 +8,7 @@ use anda_db::{
     storage::StorageConfig,
     unix_ms,
 };
-use anda_object_store::MetaStoreBuilder;
+use anda_object_store::{MetaStore, MetaStoreBuilder};
 use axum::BoxError;
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
@@ -186,6 +186,16 @@ async fn main() -> Result<(), BoxError> {
             }
         })
     });
+
+    if let Some(store) = backend.local.clone() {
+        let cancel = background_cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = collect_garbage(store) => {}
+            }
+        });
+    }
 
     log::warn!(
         "{APP_NAME}@{APP_VERSION} listening on {:?}",
@@ -379,13 +389,26 @@ pub async fn shutdown_signal() {
 /// process lock a new inode while a live writer still holds the old one.
 struct StorageBackend {
     store: Arc<dyn ObjectStore>,
+    /// The concrete store behind `store`, for garbage collection.
+    local: Option<MetaStore<LocalFileSystem>>,
     _writer_lock: Option<File>,
+}
+
+/// Deletes payload files that an interrupted write left unreferenced. This is
+/// safe beside the service and costs one metadata read per payload file.
+async fn collect_garbage(store: MetaStore<LocalFileSystem>) {
+    match store.collect_garbage().await {
+        Ok(0) => {}
+        Ok(n) => log::info!("deleted {n} unreferenced payload files"),
+        Err(err) => log::warn!("failed to collect storage garbage: {err}"),
+    }
 }
 
 fn build_object_store(command: Option<Commands>) -> Result<StorageBackend, BoxError> {
     match command {
         None | Some(Commands::Memory) => Ok(StorageBackend {
             store: Arc::new(InMemory::new()),
+            local: None,
             _writer_lock: None,
         }),
         Some(Commands::Local { db }) => {
@@ -404,8 +427,10 @@ fn build_object_store(command: Option<Commands>) -> Result<StorageBackend, BoxEr
                 ))
             })?;
             let local = LocalFileSystem::new_with_prefix(path)?.with_fsync(true);
+            let store = MetaStoreBuilder::new(local, 100_000).build();
             Ok(StorageBackend {
-                store: Arc::new(MetaStoreBuilder::new(local, 100_000).build()),
+                store: Arc::new(store.clone()),
+                local: Some(store),
                 _writer_lock: Some(lock),
             })
         }

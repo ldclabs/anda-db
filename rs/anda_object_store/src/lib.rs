@@ -17,15 +17,20 @@
 //!
 //! ## Immutable-generation write protocol
 //!
-//! Both wrappers store a logical object as two backend objects:
+//! Both wrappers use the same two kinds of backend objects:
 //!
 //! - `meta/<location>` — a small metadata document, the **only commit
-//!   point**. It carries a pointer (the *generation*) to the payload.
-//! - `gen/<location>/<generation>` — the immutable payload. Every put writes
-//!   a fresh generation and then commits
-//!   by atomically switching the metadata pointer with a single backend put.
+//!   point**. It holds the payload itself for an object of at most 16 KiB
+//!   ([`MetaStoreBuilder::with_inline_limit`]), so that a put is a single
+//!   backend put. Otherwise it carries a pointer (the *generation*) to the
+//!   payload.
+//! - `gen/<location>.<id>` — the immutable payload of a larger object. Every
+//!   put writes a fresh one and then commits by atomically switching the
+//!   metadata pointer with a single backend put.
 //!
 //! ## Crash semantics
+//!
+//! A small object is replaced by one atomic put. For any other:
 //!
 //! - A crash **before** the pointer switch leaves the previous version fully
 //!   intact and readable; the new generation is unreferenced garbage.
@@ -36,10 +41,10 @@
 //!   object.
 //!
 //! Garbage is deleted best-effort right after each successful pointer switch
-//! and otherwise reclaimed by the explicit mark-sweep collector
-//! ([`MetaStore::collect_garbage`] / [`EncryptedStore::collect_garbage`]),
-//! which is designed to run when the store is otherwise quiescent (e.g. at
-//! open) and never deletes a payload that a commit point references.
+//! and otherwise reclaimed by an explicit [`Store::collect_garbage`], which
+//! never deletes a payload that a commit point references. It may run beside
+//! the readers and writers of the same instance, for example in the
+//! background after opening a store.
 //!
 //! Once a metadata mutation has reached the backend its outcome is unknown on
 //! failure: an error evicts that key from the shared cache, and a
@@ -52,8 +57,9 @@
 //! `data/<location>` ("legacy layout"); their metadata carries no generation
 //! pointer. Such objects stay fully readable, and the first overwrite
 //! migrates them to the generation layout (the old `data/` object is deleted
-//! after the pointer switch). The format only rolls forward: data written by
-//! this version cannot be read by < 0.10.
+//! after the pointer switch). So do objects written before 0.15, whose payload
+//! is `gen/<location>/<id>`. The format only rolls forward: data written by
+//! this version cannot be read by versions before 0.15.
 //!
 //! ## Single-writer contract
 //!

@@ -17,7 +17,7 @@
 //! ```
 
 use anda_db_server::{AppState, ServerOptions, build_router, state::check_startup_api_key};
-use anda_object_store::MetaStoreBuilder;
+use anda_object_store::{MetaStore, MetaStoreBuilder};
 use axum::BoxError;
 use clap::{Parser, Subcommand};
 use object_store::{ObjectStore, aws::AmazonS3Builder, local::LocalFileSystem, memory::InMemory};
@@ -123,6 +123,7 @@ async fn main() -> Result<(), BoxError> {
         .with_target_writer("*", new_writer(tokio::io::stdout()))
         .init();
 
+    let mut local = None;
     let object_store: Arc<dyn ObjectStore> = match cli.command {
         None | Some(Commands::Memory) => Arc::new(InMemory::new()),
         Some(Commands::Local { path }) => {
@@ -130,7 +131,9 @@ async fn main() -> Result<(), BoxError> {
             let store = LocalFileSystem::new_with_prefix(path)?.with_fsync(true);
             // The local filesystem backend needs the metadata wrapper for
             // conditional-put support used by the storage layer.
-            Arc::new(MetaStoreBuilder::new(store, 100_000).build())
+            let store = MetaStoreBuilder::new(store, 100_000).build();
+            local = Some(store.clone());
+            Arc::new(store)
         }
         Some(Commands::S3) => Arc::new(AmazonS3Builder::from_env().build()?),
     };
@@ -157,6 +160,10 @@ async fn main() -> Result<(), BoxError> {
     )
     .await
     .map_err(|err| err.message)?;
+
+    if let Some(store) = local {
+        tokio::spawn(collect_garbage(store));
+    }
 
     let app = build_router(state.clone());
     log::warn!("{APP_NAME}@{APP_VERSION} listening on {addr:?}");
@@ -201,6 +208,16 @@ async fn main() -> Result<(), BoxError> {
     state.shutdown().await.map_err(|err| err.message)?;
     result?;
     Ok(())
+}
+
+/// Deletes payload files that an interrupted write left unreferenced. This is
+/// safe beside the service and costs one metadata read per payload file.
+async fn collect_garbage(store: MetaStore<LocalFileSystem>) {
+    match store.collect_garbage().await {
+        Ok(0) => {}
+        Ok(n) => log::info!("deleted {n} unreferenced payload files"),
+        Err(err) => log::warn!("failed to collect storage garbage: {err}"),
+    }
 }
 
 /// Resolves when SIGINT (Ctrl+C) or SIGTERM is received.

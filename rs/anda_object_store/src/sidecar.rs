@@ -39,7 +39,7 @@ use crate::{
     },
     limits::{GarbageCollectionOptions, limit_error},
 };
-use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
 use jiff::{SignedDuration, Timestamp};
 use moka::{future::Cache, ops::compute::Op};
 use object_store::{path::Path, *};
@@ -186,31 +186,6 @@ enum Committed<M> {
     /// The document exists but does not decode or validate.
     Invalid(Error),
     Valid(Arc<M>),
-}
-
-/// What a committed metadata document says about its key's payload, as
-/// gathered by the garbage collector's mark phase.
-enum PayloadRef {
-    /// No document, or one that holds the payload itself.
-    Missing,
-    /// Points at the payload of this generation.
-    Generation(String),
-    /// Legacy layout: points at `data/<location>`.
-    Legacy,
-    /// The document exists but cannot be decoded; keep every payload of the
-    /// key (conservative).
-    Unknown,
-}
-
-impl PayloadRef {
-    fn references(&self, generation: Option<&str>) -> bool {
-        match self {
-            Self::Unknown => true,
-            Self::Generation(current) => generation == Some(current.as_str()),
-            Self::Legacy => generation.is_none(),
-            Self::Missing => false,
-        }
-    }
 }
 
 /// Generic immutable-generation store core.
@@ -541,26 +516,38 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         Ok(rt.into_entry().map(|entry| entry.value().clone()))
     }
 
-    /// Re-resolves the metadata from the backend **inside the per-key
-    /// critical section** and replaces the cached document with the result.
+    /// Resolves the commit that replaced `stale`, whose payload turned out to
+    /// be gone. Returns `stale`'s own commit if nothing replaced it.
     ///
-    /// Read paths call this when a resolved payload turns out to be gone
-    /// (their cached pointer was stale). A plain remove-and-reload could
-    /// race a concurrent commit and clobber the newer cached document with
-    /// the older one it just read — serializing the reload with the commits
-    /// makes that impossible. A key deleted meanwhile is evicted; any other
-    /// failure leaves the entry for the next read to re-resolve.
-    pub(crate) async fn refresh_meta(
+    /// The reload happens **inside the per-key critical section**: a plain
+    /// remove-and-reload could race a concurrent commit and clobber the newer
+    /// cached document with the older one it just read. A key deleted
+    /// meanwhile is evicted; any other failure leaves the entry for the next
+    /// read to re-resolve.
+    async fn refresh_meta(
         &self,
         location: &Path,
+        stale: &C::Meta,
         extensions: Extensions,
     ) -> Result<Arc<C::Meta>> {
+        let stale = &CommitIdentity::from_meta(stale);
+        // An in-process commit is cached already. Taking it from there does
+        // not wait for a writer, which holds the section for its whole put.
+        if let Some(meta) = self.meta_cache.get(location).await
+            && CommitIdentity::from_meta(&*meta) != *stale
+        {
+            return Ok(meta);
+        }
+
         let mut missing = None;
         let missing_out = &mut missing;
         let rt = self
             .meta_cache
             .entry(location.clone())
-            .and_try_compute_with(|_| async move {
+            .and_try_compute_with(|entry| async move {
+                if entry.is_some_and(|e| CommitIdentity::from_meta(&**e.value()) != *stale) {
+                    return Ok(Op::Nop);
+                }
                 match self.fetch_meta_bytes(location, extensions).await {
                     Ok(bytes) => Ok(Op::Put(Arc::new(self.decode_valid_meta(location, &bytes)?))),
                     Err(err @ Error::NotFound { .. }) => {
@@ -578,10 +565,10 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
     }
 
     /// Resolves `location` and runs `read` against the payload its pointer
-    /// names. A cached pointer — generational or legacy — may be stale after
-    /// a concurrent overwrite: the generation was replaced and reclaimed, or
-    /// the legacy payload was migrated away. A payload `NotFound` therefore
-    /// re-resolves the pointer once before it is reported.
+    /// names. The pointer may be stale after a concurrent overwrite: the
+    /// generation was replaced and reclaimed, or the legacy payload was
+    /// migrated away. A payload `NotFound` therefore re-resolves the pointer
+    /// and is reported only if the key's commit did not change.
     pub(crate) async fn with_payload<R, Fut>(
         &self,
         location: &Path,
@@ -591,19 +578,23 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
     where
         Fut: Future<Output = Result<R>>,
     {
-        let meta = self.get_meta(location, extensions.clone()).await?;
-        match read(meta).await {
-            Err(Error::NotFound { .. }) => {}
-            result => return result,
+        let mut meta = self.get_meta(location, extensions.clone()).await?;
+        loop {
+            let source = match read(meta.clone()).await {
+                Err(Error::NotFound { source, .. }) => source,
+                result => return result,
+            };
+            let current = self
+                .refresh_meta(location, &meta, extensions.clone())
+                .await?;
+            if CommitIdentity::from_meta(&*current) == CommitIdentity::from_meta(&*meta) {
+                return Err(Error::NotFound {
+                    path: location.to_string(),
+                    source,
+                });
+            }
+            meta = current;
         }
-        let meta = self.refresh_meta(location, extensions).await?;
-        read(meta).await.map_err(|err| match err {
-            Error::NotFound { source, .. } => Error::NotFound {
-                path: location.to_string(),
-                source,
-            },
-            err => err,
-        })
     }
 
     /// Atomically (per key) computes and commits a new metadata document —
@@ -1134,161 +1125,94 @@ impl<T: ObjectStore, C: Codec> SidecarStore<T, C> {
         .await
     }
 
-    /// Mark-sweep garbage collection over the payload prefixes.
+    /// Deletes the payload objects that no commit point references.
     ///
-    /// **Mark**: every metadata document (commit point) is read first, before
-    /// anything is deleted. **Sweep**: a payload object is a candidate only
-    /// when the marked state does not reference it, and immediately before
-    /// deletion the key's metadata is re-read from the backend — a payload
-    /// that is (or has become) referenced is never deleted. Generations
-    /// minted at or after the collection started are skipped, as are
-    /// generations this process registered as in-flight (see
+    /// Each listed payload is checked against its key's metadata, re-read
+    /// from the backend inside the key's critical section, and deleted there.
+    /// No commit can publish a pointer to it in between. Skipped are
+    /// generations minted at or after the collection started, generations
+    /// this process registered as in-flight (see
     /// [`SidecarStore::track_in_flight`]), foreign objects under `gen/` and
-    /// every payload of a key whose metadata exists but does not decode
-    /// (conservative).
+    /// every payload of a key whose metadata exists but does not decode or
+    /// validate (conservative).
     ///
-    /// The collector is designed to run when no other **process** writes the
-    /// store (e.g. at open), in line with the crate's single-writer contract.
     /// Concurrent **in-process** writers are kept safe by the in-flight
-    /// registry, not by the re-check: the re-check only consults the commit
-    /// point, which a put publishes *after* its payload, so on its own it
-    /// would happily reclaim the payload of a put whose pointer switch is
-    /// still pending. A foreign process could still commit a swept generation
-    /// between the re-check and the delete.
+    /// registry: the commit point, which a put publishes *after* its payload,
+    /// says nothing about a put whose pointer switch is still pending. Another
+    /// **process** has no such registry, in line with the crate's
+    /// single-writer contract.
     ///
     /// Returns the number of payload objects deleted.
     pub(crate) async fn collect_garbage(&self, options: GarbageCollectionOptions) -> Result<usize> {
         let floor_ms = unix_ms();
-        let concurrency = options.concurrency.clamp(1, 64);
-        let prefix = options.prefix.as_ref().cloned().unwrap_or_default();
-        let meta_prefix = self.meta_path(&prefix);
+        let prefix = options.prefix.unwrap_or_default();
         let gen_prefix: Path = self.gen_prefix.parts().chain(prefix.parts()).collect();
-        let data_prefix = self.legacy_path(&prefix);
-        let mut referenced = HashMap::new();
-        let mut metas = self
-            .store
-            .list(Some(&meta_prefix))
-            .map_ok(|obj| async move {
-                let location = self.strip_meta_prefix(obj.location);
-                let state = self.reference_state(&location).await?;
-                Ok::<_, Error>((location, state))
+        self.store
+            .list(Some(&gen_prefix))
+            .chain(self.store.list(Some(&self.legacy_path(&prefix))))
+            .try_filter_map(|obj| future::ready(Ok(self.split_payload(&obj.location))))
+            .map_ok(|(location, generation)| self.reclaim(location, generation, floor_ms))
+            .try_buffer_unordered(options.concurrency.clamp(1, 64))
+            .try_fold(0, |sum, deleted| {
+                future::ready(Ok(sum + usize::from(deleted)))
             })
-            .try_buffer_unordered(concurrency);
-        while let Some((location, state)) = metas.try_next().await? {
-            if referenced.len() >= options.max_metadata_entries {
-                return Err(limit_error(
-                    C::NAME,
-                    "GC metadata entry budget exceeded; use a narrower prefix or raise the budget",
-                ));
-            }
-            referenced.insert(location, state);
-        }
-        drop(metas);
-
-        // All mark and candidate I/O finishes before deleting anything. Group
-        // generations by logical key to avoid repeated paths and metadata gets.
-        let mut candidates: HashMap<Path, Vec<Option<String>>> = HashMap::new();
-        let mut count = 0usize;
-        let mut add = |location: Path, generation: Option<String>| -> Result<()> {
-            if count >= options.max_candidates {
-                return Err(limit_error(
-                    C::NAME,
-                    "GC candidate budget exceeded; use a narrower prefix or raise the budget",
-                ));
-            }
-            candidates.entry(location).or_default().push(generation);
-            count += 1;
-            Ok(())
-        };
-        let mut gens = self.store.list(Some(&gen_prefix));
-        while let Some(obj) = gens.try_next().await? {
-            let Some((location, generation)) = split_generation(&self.gen_prefix, &obj.location)
-            else {
-                continue;
-            };
-            let Some(ts) = generation_timestamp_ms(&generation) else {
-                continue;
-            };
-            if ts >= floor_ms || self.is_in_flight(&location, &generation) {
-                continue;
-            }
-            if referenced
-                .get(&location)
-                .is_some_and(|state| state.references(Some(&generation)))
-            {
-                continue;
-            }
-            add(location, Some(generation))?;
-        }
-        drop(gens);
-        let mut legacy = self.store.list(Some(&data_prefix));
-        while let Some(obj) = legacy.try_next().await? {
-            let Some(parts) = obj.location.prefix_match(&self.data_prefix) else {
-                continue;
-            };
-            let location: Path = parts.collect();
-            if referenced
-                .get(&location)
-                .is_some_and(|state| state.references(None))
-            {
-                continue;
-            }
-            add(location, None)?;
-        }
-        drop(legacy);
-
-        futures::stream::iter(
-            candidates
-                .into_iter()
-                .map(|(location, generations)| async move {
-                    let mut deleted = 0;
-                    // Serialize the fresh per-key recheck and deletions with commits.
-                    // No new pointer to a candidate can be published in this section.
-                    self.meta_cache
-                        .entry(location.clone())
-                        .and_try_compute_with(|_| async {
-                            let current = self.reference_state(&location).await?;
-                            for generation in generations {
-                                if current.references(generation.as_deref())
-                                    || generation
-                                        .as_ref()
-                                        .is_some_and(|g| self.is_in_flight(&location, g))
-                                {
-                                    continue;
-                                }
-                                let path = self.payload_path(&location, generation.as_deref());
-                                match self.store.delete(&path).await {
-                                    Ok(()) => deleted += 1,
-                                    Err(Error::NotFound { .. }) => {}
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                            Ok::<_, Error>(Op::Nop)
-                        })
-                        .await?;
-                    Ok::<_, Error>(deleted)
-                }),
-        )
-        .buffer_unordered(concurrency)
-        .try_fold(0, |sum, n| async move { Ok(sum + n) })
-        .await
+            .await
     }
 
-    /// The collector always reads the backend: it is the safety net for
-    /// state this process's cache cannot know about.
-    async fn reference_state(&self, location: &Path) -> Result<PayloadRef> {
-        Ok(
-            match self
-                .committed(location, None, Extensions::default())
-                .await?
-            {
-                Committed::Missing => PayloadRef::Missing,
-                Committed::Invalid(_) => PayloadRef::Unknown,
-                Committed::Valid(meta) if meta.inline().is_some() => PayloadRef::Missing,
-                Committed::Valid(meta) => meta
-                    .generation()
-                    .map_or(PayloadRef::Legacy, |g| PayloadRef::Generation(g.into())),
-            },
-        )
+    /// The key and generation of a listed payload object.
+    fn split_payload(&self, path: &Path) -> Option<(Path, Option<String>)> {
+        if let Some((location, generation)) = split_generation(&self.gen_prefix, path) {
+            return Some((location, Some(generation)));
+        }
+        Some((path.prefix_match(&self.data_prefix)?.collect(), None))
+    }
+
+    /// Deletes one payload object unless it is, or may become, referenced.
+    async fn reclaim(
+        &self,
+        location: Path,
+        generation: Option<String>,
+        floor_ms: u64,
+    ) -> Result<bool> {
+        let (location, generation) = (&location, generation.as_deref());
+        // The in-flight check comes first, outside the critical section that
+        // a writer holds while it commits. It is final: a payload is
+        // registered before it can be listed, and only once. If it is not in
+        // flight now, the document read below tells whether it was committed.
+        if generation.is_some_and(|g| {
+            generation_timestamp_ms(g).is_none_or(|minted| minted >= floor_ms)
+                || self.is_in_flight(location, g)
+        }) {
+            return Ok(false);
+        }
+        let mut deleted = false;
+        let deleted_out = &mut deleted;
+        self.meta_cache
+            .entry(location.clone())
+            .and_try_compute_with(|_| async move {
+                // Always the backend: the collector is the safety net for
+                // state this process's cache cannot know about.
+                let keep = match self
+                    .committed(location, None, Extensions::default())
+                    .await?
+                {
+                    Committed::Missing => false,
+                    Committed::Invalid(_) => true,
+                    Committed::Valid(meta) => {
+                        meta.inline().is_none() && meta.generation() == generation
+                    }
+                };
+                if !keep {
+                    let path = self.payload_path(location, generation);
+                    match self.store.delete(&path).await {
+                        Ok(()) => *deleted_out = true,
+                        Err(Error::NotFound { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok::<_, Error>(Op::Nop)
+            })
+            .await?;
+        Ok(deleted)
     }
 }

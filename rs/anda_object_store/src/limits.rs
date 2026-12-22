@@ -36,18 +36,13 @@ impl MetadataLimits {
     }
 }
 
-/// Bounds one garbage-collection pass. A budget error occurs before any
-/// deletion. Use a logical prefix to collect a large store in smaller scopes.
+/// Scope and concurrency of one garbage-collection pass.
 #[derive(Debug, Clone)]
 pub struct GarbageCollectionOptions {
     /// Logical namespace to collect, or the whole store.
     pub prefix: Option<Path>,
     /// Maximum concurrent backend requests (at least one).
     pub concurrency: usize,
-    /// Maximum metadata documents in the mark set.
-    pub max_metadata_entries: usize,
-    /// Maximum unreferenced payloads retained for the sweep.
-    pub max_candidates: usize,
 }
 
 impl Default for GarbageCollectionOptions {
@@ -55,8 +50,6 @@ impl Default for GarbageCollectionOptions {
         Self {
             prefix: None,
             concurrency: 8,
-            max_metadata_entries: 1_000_000,
-            max_candidates: 100_000,
         }
     }
 }

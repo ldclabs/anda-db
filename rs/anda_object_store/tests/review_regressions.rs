@@ -1,5 +1,5 @@
 use anda_object_store::{
-    EncryptedStoreBuilder, FaultKind, FaultOp, FaultRule, FaultStore, MetaStoreBuilder,
+    EncryptedStoreBuilder, FaultGate, FaultKind, FaultOp, FaultRule, FaultStore, MetaStoreBuilder,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1082,57 +1082,24 @@ async fn unsupported_versions_never_reach_payload_store() {
 }
 
 #[tokio::test]
-async fn gc_budget_failure_deletes_nothing_and_prefixes_allow_scoping() {
+async fn gc_prefixes_allow_scoping() {
     use anda_object_store::GarbageCollectionOptions;
     let inner = InMemory::new();
+    let orphan = |key: &str| Path::from(format!("gen/{key}/0000000000000001-deadbeef"));
     for key in ["a/1", "b/2"] {
-        inner
-            .put(
-                &Path::from(format!("gen/{key}/0000000000000001-deadbeef")),
-                Bytes::from_static(b"orphan").into(),
-            )
-            .await
-            .unwrap();
+        inner.put(&orphan(key), "orphan".into()).await.unwrap();
     }
     let store = MetaStoreBuilder::new(inner.clone(), 10)
         .with_inline_limit(0)
         .build();
-    assert!(
-        store
-            .collect_garbage_with_options(GarbageCollectionOptions {
-                max_candidates: 1,
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
-    use futures::TryStreamExt;
-    assert_eq!(
-        inner
-            .list(None)
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(
-        store
-            .collect_garbage_with_options(GarbageCollectionOptions {
-                prefix: Some(Path::from("a")),
-                max_candidates: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap(),
-        1
-    );
-    assert!(
-        inner
-            .head(&Path::from("gen/b/2/0000000000000001-deadbeef"))
-            .await
-            .is_ok()
-    );
+    let options = GarbageCollectionOptions {
+        prefix: Some(Path::from("a")),
+        ..Default::default()
+    };
+    let deleted = store.collect_garbage_with_options(options).await.unwrap();
+    assert_eq!(deleted, 1);
+    assert!(inner.head(&orphan("a/1")).await.is_err());
+    assert!(inner.head(&orphan("b/2")).await.is_ok());
 }
 
 #[tokio::test]
@@ -1554,8 +1521,7 @@ async fn failed_multipart_initialization_leaves_no_generation_object() {
 }
 
 #[tokio::test]
-async fn gc_rechecks_once_per_key_and_mark_budget_precedes_deletes() {
-    use anda_object_store::GarbageCollectionOptions;
+async fn gc_reads_metadata_only_for_payload_objects() {
     let backend = InMemory::new();
     let controls = Arc::new(Controls::default());
     let store = MetaStoreBuilder::new(
@@ -1565,49 +1531,73 @@ async fn gc_rechecks_once_per_key_and_mark_budget_precedes_deletes() {
         },
         100,
     )
-    .with_inline_limit(0)
     .build();
-    let path = Path::from("grouped");
-    store
-        .put(&path, Bytes::from_static(b"live").into())
-        .await
-        .unwrap();
-    for n in 0..10 {
-        backend
-            .put(
-                &Path::from(format!("gen/grouped/0000000000000001-{n:08x}")),
-                Bytes::from_static(b"garbage").into(),
-            )
-            .await
-            .unwrap();
+    let large = Path::from("docs/large");
+    store.put(&large, vec![7; 64 * 1024].into()).await.unwrap();
+    for n in 0..20 {
+        let small = Path::from(format!("docs/{n}"));
+        store.put(&small, "small".into()).await.unwrap();
     }
-    assert!(
-        store
-            .collect_garbage_with_options(GarbageCollectionOptions {
-                max_metadata_entries: 0,
-                ..Default::default()
-            })
-            .await
-            .is_err()
-    );
-    assert!(
-        backend
-            .head(&Path::from("gen/grouped/0000000000000001-00000000"))
-            .await
-            .is_ok()
-    );
+    for key in ["docs/large", "docs/3", "docs/never-committed"] {
+        let orphan = Path::from(format!("gen/{key}.0000000000000001-deadbeef"));
+        backend.put(&orphan, "garbage".into()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(3)).await;
     controls.requests.lock().unwrap().clear();
-    assert_eq!(store.collect_garbage().await.unwrap(), 10);
-    assert_eq!(
-        controls
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(op, _)| op == "get:meta/grouped")
-            .count(),
-        2
-    );
+    assert_eq!(store.collect_garbage().await.unwrap(), 3);
+    let reads = controls
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(op, _)| op.starts_with("get:meta/"))
+        .count();
+    assert_eq!(reads, 4, "one per payload object");
+    let fresh = MetaStoreBuilder::new(backend, 100).build();
+    assert_eq!(fresh.collect_garbage().await.unwrap(), 0);
+    let kept = fresh.get(&large).await.unwrap().bytes().await.unwrap();
+    assert_eq!(kept.len(), 64 * 1024);
+}
+
+/// A reader that loses its payload to one overwrite, and the replacement to
+/// the next one, still finds the object. It takes the newer commits from the
+/// cache.
+#[tokio::test]
+async fn a_read_racing_several_overwrites_finds_the_object() {
+    let controls = Arc::new(Controls::default());
+    let (fault, handle) = FaultStore::wrap(ProbeStore {
+        inner: InMemory::new(),
+        controls: controls.clone(),
+    });
+    let store = MetaStoreBuilder::new(fault, 100)
+        .with_inline_limit(0)
+        .build();
+    let path = Path::from("hot");
+    store.put(&path, "v0".into()).await.unwrap();
+    let gates = [FaultGate::new(), FaultGate::new(), FaultGate::new()];
+    for gate in &gates {
+        // A rule that has fired lets the next one match.
+        handle.push_rule(FaultRule {
+            op: FaultOp::Get,
+            path_contains: Some("gen/".into()),
+            skip: 0,
+            times: 1,
+            kind: FaultKind::PauseBefore(gate.clone()),
+        });
+    }
+    let reader = tokio::spawn({
+        let (store, path) = (store.clone(), path.clone());
+        async move { store.get(&path).await.unwrap().bytes().await.unwrap() }
+    });
+    controls.requests.lock().unwrap().clear();
+    for (gate, value) in gates.iter().zip(["v1", "v2", "v3"]) {
+        gate.wait_entered().await;
+        store.put(&path, value.into()).await.unwrap();
+        gate.release();
+    }
+    assert_eq!(reader.await.unwrap(), "v3");
+    let requests = controls.requests.lock().unwrap();
+    assert!(!requests.iter().any(|(op, _)| op.starts_with("get:meta/")));
 }
 
 fn wrapped_store<T: ObjectStore>(
