@@ -582,3 +582,97 @@ fn mistyped_large_values_produce_bounded_errors() {
         "Invalid field value: field title is invalid, error: expected Text, got 5"
     );
 }
+
+#[test]
+fn oversized_keys_and_names_produce_bounded_errors() {
+    let long = "k".repeat(1 << 20);
+    let open = Arc::new(schema(map(&[("a", Ft::U64)]), 0));
+    let entry = open.get_field("payload").unwrap();
+    let mut doc = Document::new(open.clone());
+    let bytes_key = Fv::Map(BTreeMap::from([(
+        FieldKey::Bytes(vec![7; 1 << 20]),
+        Fv::U64(1),
+    )]));
+    let wide = Ft::Map(BTreeMap::from([("*".into(), Ft::U64)]));
+    for err in [
+        Document::try_from(
+            open.clone(),
+            &BTreeMap::from([("payload", BTreeMap::from([(long.as_str(), 1)]))]),
+        )
+        .unwrap_err()
+        .to_string(),
+        entry.coerce(bytes_key.clone()).unwrap_err().to_string(),
+        entry.validate(&bytes_key).unwrap_err().to_string(),
+        wide.validate(&bytes_key).unwrap_err().to_string(),
+        Ft::Json.validate(&bytes_key).unwrap_err().to_string(),
+        doc.set_field(&long, Fv::Null).unwrap_err().to_string(),
+        doc.get_field_or_err(&long).unwrap_err().to_string(),
+        doc.get_field_as::<u64>(&long).unwrap_err().to_string(),
+        serde_json::from_value::<Fv>(serde_json::json!(format!("b64:!{long}")))
+            .unwrap_err()
+            .to_string(),
+    ] {
+        assert!(err.len() < 512, "{} bytes: {err:.200}", err.len());
+    }
+}
+
+#[test]
+fn cbor_tags_and_simple_values_are_never_stored_as_marker_maps() {
+    use cbor2::tag::{AllowAny, RequireExact};
+    use serde::Serialize;
+
+    fn json_doc<T: Serialize>(payload: &T) -> Result<Document, anda_db_schema::SchemaError> {
+        #[derive(Serialize)]
+        struct Row<'a, T> {
+            _id: u64,
+            payload: &'a T,
+        }
+        Document::try_from(Arc::new(schema(Ft::Json, 0)), &Row { _id: 1, payload })
+    }
+
+    // JSON cannot represent a tag, so storing one is an error ...
+    let tagged = Cbor::Tag(1, Box::new(Cbor::Integer(1_700_000_000u64.into())));
+    assert!(json_doc(&tagged).is_err());
+    assert!(json_doc(&vec![tagged.clone()]).is_err());
+    assert!(json_doc(&RequireExact::<u8, 1>(5)).is_err());
+    assert!(json_doc(&cbor2::Simple::try_from(99).unwrap()).is_err());
+    // ... while an absent tag is transparent.
+    let doc = json_doc(&AllowAny(None, 5u8)).unwrap();
+    assert_eq!(
+        doc.get_field("payload"),
+        Some(&Fv::Json(serde_json::json!(5)))
+    );
+    // Untyped values keep the tag's content, like `FieldValue::try_from`.
+    assert_eq!(
+        Fv::serialized(&tagged, None).unwrap(),
+        Fv::U64(1_700_000_000)
+    );
+    // An open map must not turn the marker into a key.
+    let open = Ft::Map(BTreeMap::new());
+    assert!(Fv::serialized(&tagged, Some(&open)).is_err());
+}
+
+#[test]
+fn json_integers_read_into_float_fields() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Score {
+        score: f64,
+        weights: Vec<f32>,
+    }
+    let value = Fv::Json(serde_json::json!({ "score": 1, "weights": [1, 0.5, -2] }));
+    assert_eq!(
+        value.deserialized::<Score>().unwrap(),
+        Score {
+            score: 1.0,
+            weights: vec![1.0, 0.5, -2.0],
+        }
+    );
+    // Text and other JSON shapes are still a type mismatch.
+    assert!(
+        Fv::Json(serde_json::json!("1"))
+            .deserialized::<f64>()
+            .is_err()
+    );
+    // A typed integer field keeps its CBOR major type.
+    assert!(Fv::U64(1).deserialized::<f64>().is_err());
+}

@@ -35,7 +35,7 @@ use serde::{
 };
 use std::collections::BTreeMap;
 
-use crate::{FieldKey, FieldValue, Json};
+use crate::{FieldKey, FieldValue, Json, error::Brief};
 
 /// Deserialize maps without losing entries to duplicate (possibly decoded)
 /// keys. Shared by values, document indexes and type/history metadata.
@@ -175,13 +175,16 @@ impl<'de> de::Deserialize<'de> for FieldKey {
         if is_human_readable && let FieldKey::Text(x) = &val {
             if let Some(raw) = x.strip_prefix(I64_KEY_PREFIX) {
                 let i = raw.parse::<i64>().map_err(|err| {
-                    D::Error::custom(format!("invalid {I64_KEY_PREFIX:?} key {x:?}: {err}"))
+                    D::Error::custom(format!(
+                        "invalid {I64_KEY_PREFIX:?} key {}: {err}",
+                        Brief(x)
+                    ))
                 })?;
                 return Ok(FieldKey::I64(i));
             }
             if let Some(raw) = x.strip_prefix(B64_PREFIX) {
                 let decoded = BASE64_URL_SAFE.decode(raw).map_err(|err| {
-                    D::Error::custom(format!("invalid {B64_PREFIX:?} key {x:?}: {err}"))
+                    D::Error::custom(format!("invalid {B64_PREFIX:?} key {}: {err}", Brief(x)))
                 })?;
                 return Ok(FieldKey::Bytes(decoded));
             }
@@ -281,7 +284,7 @@ impl<'de> de::Deserialize<'de> for FieldValue {
         if is_human_readable && let FieldValue::Text(x) = &val {
             if let Some(raw) = x.strip_prefix(B64_PREFIX) {
                 let decoded = BASE64_URL_SAFE.decode(raw).map_err(|err| {
-                    D::Error::custom(format!("invalid {B64_PREFIX:?} value {x:?}: {err}"))
+                    D::Error::custom(format!("invalid {B64_PREFIX:?} value {}: {err}", Brief(x)))
                 })?;
                 return Ok(FieldValue::Bytes(decoded));
             }

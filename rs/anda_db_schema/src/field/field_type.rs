@@ -161,7 +161,7 @@ impl FieldType {
                             ft
                         } else {
                             types.get(key).ok_or_else(|| {
-                                SchemaError::FieldValue(format!("invalid map key {key:?}"))
+                                SchemaError::FieldValue(format!("invalid map key {}", Brief(key)))
                             })?
                         };
                         *value = ft.prepare(
@@ -672,7 +672,10 @@ pub(super) fn validate_map_fields(
     }
 
     if let Some(k) = values.keys().find(|k| !types.contains_key(*k)) {
-        return Err(SchemaError::FieldValue(format!("invalid map key {k:?}")));
+        return Err(SchemaError::FieldValue(format!(
+            "invalid map key {}",
+            Brief(k)
+        )));
     }
 
     for (k, ft) in types {

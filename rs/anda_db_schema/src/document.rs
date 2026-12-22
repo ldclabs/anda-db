@@ -272,19 +272,13 @@ impl Document {
     /// # Returns
     /// * `Result<&Fv, SchemaError>` - The field value or an error if not found
     pub fn get_field_or_err(&self, name: &str) -> Result<&Fv, SchemaError> {
-        if let Some(field) = self.schema.get_field(name) {
-            self.fields.get(&field.idx()).ok_or_else(|| {
-                SchemaError::Validation(format!(
-                    "field {:?} at {} not found in document",
-                    name,
-                    field.idx()
-                ))
-            })
-        } else {
-            Err(SchemaError::Validation(format!(
-                "field {name:?} not found in schema"
-            )))
-        }
+        let field = self.schema.get_field_or_err(name)?;
+        self.fields.get(&field.idx()).ok_or_else(|| {
+            SchemaError::Validation(format!(
+                "field {name:?} at {} not found in document",
+                field.idx()
+            ))
+        })
     }
 
     /// Sets a field value by name.
@@ -338,18 +332,7 @@ impl Document {
     where
         T: DeserializeOwned,
     {
-        if let Some(field) = self.schema.get_field(name) {
-            if let Some(value) = self.fields.get(&field.idx()) {
-                return value.deserialized();
-            } else {
-                return Err(SchemaError::Validation(format!(
-                    "field {name:?} not found in document"
-                )));
-            }
-        }
-        Err(SchemaError::Validation(format!(
-            "field {name:?} not found in schema"
-        )))
+        self.get_field_or_err(name)?.deserialized()
     }
 
     /// Sets a field value by serializing the provided value.

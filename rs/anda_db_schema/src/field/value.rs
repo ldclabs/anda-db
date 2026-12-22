@@ -928,7 +928,10 @@ impl FieldValue {
                     } else if let Some(ft) = types.get(&k) {
                         ft.extract_at(v, depth + 1)?
                     } else {
-                        return Err(SchemaError::FieldValue(format!("invalid map key {k:?}")));
+                        return Err(SchemaError::FieldValue(format!(
+                            "invalid map key {}",
+                            Brief(&k)
+                        )));
                     };
 
                     match vals.entry(k) {
@@ -937,8 +940,8 @@ impl FieldValue {
                         }
                         Entry::Occupied(e) => {
                             return Err(SchemaError::FieldValue(format!(
-                                "duplicate map key {:?}",
-                                e.key()
+                                "duplicate map key {}",
+                                Brief(e.key())
                             )));
                         }
                     }
@@ -1178,7 +1181,8 @@ pub(super) fn validate_json_shape(value: &FieldValue, depth: usize) -> Result<()
             for (key, value) in values {
                 if !matches!(key, FieldKey::Text(_)) {
                     return Err(SchemaError::FieldValue(format!(
-                        "JSON requires a text map key, got {key:?}"
+                        "JSON requires a text map key, got {}",
+                        Brief(&key)
                     )));
                 }
                 validate_json_shape(value, depth + 1)?;
@@ -1238,7 +1242,8 @@ pub(super) fn field_value_into_json(value: FieldValue, depth: usize) -> Result<J
             for (key, value) in values {
                 let FieldKey::Text(key) = key else {
                     return Err(SchemaError::FieldValue(format!(
-                        "JSON requires a text map key, got {key:?}"
+                        "JSON requires a text map key, got {}",
+                        Brief(&key)
                     )));
                 };
                 object.insert(key, field_value_into_json(value, depth + 1)?);

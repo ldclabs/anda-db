@@ -216,7 +216,8 @@ pub fn as_wildcard_map(m: &BTreeMap<FieldKey, FieldType>) -> Option<(&FieldKey, 
 pub(super) fn check_wildcard_key(key: &FieldKey, wildcard: &FieldKey) -> Result<(), SchemaError> {
     if key.field_type() != wildcard.field_type() {
         return Err(SchemaError::FieldValue(format!(
-            "invalid map key {key:?}, expected a {:?} key",
+            "invalid map key {}, expected a {:?} key",
+            Brief(key),
             wildcard.field_type()
         )));
     }

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{FieldEntry, FieldType, IndexedFieldValues, Resource, SchemaError};
+use crate::{FieldEntry, FieldType, IndexedFieldValues, Resource, SchemaError, error::Brief};
 
 mod history;
 pub use history::SchemaHistoryRecovery;
@@ -364,9 +364,9 @@ impl Schema {
     /// # Returns
     /// Ok(&FieldEntry) if the field exists, Err(SchemaError) otherwise.
     pub fn get_field_or_err(&self, name: &str) -> Result<&FieldEntry, SchemaError> {
-        self.fields
-            .get(name)
-            .ok_or_else(|| SchemaError::Validation(format!("field {name:?} not found in schema")))
+        self.fields.get(name).ok_or_else(|| {
+            SchemaError::Validation(format!("field {} not found in schema", Brief(name)))
+        })
     }
 
     /// Returns an iterator over all fields in the schema.

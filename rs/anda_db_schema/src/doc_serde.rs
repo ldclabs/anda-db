@@ -298,11 +298,12 @@ impl<'a> ser::Serializer for DocSerializer<'a> {
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
+        check_cbor2_marker(name)?;
         let mut map = DocMapSerializer::new(self.schema);
         map.insert_named(variant, value)?;
         Ok(map.fields)
@@ -727,7 +728,7 @@ enum TypedSeq<'a> {
 impl<'a> TypedSeq<'a> {
     fn new(ft: &'a FieldType, depth: usize, len: Option<usize>) -> Result<Self, SerError> {
         check_depth(depth)?;
-        let cap = len.unwrap_or(0).min(1024);
+        let cap = len.unwrap_or(0);
         match ft {
             FieldType::Bytes => Ok(Self::Bytes(Vec::with_capacity(cap))),
             FieldType::Vector => Ok(Self::Vector(Vec::with_capacity(cap))),
@@ -860,7 +861,7 @@ impl<'a> TypedMap<'a> {
         check_depth(depth)?;
         match ft {
             FieldType::Json => Ok(Self::Json {
-                map: serde_json::Map::with_capacity(len.unwrap_or(0).min(1024)),
+                map: serde_json::Map::with_capacity(len.unwrap_or(0)),
                 pending_key: None,
                 depth: depth + 1,
             }),
@@ -888,7 +889,8 @@ impl<'a> TypedMap<'a> {
         } else if let Some((sentinel, ft)) = wildcard {
             if key.field_type() != sentinel.field_type() {
                 return Err(SerError(SchemaError::FieldValue(format!(
-                    "invalid map key {key:?}, expected a {:?} key",
+                    "invalid map key {}, expected a {:?} key",
+                    Brief(&key),
                     sentinel.field_type()
                 ))));
             }
@@ -897,7 +899,8 @@ impl<'a> TypedMap<'a> {
             value.serialize(TypedSerializer { ft, depth })?
         } else {
             return Err(SerError(SchemaError::FieldValue(format!(
-                "invalid map key {key:?}"
+                "invalid map key {}",
+                Brief(&key)
             ))));
         };
         match values.entry(key) {
@@ -906,8 +909,8 @@ impl<'a> TypedMap<'a> {
                 Ok(())
             }
             Entry::Occupied(e) => Err(SerError(SchemaError::FieldValue(format!(
-                "duplicate map key {:?}",
-                e.key()
+                "duplicate map key {}",
+                Brief(e.key())
             )))),
         }
     }
@@ -1143,8 +1146,8 @@ impl ser::SerializeStructVariant for TypedStructVariant<'_> {
                         Ok(())
                     }
                     Entry::Occupied(e) => Err(SerError(SchemaError::FieldValue(format!(
-                        "duplicate map key {:?}",
-                        e.key()
+                        "duplicate map key {}",
+                        Brief(e.key())
                     )))),
                 }
             }
@@ -1194,16 +1197,19 @@ fn resolve_variant_field_type<'a>(
     if let Some((sentinel, ft)) = as_wildcard_map(types) {
         if sentinel.field_type() != FieldType::Text {
             return Err(SerError(SchemaError::FieldValue(format!(
-                "invalid map key {key:?}, expected a {:?} key",
+                "invalid map key {}, expected a {:?} key",
+                Brief(&key),
                 sentinel.field_type()
             ))));
         }
         return Ok(Some(ft));
     }
-    types
-        .get(&key)
-        .map(Some)
-        .ok_or_else(|| SerError(SchemaError::FieldValue(format!("invalid map key {key:?}"))))
+    types.get(&key).map(Some).ok_or_else(|| {
+        SerError(SchemaError::FieldValue(format!(
+            "invalid map key {}",
+            Brief(&key)
+        )))
+    })
 }
 
 impl<'a> ser::Serializer for TypedSerializer<'a> {
@@ -1341,11 +1347,12 @@ impl<'a> ser::Serializer for TypedSerializer<'a> {
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
+        check_cbor2_marker(name)?;
         let (ft, _) = self.unwrap_option();
         let mut map = TypedMap::new(ft, self.depth, Some(1))?;
         map.insert_named(variant, value)?;
@@ -1370,18 +1377,19 @@ impl<'a> ser::Serializer for TypedSerializer<'a> {
     }
     fn serialize_tuple_variant(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        check_cbor2_marker(name)?;
         let (ft, _) = self.unwrap_option();
         let map = TypedMap::new(ft, self.depth, Some(1))?;
         let inner = match ft {
             FieldType::Json => {
                 check_depth(self.depth + 1)?;
                 VariantSeq::Json {
-                    items: Vec::with_capacity(len.min(1024)),
+                    items: Vec::with_capacity(len),
                     depth: self.depth + 2,
                 }
             }
@@ -1396,7 +1404,7 @@ impl<'a> ser::Serializer for TypedSerializer<'a> {
                 None => {
                     check_depth(self.depth + 1)?;
                     VariantSeq::Untyped {
-                        items: Vec::with_capacity(len.min(1024)),
+                        items: Vec::with_capacity(len),
                         depth: self.depth + 2,
                     }
                 }
@@ -1436,7 +1444,7 @@ impl<'a> ser::Serializer for TypedSerializer<'a> {
             FieldType::Json => {
                 check_depth(self.depth + 1)?;
                 VariantMap::Json {
-                    map: serde_json::Map::with_capacity(len.min(1024)),
+                    map: serde_json::Map::with_capacity(len),
                     depth: self.depth + 2,
                 }
             }
@@ -1768,17 +1776,17 @@ impl ser::Serializer for FieldKeySerializer {
         value.serialize(self)
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, SerError> {
-        Ok(BytesKeySeq(Vec::with_capacity(len.unwrap_or(0).min(1024))))
+        Ok(BytesKeySeq(Vec::with_capacity(len.unwrap_or(0))))
     }
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, SerError> {
-        Ok(BytesKeySeq(Vec::with_capacity(len.min(1024))))
+        Ok(BytesKeySeq(Vec::with_capacity(len)))
     }
     fn serialize_tuple_struct(
         self,
         _: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleStruct, SerError> {
-        Ok(BytesKeySeq(Vec::with_capacity(len.min(1024))))
+        Ok(BytesKeySeq(Vec::with_capacity(len)))
     }
     fn serialize_bool(self, _: bool) -> Result<FieldKey, SerError> {
         Err(Self::bad("bool"))
@@ -2251,11 +2259,12 @@ impl ser::Serializer for JsonSerializer {
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         value: &T,
     ) -> Result<Json, SerError> {
+        check_cbor2_marker(name)?;
         check_depth(self.depth)?;
         let mut map = serde_json::Map::with_capacity(1);
         map.insert(
@@ -2269,7 +2278,7 @@ impl ser::Serializer for JsonSerializer {
     fn serialize_seq(self, len: Option<usize>) -> Result<JsonSeq, SerError> {
         check_depth(self.depth)?;
         Ok(JsonSeq {
-            items: Vec::with_capacity(len.unwrap_or(0).min(1024)),
+            items: Vec::with_capacity(len.unwrap_or(0)),
             depth: self.depth + 1,
             variant: None,
         })
@@ -2282,15 +2291,16 @@ impl ser::Serializer for JsonSerializer {
     }
     fn serialize_tuple_variant(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         len: usize,
     ) -> Result<JsonSeq, SerError> {
+        check_cbor2_marker(name)?;
         check_depth(self.depth)?;
         check_depth(self.depth + 1)?;
         Ok(JsonSeq {
-            items: Vec::with_capacity(len.min(1024)),
+            items: Vec::with_capacity(len),
             depth: self.depth + 2,
             variant: Some(variant),
         })
@@ -2298,7 +2308,7 @@ impl ser::Serializer for JsonSerializer {
     fn serialize_map(self, len: Option<usize>) -> Result<JsonMap, SerError> {
         check_depth(self.depth)?;
         Ok(JsonMap {
-            map: serde_json::Map::with_capacity(len.unwrap_or(0).min(1024)),
+            map: serde_json::Map::with_capacity(len.unwrap_or(0)),
             pending_key: None,
             depth: self.depth + 1,
             variant: None,
@@ -2319,7 +2329,7 @@ impl ser::Serializer for JsonSerializer {
         check_depth(self.depth)?;
         check_depth(self.depth + 1)?;
         Ok(JsonMap {
-            map: serde_json::Map::with_capacity(len.min(1024)),
+            map: serde_json::Map::with_capacity(len),
             pending_key: None,
             depth: self.depth + 2,
             variant: Some(variant),
@@ -2402,8 +2412,8 @@ impl UntypedMap {
                 Ok(())
             }
             Entry::Occupied(e) => Err(SerError(SchemaError::FieldValue(format!(
-                "duplicate map key {:?}",
-                e.key()
+                "duplicate map key {}",
+                Brief(e.key())
             )))),
         }
     }
@@ -2591,11 +2601,12 @@ impl ser::Serializer for UntypedSerializer {
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         value: &T,
     ) -> Result<FieldValue, SerError> {
+        check_cbor2_marker(name)?;
         check_depth(self.depth)?;
         let mut map = BTreeMap::new();
         map.insert(
@@ -2609,7 +2620,7 @@ impl ser::Serializer for UntypedSerializer {
     fn serialize_seq(self, len: Option<usize>) -> Result<UntypedSeq, SerError> {
         check_depth(self.depth)?;
         Ok(UntypedSeq {
-            items: Vec::with_capacity(len.unwrap_or(0).min(1024)),
+            items: Vec::with_capacity(len.unwrap_or(0)),
             depth: self.depth + 1,
             variant: None,
         })
@@ -2627,15 +2638,16 @@ impl ser::Serializer for UntypedSerializer {
     }
     fn serialize_tuple_variant(
         self,
-        _: &'static str,
+        name: &'static str,
         _: u32,
         variant: &'static str,
         len: usize,
     ) -> Result<UntypedSeq, SerError> {
+        check_cbor2_marker(name)?;
         check_depth(self.depth)?;
         check_depth(self.depth + 1)?;
         Ok(UntypedSeq {
-            items: Vec::with_capacity(len.min(1024)),
+            items: Vec::with_capacity(len),
             depth: self.depth + 2,
             variant: Some(variant),
         })
@@ -3032,8 +3044,11 @@ impl<'de> de::Deserializer<'de> for FieldValueDeserializer {
     );
     read_typed!(
         "float",
-        |v: &FieldValue| matches!(v, FieldValue::F32(_) | FieldValue::F64(_))
-            || matches!(v, FieldValue::Json(Json::Number(n)) if n.is_f64()),
+        |v: &FieldValue| matches!(
+            v,
+            // JSON has a single number type: `1.0` may arrive as `1`.
+            FieldValue::F32(_) | FieldValue::F64(_) | FieldValue::Json(Json::Number(_))
+        ),
         deserialize_f32,
         deserialize_f64
     );
@@ -3322,7 +3337,7 @@ impl<'de> de::Deserializer<'de> for JsonDeserializer {
         }
     }
     read_typed!("text", Json::is_string, deserialize_string);
-    read_typed!("float", Json::is_f64, deserialize_f32, deserialize_f64);
+    read_typed!("float", Json::is_number, deserialize_f32, deserialize_f64);
     read_typed!(
         "array",
         Json::is_array,
