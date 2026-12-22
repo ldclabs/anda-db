@@ -2,7 +2,7 @@ use half::bf16;
 use parking_lot::{Mutex, RwLock};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod graph;
 mod persistence;
@@ -41,6 +41,7 @@ pub struct HnswIndex {
     writer: Mutex<Writer>,
     state: RwLock<State>,
     search_count: AtomicU64,
+    flushing: AtomicBool,
 }
 
 struct Writer {
@@ -55,7 +56,8 @@ struct State {
     /// What the stored index consists of, as of `saved_version`.
     manifest: Manifest,
     saved_version: u64,
-    /// Objects of an older release to delete after the next flush.
+    /// Stored objects to delete after the next flush (from older releases or
+    /// discarded links).
     legacy: Vec<HnswObject>,
 }
 
@@ -152,6 +154,7 @@ impl HnswIndex {
             }),
             state: RwLock::new(state),
             search_count: AtomicU64::new(0),
+            flushing: AtomicBool::new(false),
         })
     }
 

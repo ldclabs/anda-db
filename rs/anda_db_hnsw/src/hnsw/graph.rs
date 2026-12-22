@@ -244,6 +244,7 @@ impl Graph {
         for slot in &live {
             linked[*slot as usize] = self.node(*slot).stamp <= version;
         }
+        let stored = nodes.len();
         let mut nodes: Vec<_> = nodes
             .iter()
             .filter(|(slot, layers)| {
@@ -284,8 +285,9 @@ impl Graph {
         self.unlinked = live;
         self.unlinked.retain(|slot| !linked[*slot as usize]);
         self.entry = self.find_entry();
-        // They have to be linked again if they are not stored soon.
-        self.changes = self.unlinked.len();
+        // Unlinked vectors and dropped stored nodes both mean the stored links
+        // lag behind the live vectors.
+        self.changes = self.unlinked.len() + (stored - nodes.len());
     }
 
     /// Any node of the highest layer. The choice is the same on every run.

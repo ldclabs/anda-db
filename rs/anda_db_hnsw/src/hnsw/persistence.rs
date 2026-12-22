@@ -7,7 +7,12 @@ use croaring::{Portable, Treemap};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use half::bf16;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, future::Future, io::Read};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io::Read,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Slots per links object.
 const PART_SLOTS: u32 = 16_384;
@@ -243,7 +248,7 @@ impl HnswIndex {
     async fn load_objects<F, Fut>(
         &mut self,
         segment_slots: usize,
-        manifest: Manifest,
+        mut manifest: Manifest,
         concurrency: usize,
         f: F,
     ) -> Result<(), HnswError>
@@ -254,12 +259,16 @@ impl HnswIndex {
         let mut graph = Graph::new(&self.config, segment_slots);
         let mut nodes = Vec::new();
         let mut links_error = None;
+        let mut present_links = Vec::new();
         let f = &f;
         let mut objects = stream::iter(manifest.objects().collect::<Vec<_>>())
             .map(|object| async move { (object, f(object).await) })
             .buffered(concurrency);
         while let Some((object, data)) = objects.next().await {
             let data = data.map_err(|err| self.error(err))?;
+            if matches!(object, HnswObject::Links { .. }) && data.is_some() {
+                present_links.push(object);
+            }
             let decoded = match (object, data) {
                 (_, None) => Err("it does not exist".into()),
                 (HnswObject::Vectors { segment, .. }, Some(data)) => {
@@ -287,6 +296,10 @@ impl HnswIndex {
         let version = manifest.links.map_or(0, |links| links.generation);
         graph.restore_links(&self.config, &nodes, version);
         let state = self.state.get_mut();
+        if manifest.links.is_some() && graph.entry.is_none() {
+            manifest.links = None;
+            state.legacy.extend(present_links);
+        }
         state.graph = graph;
         state.manifest = manifest;
         Ok(())
@@ -396,6 +409,8 @@ impl HnswIndex {
         F: FnMut(HnswObject, Vec<u8>) -> FFut,
         FFut: Future<Output = Result<(), BoxError>>,
     {
+        let _guard = FlushGuard::acquire(&self.flushing)
+            .ok_or_else(|| self.error("another flush is already in progress"))?;
         let Some(flush) = self.begin_flush(now_ms) else {
             return Ok(FlushOutcome::default());
         };
@@ -422,6 +437,11 @@ impl HnswIndex {
         }
         if let Some(err) = failure {
             return Err(self.error(err));
+        }
+        if self.state.read().stats.version != flush.generation {
+            return Err(
+                self.error("the index changed during a flush; the caller must exclude writes")
+            );
         }
         metadata_f(flush.metadata)
             .await
@@ -520,6 +540,23 @@ impl HnswIndex {
             HnswObject::Links { part, .. } => to_vec(&links_of(&state.graph, part)),
             HnswObject::LegacyIds | HnswObject::LegacyNode { .. } => unreachable!("never written"),
         })
+    }
+}
+
+struct FlushGuard<'a>(&'a AtomicBool);
+
+impl<'a> FlushGuard<'a> {
+    fn acquire(flushing: &'a AtomicBool) -> Option<Self> {
+        flushing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flushing))
+    }
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

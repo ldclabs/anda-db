@@ -48,7 +48,7 @@ async fn save(
             unix_ms(),
             HnswIndex::DEFAULT_CONCURRENCY,
             async |data| {
-                let mode = version.take().map_or(PutMode::Create, PutMode::Update);
+                let mode = version.clone().map_or(PutMode::Create, PutMode::Update);
                 let options = PutOptions::from(mode);
                 let result = store
                     .put_opts(&METADATA.into(), data.into(), options)

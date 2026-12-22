@@ -508,21 +508,47 @@ async fn failed_flush_can_be_retried_and_excludes_writes() {
     assert_eq!(store.load().await.unwrap().node_ids(), index.node_ids());
 
     // A write during a flush is a mistake of the caller. The flush does not
-    // commit a mix of two states.
-    let index = line(config(0), 50);
+    // commit a mix of two states, even when all objects were encoded upfront.
+    for (threshold, concurrency) in [(0, 1), (0, HnswIndex::DEFAULT_CONCURRENCY), (1000, 1)] {
+        let index = line(config(threshold), 50);
+        let result = index
+            .flush_with(
+                1,
+                concurrency,
+                async |_| panic!("the flush must not commit"),
+                async |_, _| {
+                    let _ = index.insert_f32(100, vec![0.5, 0.0], 1);
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(index.has_pending_flush());
+    }
+
+    // A second concurrent flush fails without disturbing the active one.
+    let index = line(config(0), 20);
     let result = index
         .flush_with(
             1,
-            1,
-            async |_| panic!("the flush must not commit"),
+            HnswIndex::DEFAULT_CONCURRENCY,
+            async |_| Ok(()),
             async |_, _| {
-                index.insert_f32(100, vec![0.5, 0.0], 1).unwrap();
+                let nested = index
+                    .flush_with(
+                        1,
+                        1,
+                        async |_| panic!("nested flush must not commit"),
+                        async |_, _| panic!("nested flush must not write"),
+                    )
+                    .await;
+                assert!(nested.is_err());
                 Ok(())
             },
         )
         .await;
-    assert!(result.is_err());
-    assert!(index.has_pending_flush());
+    assert!(result.unwrap().saved);
+    assert!(!index.has_pending_flush());
 }
 
 /// Links can be derived from the vectors, so losing them loses nothing.
@@ -547,7 +573,40 @@ async fn unreadable_links_are_built_again() {
         }
         assert_eq!(loaded.state.read().graph.linked(), 130);
         check(&loaded);
+        // The next flush writes fresh links instead of keeping the broken reference.
+        let outcome = store.flush(&loaded).await;
+        assert!(outcome.saved);
+        assert_eq!(store.links().len(), 1);
+        assert_ne!(store.links()[0], links);
+        let reloaded = store.load().await.unwrap();
+        assert_eq!(reloaded.state.read().graph.linked(), 130);
     }
+}
+
+#[tokio::test]
+async fn deletions_across_restarts_eventually_rewrite_links() {
+    let index = line(config(0), 400);
+    let mut store = Store::default();
+    store.flush(&index).await;
+    let original_links = store.links()[0];
+
+    for id in 0..150 {
+        assert!(index.remove(id, 2));
+    }
+    store.flush(&index).await;
+    assert_eq!(store.links(), [original_links]);
+
+    let loaded = store.load().await.unwrap();
+    for id in 150..300 {
+        assert!(loaded.remove(id, 3));
+    }
+    let outcome = store.flush(&loaded).await;
+    assert!(outcome.obsolete.contains(&original_links));
+    assert_eq!(store.links().len(), 1);
+    assert_ne!(store.links()[0], original_links);
+    let reloaded = store.load().await.unwrap();
+    assert_eq!(reloaded.len(), 100);
+    assert_eq!(reloaded.state.read().graph.linked(), 100);
 }
 
 #[tokio::test]
