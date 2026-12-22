@@ -36,15 +36,6 @@ pub enum HnswError {
         got: usize,
     },
 
-    /// Error when a node is not found.
-    #[error("HNSW index {name:?}, node not found: {id:?}")]
-    NotFound {
-        /// Name of the HNSW index that was searched.
-        name: String,
-        /// Node/document id that was not present in the index.
-        id: u64,
-    },
-
     /// Error when trying to add a document with an ID that already exists
     #[error("HNSW index {name:?}, node {id} already exists")]
     AlreadyExists {

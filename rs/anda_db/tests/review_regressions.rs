@@ -339,45 +339,6 @@ async fn regression_dead_id_removal_has_no_replay_record() {
 }
 
 #[tokio::test]
-async fn read_only_open_defers_orphan_hnsw_cleanup_until_writable_flush() {
-    let store = Arc::new(InMemory::new());
-    let db = AndaDB::connect(store.clone(), cfg()).await.unwrap();
-    db.open_or_create_collection(Doc::schema().unwrap(), cc(), async |c| {
-        c.create_hnsw_index(
-            "embedding",
-            HnswConfig {
-                dimension: 2,
-                ..Default::default()
-            },
-        )
-        .await
-    })
-    .await
-    .unwrap();
-    db.close_collection("docs").await.unwrap();
-    let orphan = Path::from("reviewdb/docs/hnsw_indexes/embedding/n_999.cbor");
-    store.put(&orphan, vec![0u8].into()).await.unwrap();
-    db.set_read_only(true);
-    let c = db
-        .open_collection("docs".into(), async |_| Ok(()))
-        .await
-        .unwrap();
-    assert!(
-        store.head(&orphan).await.is_ok(),
-        "read-only open must preserve orphan storage objects"
-    );
-    db.set_read_only(false);
-    assert!(
-        c.flush(unix_ms()).await.unwrap(),
-        "the deferred cleanup must make a writable flush do work"
-    );
-    assert!(
-        store.head(&orphan).await.is_err(),
-        "the first writable flush must retire the deferred orphan"
-    );
-}
-
-#[tokio::test]
 async fn regression_unknown_extension_commit_does_not_poison() {
     let (store, faults) = FaultStore::wrap(InMemory::new());
     let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();

@@ -2,6 +2,8 @@
 
 [中文版](anda_db_hnsw_benchmarks.zh.md)
 
+> These measurements predate the rewrite in 0.15. For the current implementation see the [benchmark guide](../rs/anda_db_hnsw/benches/README.md).
+
 Dated 2026-09-06. Evaluated on the same machine, Rust 1.97.1, `opt-level=3`; baseline reflects the pre-modification HNSW source snapshot. Comparative scenarios used single-layer graphs with a fixed random seed (42) to eliminate variances from legacy builds lacking injectable layer RNG. The 1,000-node comparison reports the median of 3 runs; remaining cases represent single-run scale/functional measurements.
 
 Benchmarks utilize an allocation-counting allocator, introducing measurement overhead to both baselines; the host machine was not isolated for exclusive execution. Consequently, these metrics represent reproducible engineering benchmarks rather than production capacity guarantees.

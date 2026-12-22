@@ -1,6 +1,12 @@
-use super::*;
-use crate::distance::PreparedQuery;
-use std::cell::RefCell;
+use super::{HnswIndex, graph::Query};
+use crate::{HnswConfig, HnswError};
+use half::bf16;
+use std::{
+    cell::RefCell,
+    cmp::{Ordering, Reverse},
+    collections::BinaryHeap,
+    sync::atomic,
+};
 
 /// Per-query search breadth. Values must be in 1..=MAX_EF_SEARCH.
 #[derive(Debug, Clone, Copy, Default)]
@@ -8,110 +14,138 @@ pub struct SearchOptions {
     pub ef_search: Option<usize>,
 }
 
-/// Reusable search allocations, exclusively borrowed by one query at a time.
-/// The default APIs use one workspace per thread, with a reentrant fallback.
-///
-/// Dense slots use generation stamps; higher slots use a set proportional to
-/// the nodes actually visited, keeping each worker's scratch space bounded.
-pub struct SearchWorkspace {
-    visited: Vec<u16>,
-    visited_gen: u16,
-    overflow: FxHashSet<u32>,
-    candidates: BinaryHeap<(Reverse<OrderedFloat<f32>>, u64, u32)>,
-    results: BinaryHeap<(OrderedFloat<f32>, u64, u32)>,
+/// Something found at a distance, ordered by the distance and then by itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Ranked<T>(pub f32, pub T);
+
+impl<T: Ord> Ord for Ranked<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .total_cmp(&other.0)
+            .then_with(|| self.1.cmp(&other.1))
+    }
 }
 
-impl Default for SearchWorkspace {
-    fn default() -> Self {
-        Self {
-            visited: Vec::new(),
-            visited_gen: 1,
-            overflow: FxHashSet::default(),
-            candidates: BinaryHeap::new(),
-            results: BinaryHeap::new(),
+impl<T: Ord> PartialOrd for Ranked<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: Ord> PartialEq for Ranked<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl<T: Ord> Eq for Ranked<T> {}
+
+/// The allocations of a beam search, reused from one to the next.
+#[derive(Default)]
+pub(super) struct Workspace {
+    /// Number of the search that last visited each slot.
+    visited: Vec<u16>,
+    search: u16,
+    /// Nodes whose links are still to be followed.
+    open: BinaryHeap<Reverse<Ranked<u32>>>,
+    closest: BinaryHeap<Ranked<u32>>,
+    pub found: Vec<Ranked<u32>>,
+}
+
+impl Workspace {
+    pub fn start(&mut self, slots: u32) {
+        self.search = self.search.wrapping_add(1);
+        if self.search == 0 {
+            self.visited.fill(0);
+            self.search = 1;
         }
+        if self.visited.len() < slots as usize {
+            self.visited.resize(slots as usize, 0);
+        }
+        self.open.clear();
+        self.closest.clear();
+        self.found.clear();
+    }
+
+    /// Returns whether this is the first visit of the search.
+    #[inline]
+    pub fn visit(&mut self, slot: u32) -> bool {
+        std::mem::replace(&mut self.visited[slot as usize], self.search) != self.search
+    }
+
+    /// Considers a visited node, which can only be a result if it is `live`.
+    #[inline]
+    pub fn offer(&mut self, node: Ranked<u32>, ef: usize, live: bool) {
+        let full = self.closest.len() >= ef;
+        if full && self.closest.peek().is_some_and(|worst| node.0 >= worst.0) {
+            return;
+        }
+        self.open.push(Reverse(node));
+        if live {
+            if full {
+                self.closest.pop();
+            }
+            self.closest.push(node);
+        }
+    }
+
+    /// The closest open node, unless it is too far away to lead anywhere.
+    #[inline]
+    pub fn next(&mut self, ef: usize) -> Option<u32> {
+        let Reverse(node) = self.open.pop()?;
+        let done =
+            self.closest.len() >= ef && self.closest.peek().is_some_and(|worst| node.0 > worst.0);
+        (!done).then_some(node.1)
+    }
+
+    pub fn finish(&mut self) {
+        self.found.extend(self.closest.drain());
+        self.found.sort_unstable();
     }
 }
 
 thread_local! {
-    static WORKSPACE: RefCell<SearchWorkspace> = RefCell::new(SearchWorkspace::default());
+    static WORKSPACE: RefCell<Workspace> = RefCell::default();
 }
 
-fn with_workspace<R>(f: impl FnOnce(&mut SearchWorkspace) -> R) -> R {
-    WORKSPACE.with(|cell| {
-        if let Ok(mut workspace) = cell.try_borrow_mut() {
-            let result = f(&mut workspace);
-            workspace.trim();
-            result
-        } else {
-            f(&mut SearchWorkspace::default())
-        }
-    })
+/// Keeps the `limit` closest of the ids it is given.
+struct Closest {
+    limit: usize,
+    heap: BinaryHeap<Ranked<u64>>,
 }
 
-const MAX_DENSE_VISITED: usize = 1 << 20;
-
-impl SearchWorkspace {
-    pub(super) fn reset(&mut self, slot_len: usize) {
-        let dense_len = slot_len.min(MAX_DENSE_VISITED);
-        self.visited_gen = self.visited_gen.wrapping_add(1);
-        if self.visited_gen == 0 {
-            self.visited.fill(0);
-            self.visited_gen = 1;
+impl Closest {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::with_capacity(limit),
         }
-        if self.visited.len() < dense_len {
-            self.visited.resize(dense_len, 0);
-        }
-        self.overflow.clear();
-        self.candidates.clear();
-        self.results.clear();
     }
 
     #[inline]
-    fn mark_visited(&mut self, slot: u32) -> bool {
-        let idx = slot as usize;
-        if let Some(mark) = self.visited.get_mut(idx) {
-            if *mark == self.visited_gen {
-                return false;
-            }
-            *mark = self.visited_gen;
-            return true;
-        }
-        self.overflow.insert(slot)
-    }
-
-    pub(super) fn trim(&mut self) {
-        // A single unusually expensive traversal or large index must not
-        // permanently retain an unbounded allocation on every worker thread.
-        if self.overflow.capacity() > 131_072 {
-            self.overflow = FxHashSet::default();
-        }
-        if self.candidates.capacity() > 131_072 {
-            self.candidates = BinaryHeap::new();
+    fn offer(&mut self, hit: Ranked<u64>) {
+        if self.heap.len() < self.limit {
+            self.heap.push(hit);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && hit < *worst
+        {
+            *worst = hit;
         }
     }
 }
 
 impl HnswIndex {
-    /// Finds at most top_k neighbors, sorted by ascending distance.
-    /// top_k=0 is always a no-op; top_k>4096 is an error, not silent truncation.
-    /// Search acquires a shared read lock over the dense slot table and retries
-    /// missing entry points up to SEARCH_MAX_ATTEMPTS times.
+    /// Finds at most `top_k` neighbors, sorted by ascending distance.
+    ///
+    /// `top_k` = 0 returns nothing; `top_k` > 4096 is an error, not silent
+    /// truncation.
     pub fn search(&self, query: &[bf16], top_k: usize) -> Result<Vec<(u64, f32)>, HnswError> {
-        if top_k == 0 {
-            return Ok(Vec::new());
-        }
-        let ef = self.validate_query(
-            query.len(),
-            query.iter().all(|v| v.is_finite()),
-            top_k,
-            SearchOptions::default(),
-        )?;
         let query: Vec<f32> = query.iter().map(|v| v.to_f32()).collect();
-        with_workspace(|workspace| self.search_validated(&query, top_k, ef, workspace))
+        self.search_f32(&query, top_k)
     }
 
-    /// Searches without quantizing the f32 query. See Self::search for limits.
+    /// Searches without quantizing the f32 query. See [`Self::search`] for
+    /// limits.
     pub fn search_f32(&self, query: &[f32], top_k: usize) -> Result<Vec<(u64, f32)>, HnswError> {
         self.search_f32_with_options(query, top_k, SearchOptions::default())
     }
@@ -123,33 +157,36 @@ impl HnswIndex {
         top_k: usize,
         options: SearchOptions,
     ) -> Result<Vec<(u64, f32)>, HnswError> {
-        with_workspace(|workspace| self.search_f32_with_workspace(query, top_k, options, workspace))
-    }
-
-    /// Searches using caller-owned scratch allocations.
-    pub fn search_f32_with_workspace(
-        &self,
-        query: &[f32],
-        top_k: usize,
-        options: SearchOptions,
-        workspace: &mut SearchWorkspace,
-    ) -> Result<Vec<(u64, f32)>, HnswError> {
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        let ef = self.validate_query(
-            query.len(),
-            query.iter().all(|v| v.is_finite()),
-            top_k,
-            options,
-        )?;
-        self.search_validated(query, top_k, ef, workspace)
+        let ef = options.ef_search.unwrap_or(self.config.ef_search);
+        let query = self.check_query(query, top_k, ef)?;
+        let state = self.state.read();
+        let graph = &state.graph;
+        let mut closest = Closest::new(top_k);
+        for slot in &graph.unlinked {
+            closest.offer(Ranked(graph.rank(&query, *slot), graph.node(*slot).id));
+        }
+        if let Some(entry) = graph.entry {
+            WORKSPACE.with_borrow_mut(|workspace| {
+                let entry = graph.descend(&query, entry, 0);
+                graph.beam(&query, entry, 0, ef.max(top_k), workspace);
+                for Ranked(rank, slot) in workspace.found.iter().take(top_k) {
+                    closest.offer(Ranked(*rank, graph.node(*slot).id));
+                }
+            });
+        }
+        drop(state);
+        self.search_count.fetch_add(1, atomic::Ordering::Relaxed);
+        Ok(self.results(closest))
     }
 
     /// Exactly scores a caller-bounded candidate set, such as ids selected by
     /// a metadata prefilter, without walking the graph. Missing ids are
-    /// skipped. Returns at most top_k hits sorted by distance, then id, using
-    /// the same distances as graph search. Not counted in `search_count`.
+    /// skipped. Returns at most `top_k` hits sorted by distance, then id,
+    /// using the same distances as [`Self::search_f32`]. Not counted in
+    /// `search_count`.
     pub fn search_f32_in_ids(
         &self,
         query: &[f32],
@@ -159,295 +196,41 @@ impl HnswIndex {
         if top_k == 0 {
             return Ok(Vec::new());
         }
-        self.validate_query(
-            query.len(),
-            query.iter().all(|v| v.is_finite()),
-            top_k,
-            SearchOptions::default(),
-        )?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let query = PreparedQuery::new(self.config.distance_metric, query);
-        let graph = self.graph.read();
-        // Keep only the top_k smallest `(distance, id)` entries in a bounded max-heap
-        // instead of allocating and full-sorting all `ids.len()` items.
-        #[derive(Clone, Copy)]
-        struct Hit(f32, u64);
-        impl PartialEq for Hit {
-            fn eq(&self, other: &Self) -> bool {
-                self.0.total_cmp(&other.0).is_eq() && self.1 == other.1
+        let query = self.check_query(query, top_k, self.config.ef_search)?;
+        let state = self.state.read();
+        let mut closest = Closest::new(top_k.min(ids.len()).max(1));
+        for id in ids {
+            if let Some(slot) = state.graph.slots.get(id) {
+                closest.offer(Ranked(state.graph.rank(&query, *slot), *id));
             }
         }
-        impl Eq for Hit {}
-        impl PartialOrd for Hit {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for Hit {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.0
-                    .total_cmp(&other.0)
-                    .then_with(|| self.1.cmp(&other.1))
-            }
-        }
-        let mut heap: BinaryHeap<Hit> = BinaryHeap::with_capacity(top_k.min(ids.len()) + 1);
-        for &id in ids {
-            if let Some(node) = graph.get_by_id(id) {
-                let hit = Hit(self.search_distance(&query, node)?, id);
-                if heap.len() < top_k {
-                    heap.push(hit);
-                } else if let Some(&worst) = heap.peek()
-                    && hit < worst
-                {
-                    heap.pop();
-                    heap.push(hit);
-                }
-            }
-        }
-        let mut results: Vec<(u64, f32)> = heap.into_iter().map(|h| (h.1, h.0)).collect();
-        results.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        Ok(results)
+        drop(state);
+        Ok(self.results(closest))
     }
 
-    fn search_validated(
+    fn results(&self, closest: Closest) -> Vec<(u64, f32)> {
+        let metric = self.config.distance_metric;
+        let hits = closest.heap.into_sorted_vec();
+        hits.into_iter()
+            .map(|Ranked(rank, id)| (id, metric.finish(rank)))
+            .collect()
+    }
+
+    fn check_query<'a>(
         &self,
-        query: &[f32],
+        query: &'a [f32],
         top_k: usize,
         ef: usize,
-        workspace: &mut SearchWorkspace,
-    ) -> Result<Vec<(u64, f32)>, HnswError> {
-        let query = PreparedQuery::new(self.config.distance_metric, query);
-        for attempt in 0..Self::SEARCH_MAX_ATTEMPTS {
-            if self.is_empty() {
-                return Ok(Vec::new());
-            }
-            match self.search_attempt(&query, top_k, ef, workspace) {
-                Ok(results) => {
-                    self.search_count.fetch_add(1, Ordering::Relaxed);
-                    return Ok(results);
-                }
-                Err(HnswError::NotFound { .. }) if attempt + 1 < Self::SEARCH_MAX_ATTEMPTS => {}
-                Err(err) => return Err(err),
-            }
+    ) -> Result<Query<'a>, HnswError> {
+        if top_k > HnswConfig::MAX_EF_SEARCH || !(1..=HnswConfig::MAX_EF_SEARCH).contains(&ef) {
+            return Err(self.error(format!(
+                "top_k and ef_search must not exceed {}, and ef_search must be positive",
+                HnswConfig::MAX_EF_SEARCH
+            )));
         }
-        unreachable!("the final attempt always returns")
-    }
-
-    fn validate_query(
-        &self,
-        dimension: usize,
-        finite: bool,
-        top_k: usize,
-        options: SearchOptions,
-    ) -> Result<usize, HnswError> {
-        if dimension != self.dimension() {
-            return Err(HnswError::DimensionMismatch {
-                name: self.name.clone(),
-                expected: self.dimension(),
-                got: dimension,
-            });
-        }
-        let ef = options.ef_search.unwrap_or(self.config.ef_search);
-        if !finite
-            || top_k > HnswConfig::MAX_EF_SEARCH
-            || !(1..=HnswConfig::MAX_EF_SEARCH).contains(&ef)
-        {
-            return Err(HnswError::Generic { name: self.name.clone(),
-                source: "Query values must be finite; top_k and ef_search must not exceed 4096, and ef_search must be positive".into() });
-        }
-        Ok(ef.max(top_k))
-    }
-
-    fn search_attempt(
-        &self,
-        query: &PreparedQuery<'_>,
-        top_k: usize,
-        ef: usize,
-        workspace: &mut SearchWorkspace,
-    ) -> Result<Vec<(u64, f32)>, HnswError> {
-        let graph = self.graph.read();
-        if graph.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (entry_id, level) = *self.entry_point.read();
-        let mut slot = graph
-            .slot_of(entry_id)
-            .ok_or_else(|| self.missing_node(entry_id))?;
-        for layer in (1..=level).rev() {
-            slot = self
-                .greedy_search_locked(&graph, query, slot, entry_id, layer)?
-                .0;
-        }
-        let mut slot_results = Vec::new();
-        self.search_layer_locked(
-            &graph,
-            query,
-            slot,
-            entry_id,
-            0,
-            ef,
-            workspace,
-            &mut slot_results,
-        )?;
-        slot_results.truncate(top_k);
-        Ok(slot_results
-            .into_iter()
-            .filter_map(|(s, dist)| graph.get_slot(s).map(|n| (n.id, dist)))
-            .collect())
-    }
-
-    /// Allocation-free ef=1 descent reusing a single graph guard and holding
-    /// the current `&GraphNode` across iterations without re-looking it up.
-    pub(super) fn greedy_search_locked(
-        &self,
-        graph: &GraphTable,
-        query: &PreparedQuery<'_>,
-        entry_slot: u32,
-        entry_id: u64,
-        layer: u8,
-    ) -> Result<SlotNeighbor, HnswError> {
-        let mut current = graph
-            .get_slot(entry_slot)
-            .ok_or_else(|| self.missing_node(entry_id))?;
-        let mut best_slot = entry_slot;
-        let mut best_dist = self.search_distance(query, current)?;
-        loop {
-            let previous = best_slot;
-            if let Some(neighbors) = current.neighbors.get(layer as usize) {
-                for &neighbor_slot in neighbors {
-                    if let Some(candidate) = graph.get_slot(neighbor_slot)
-                        && candidate.layer >= layer
-                    {
-                        let distance = self.search_distance(query, candidate)?;
-                        if distance < best_dist {
-                            best_slot = neighbor_slot;
-                            best_dist = distance;
-                            current = candidate;
-                        }
-                    }
-                }
-            }
-            if best_slot == previous {
-                return Ok((best_slot, best_dist));
-            }
-        }
-    }
-
-    /// Beam search within one layer over dense `u32` slots; output is sorted by
-    /// ascending distance.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn search_layer_locked(
-        &self,
-        graph: &GraphTable,
-        query: &PreparedQuery<'_>,
-        entry_slot: u32,
-        entry_id: u64,
-        layer: u8,
-        ef: usize,
-        workspace: &mut SearchWorkspace,
-        output: &mut Vec<SlotNeighbor>,
-    ) -> Result<(), HnswError> {
-        output.clear();
-        if ef <= 1 {
-            output.push(self.greedy_search_locked(graph, query, entry_slot, entry_id, layer)?);
-            return Ok(());
-        }
-        workspace.reset(graph.slot_len());
-        let node = graph
-            .get_slot(entry_slot)
-            .ok_or_else(|| self.missing_node(entry_id))?;
-        let distance = self.search_distance(query, node)?;
-        workspace.mark_visited(entry_slot);
-        workspace
-            .candidates
-            .push((Reverse(OrderedFloat(distance)), node.id, entry_slot));
-        workspace
-            .results
-            .push((OrderedFloat(distance), node.id, entry_slot));
-
-        while let Some((Reverse(OrderedFloat(distance)), _, slot)) = workspace.candidates.pop() {
-            if workspace.results.len() >= ef
-                && workspace.results.peek().is_some_and(|r| distance > r.0.0)
-            {
-                break;
-            }
-            if let Some(node) = graph.get_slot(slot)
-                && let Some(neighbors) = node.neighbors.get(layer as usize)
-            {
-                for &neighbor_slot in neighbors {
-                    if workspace.mark_visited(neighbor_slot)
-                        && let Some(candidate) = graph.get_slot(neighbor_slot)
-                        && candidate.layer >= layer
-                    {
-                        let distance = self.search_distance(query, candidate)?;
-                        if workspace.results.len() < ef
-                            || workspace.results.peek().is_some_and(|r| distance < r.0.0)
-                        {
-                            workspace.candidates.push((
-                                Reverse(OrderedFloat(distance)),
-                                candidate.id,
-                                neighbor_slot,
-                            ));
-                            workspace.results.push((
-                                OrderedFloat(distance),
-                                candidate.id,
-                                neighbor_slot,
-                            ));
-                            if workspace.results.len() > ef {
-                                workspace.results.pop();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        output.reserve(workspace.results.len());
-        while let Some((distance, _, slot)) = workspace.results.pop() {
-            output.push((slot, distance.0));
-        }
-        output.reverse();
-        Ok(())
-    }
-
-    fn search_distance(
-        &self,
-        query: &PreparedQuery<'_>,
-        node: &GraphNode,
-    ) -> Result<f32, HnswError> {
-        query
-            .compute(&node.vector, node.norm)
-            .map_err(|err| HnswError::Generic {
-                name: self.name.clone(),
-                source: err.into(),
-            })
-    }
-
-    fn missing_node(&self, id: u64) -> HnswError {
-        HnswError::NotFound {
-            name: self.name.clone(),
-            id,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn large_graph_visits_reuse_dense_marks_and_reset_sparse_marks() {
-        let mut workspace = SearchWorkspace::default();
-        let high = MAX_DENSE_VISITED as u32 + 17;
-        for _ in 0..2 {
-            workspace.reset(high as usize + 1);
-            for slot in [0, high] {
-                assert!(workspace.mark_visited(slot));
-                assert!(!workspace.mark_visited(slot));
-            }
-            workspace.trim();
-            assert_eq!(workspace.visited.len(), MAX_DENSE_VISITED);
-        }
+        Ok(Query {
+            values: query,
+            scale: self.check_vector(query)?,
+        })
     }
 }

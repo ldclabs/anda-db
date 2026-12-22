@@ -575,10 +575,6 @@ impl HnswIndexView<'_> {
     ) -> Result<Vec<(DocumentId, f32)>, DBError> {
         self.inner.try_search(query, top_k)
     }
-
-    pub fn search(&self, query: &[f32], top_k: usize) -> Vec<(DocumentId, f32)> {
-        self.inner.search(query, top_k)
-    }
 }
 
 /// Normal unique-key transactions share admission and hold only the relevant

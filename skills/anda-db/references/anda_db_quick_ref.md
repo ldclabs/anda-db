@@ -257,18 +257,19 @@ skipped; update the field later to add or clear its indexed vector.
 | HNSW setting | Default |
 | --- | --- |
 | `dimension` | 512 |
+| `graph_threshold` | 10,000 |
 | `max_layers` | 16 |
 | `max_connections` | 32 |
 | `ef_construction` / `ef_search` | 200 / 50 |
 | `distance_metric` | `DistanceMetric::Euclidean` |
 | `scale_factor` | `None` (effective 1.0) |
 | `select_neighbors_strategy` | `SelectNeighborsStrategy::Heuristic` |
-| `reconnect_on_delete` | `false` |
 
 `anda_db_hnsw::DistanceMetric` supports Euclidean, Cosine (`1 - similarity`),
 InnerProduct (negative dot product), and Manhattan. Configure dimension and
-metric for the actual embeddings. `reconnect_on_delete: true` trades deletion
-work for improved graph connectivity under churn; it does not guarantee recall.
+metric for the actual embeddings. Up to `graph_threshold` vectors, a search is
+an exact scan; above it, results are approximate and `ef_search` trades speed
+for recall. Vectors need an L2 norm below about 9.2e18.
 See [HNSW configuration](../../../rs/anda_db_hnsw/src/config.rs) for valid bounds.
 
 Remove indexes via `remove_btree_index(&[...])`, `remove_bm25_index(&[...])`,

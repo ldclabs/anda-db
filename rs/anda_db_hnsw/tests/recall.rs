@@ -5,7 +5,8 @@
 //! statistically. These tests build indexes over deterministic random
 //! vectors, compute exact ground truth by brute force over the same
 //! bf16-rounded data, and assert `recall@k` stays above a floor — before and
-//! after deletions and a persistence round-trip.
+//! after deletions and a persistence round-trip. `graph_threshold` is 0
+//! throughout: below the threshold a search is exact.
 //!
 //! A hit is counted with the standard epsilon tolerance used by
 //! ann-benchmarks: a returned neighbour also counts if its true distance is
@@ -13,7 +14,7 @@
 //! the boundary (common with bf16 rounding) are not punished.
 
 use anda_db_hnsw::{DistanceMetric, HnswConfig, HnswIndex, half::bf16};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Deterministic SplitMix64; keeps the test independent of `rand` versions.
 struct SplitMix64(u64);
@@ -117,6 +118,7 @@ impl Bench {
             HnswConfig {
                 dimension: dim,
                 distance_metric: metric,
+                graph_threshold: 0,
                 ..Default::default()
             },
             n,
@@ -236,7 +238,7 @@ fn clustered_signed_vectors_retain_recall_after_deletion() {
             Some(HnswConfig {
                 dimension: 32,
                 distance_metric: metric,
-                reconnect_on_delete: true,
+                graph_threshold: 0,
                 ..Default::default()
             }),
             42,
@@ -321,15 +323,13 @@ fn recall_survives_deletions() {
 }
 
 /// Deleting most of the corpus in several waves must not collapse recall:
-/// the neighbor re-linking performed by `remove` keeps the surviving graph
-/// connected. Without the repair step, connectivity (and recall) degrades
-/// monotonically with every wave of deletions.
+/// nodes that lose half of their links get new ones. Without that step,
+/// connectivity (and recall) degrades with every wave of deletions.
 #[test]
 fn recall_survives_heavy_deletions() {
     // A deliberately sparse graph (small M / ef) so that lost connectivity
     // actually shows up as lost recall instead of being masked by the very
-    // dense default configuration. Neighbor repair is opt-in since 0.10.0;
-    // this benchmark exercises exactly that feature, so enable it.
+    // dense default configuration.
     let mut bench = Bench::build_with(
         HnswConfig {
             dimension: 32,
@@ -337,7 +337,7 @@ fn recall_survives_heavy_deletions() {
             max_connections: 6,
             ef_construction: 40,
             ef_search: 40,
-            reconnect_on_delete: true,
+            graph_threshold: 0,
             ..Default::default()
         },
         2000,
@@ -358,7 +358,7 @@ fn recall_survives_heavy_deletions() {
     let (avg50, min50) = bench.measure(&bench.index);
     println!("after 50% deletions: avg recall@10 = {avg50:.4}, min = {min50:.4}");
     // Deleting half the corpus must not cost more than a few recall points;
-    // without the neighbor re-linking in `remove` the drop here exceeds 0.10.
+    // without new links the drop here exceeds 0.10.
     assert!(
         avg50 >= avg_before - 0.06,
         "average recall@10 dropped too much after 50% deletions: before {avg_before:.4}, after {avg50:.4}"
@@ -435,19 +435,27 @@ async fn recall_survives_persistence_round_trip() {
     let (avg_before, _) = bench.measure(&bench.index);
 
     let mut metadata = Vec::new();
-    let mut ids = Vec::new();
-    let mut nodes: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    bench
+    let mut objects = HashMap::new();
+    let outcome = bench
         .index
-        .flush(&mut metadata, &mut ids, 5_000, async |id, data| {
-            nodes.insert(id, data.to_vec());
-            Ok(true)
-        })
+        .flush_with(
+            5_000,
+            1,
+            async |data| {
+                metadata = data;
+                Ok(())
+            },
+            |object, data| {
+                objects.insert(object, data);
+                std::future::ready(Ok(()))
+            },
+        )
         .await
         .expect("flush failed");
+    assert!(outcome.saved);
 
-    let reloaded = HnswIndex::load_all(metadata.as_slice(), ids.as_slice(), async |id| {
-        Ok(nodes.get(&id).cloned())
+    let reloaded = HnswIndex::load_all(&metadata[..], 4, |object| {
+        std::future::ready(Ok(objects.get(&object).cloned()))
     })
     .await
     .expect("load_all failed");

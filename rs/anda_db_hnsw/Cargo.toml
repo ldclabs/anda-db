@@ -15,10 +15,8 @@ cbor2 = { workspace = true }
 croaring = { workspace = true }
 futures = { workspace = true, features = ["alloc"] }
 rand = { workspace = true, features = ["thread_rng"] }
-ordered-float = { workspace = true }
 half = { workspace = true }
 serde = { workspace = true }
-smallvec = { workspace = true, features = ["serde", "const_new"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }

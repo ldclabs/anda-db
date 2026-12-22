@@ -17,7 +17,14 @@ struct Memory {
 }
 
 #[tokio::test]
-async fn collection_vector_updates_and_large_finite_values_survive_reopen() {
+async fn collection_vector_updates_and_large_values_survive_reopen() {
+    // Exact search, and a graph from the first vector on.
+    for graph_threshold in [10_000, 0] {
+        updates_survive_reopen(graph_threshold).await;
+    }
+}
+
+async fn updates_survive_reopen(graph_threshold: usize) {
     let store = Arc::new(InMemory::new());
     let config = DBConfig {
         name: "hnsw_updates".into(),
@@ -44,6 +51,7 @@ async fn collection_vector_updates_and_large_finite_values_survive_reopen() {
                         max_connections: 2,
                         ef_construction: 16,
                         ef_search: 16,
+                        graph_threshold,
                         ..Default::default()
                     },
                 )
@@ -66,7 +74,7 @@ async fn collection_vector_updates_and_large_finite_values_survive_reopen() {
         );
     }
     let target = ids[3];
-    for x in [1.5, 1000.0, 1e20, 1.5] {
+    for x in [1.5, 1000.0, 1e18, 1.5] {
         collection
             .update(
                 target,
@@ -92,6 +100,12 @@ async fn collection_vector_updates_and_large_finite_values_survive_reopen() {
             .unwrap();
         assert_eq!(results[0]._id, target);
     }
+    // A vector whose distances would overflow is refused, and changes nothing.
+    let huge = Fv::Vector(vector_from_f32(vec![1e30, 0.0]));
+    let update = BTreeMap::from([("embedding".into(), huge)]);
+    assert!(collection.update(target, update).await.is_err());
+    let memory: Memory = collection.get_as(target).await.unwrap();
+    assert_eq!(memory.embedding, vector_from_f32(vec![1.5, 0.0]));
     db.close().await.unwrap();
     drop(collection);
     drop(db);

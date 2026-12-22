@@ -15,7 +15,6 @@ impl Collection {
                 meta.hnsw_indexes.keys().cloned().collect::<Vec<_>>(),
             )
         };
-        let cleanup = !self.is_read_only();
         let (mut btree_indexes, bm25_indexes, hnsw_indexes) = try_join_await!(
             try_join_all(btree_meta.iter().map(|(name, field)| {
                 BTree::bootstrap(name.clone(), field.r#type(), self.storage.clone())
@@ -26,7 +25,7 @@ impl Collection {
             try_join_all(
                 hnsw_names
                     .into_iter()
-                    .map(|name| Hnsw::bootstrap_with_cleanup(name, self.storage.clone(), cleanup))
+                    .map(|name| Hnsw::bootstrap(name, self.storage.clone()))
             ),
         )?;
         // Unique indexes first, so a conflicting write fails before any

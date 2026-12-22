@@ -1407,18 +1407,14 @@ async fn index_wrappers_public_api() -> Result<(), DBError> {
     let mut hnsw_hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&&hnsw, &mut hnsw_hasher);
     hnsw.insert(1, doc(0, "vector", 1).embedding, now)?;
-    assert!(!hnsw.search(&[0.1, 0.2, 0.3, 0.4], 1).is_empty());
+    assert_eq!(hnsw.dimension(), 4);
+    assert_eq!(hnsw.try_search(&[0.1, 0.2, 0.3, 0.4], 1)?.len(), 1);
     assert!(hnsw.try_search(&[0.1, 0.2], 1).is_err());
     assert!(hnsw.remove(1, now + 1));
     assert!(hnsw.has_pending_flush());
-    // The flush persists the tombstone and then purges the removed node's
-    // blob; the cleared tombstone set itself becomes a new pending metadata
-    // version that the next flush persists.
     assert!(hnsw.flush(now + 2).await?);
-    assert!(hnsw.has_pending_flush());
-    assert!(hnsw.flush(now + 3).await?);
     assert!(!hnsw.has_pending_flush());
-    assert!(!hnsw.flush(now + 4).await?);
+    assert!(!hnsw.flush(now + 3).await?);
     let hnsw_reloaded = Hnsw::bootstrap("embedding".into(), storage.clone()).await?;
     assert_eq!(hnsw_reloaded.metadata().name, "embedding");
     assert_eq!(hnsw_reloaded.stats().num_elements, 0);

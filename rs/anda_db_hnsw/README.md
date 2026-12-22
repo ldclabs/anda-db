@@ -4,9 +4,9 @@
 [![Docs.rs](https://docs.rs/anda_db_hnsw/badge.svg)](https://docs.rs/anda_db_hnsw)
 
 `anda_db_hnsw` is the approximate-nearest-neighbor vector index of
-[AndaDB](https://github.com/ldclabs/anda-db). It implements a persistable
-Hierarchical Navigable Small World (HNSW) graph for embedded AI-memory
-workloads, with `bf16` vector storage and incremental flushing.
+[AndaDB](https://github.com/ldclabs/anda-db). It scans small collections
+exactly and searches larger ones through a Hierarchical Navigable Small World
+(HNSW) graph, with `bf16` vector storage and incremental flushing.
 
 ## What this crate provides
 
@@ -15,15 +15,16 @@ workloads, with `bf16` vector storage and incremental flushing.
   set.
 - Distance metrics: `Euclidean` (the default), `Cosine`, `InnerProduct` and
   `Manhattan`, with vectorized distance kernels.
-- `HnswConfig`: `dimension`, `max_layers`, `max_connections` (M),
-  `ef_construction`, `ef_search`, `distance_metric`, `scale_factor`,
-  `select_neighbors_strategy` (`Heuristic` or `Simple`) and
-  `reconnect_on_delete`.
+- `HnswConfig`: `dimension`, `distance_metric`, `graph_threshold`,
+  `max_connections` (M), `ef_construction`, `ef_search`, `max_layers`,
+  `scale_factor` and `select_neighbors_strategy` (`Heuristic` or `Simple`).
+- Exact results up to `graph_threshold` vectors (10,000 by default). Above it,
+  insertions link the vectors into a graph step by step.
 - `bf16` vector storage for lower memory use; `f32` queries are not
   quantized.
-- Concurrent reads and writes suited to embedded services.
-- Incremental persistence of metadata, ids and dirty node objects, with a
-  `RecoveryReport` after loading.
+- Searches that run next to a writer.
+- Incremental persistence: vectors are stored in segments, and a flush writes
+  only the segments that changed.
 
 ## Getting started
 
@@ -63,18 +64,17 @@ This crate is normally used through `anda_db`, where an HNSW index backs a
 
 ## Limits and persistence
 
-- `HnswIndex::try_new` validates the configuration; `new` is the infallible
-  constructor.
+- `HnswIndex::try_new` validates the configuration.
 - `top_k` and the effective `ef_search` must not exceed 4,096; a larger
   request is an error rather than silent truncation. `SearchOptions` can
   override `ef_search` per query, which is raised to at least `top_k`.
-- Persistence calls must be serialized by the caller. Prefer
-  `flush_with_options` for explicit completion status and bounded parallel
-  I/O, then purge committed deletions.
-- Fixed-key node, id and metadata objects support recovery of partial
-  progress when the backend provides conditional writes; they are not
-  multi-object transactions. The technical reference explains generation
-  markers, numeric limits and legacy-format loading.
+- Vectors and queries need finite components and an L2 norm below about
+  9.2e18.
+- `flush_with` writes objects under new names and commits them with a single
+  write of the metadata; `load_all` reads the last commit. The caller must not
+  write to the index during a flush.
+- Indexes of older releases are converted when they are loaded. Older releases
+  cannot read the result.
 
 ## Validation and performance
 

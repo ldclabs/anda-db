@@ -3,8 +3,8 @@
 [中文版](anda_db_hnsw.zh.md)
 
 `anda_db_hnsw` is the embeddable vector index used by AndaDB. It stores vectors
-as bf16, computes distances in floating point, and supports incremental
-persistence through caller-supplied callbacks.
+as bf16, scans small collections exactly, searches larger ones through an HNSW
+graph, and persists itself through callbacks of the caller.
 
 ## Usage
 
@@ -26,49 +26,38 @@ let hits = index.search_f32_with_options(
 # Ok::<(), anda_db_hnsw::HnswError>(())
 ```
 
-Prefer `try_new`: it rejects invalid configuration. The compatibility
-constructor `new` normalizes invalid values into the supported range.
-`try_new_seeded(name, config, seed)` provides reproducible layer assignment
-for tests and benchmarks with the same dependency versions and insertion order.
-The seed is runtime state, not part of the persisted configuration.
+`try_new_seeded(name, config, seed)` assigns layers reproducibly, for tests and
+benchmarks with the same insertion order and dependency versions. The seed is
+not persisted.
 
 ## Configuration and queries
 
 | Parameter | Default | Accepted range / meaning |
 | --- | --- | --- |
 | dimension | 512 | 1–16,384 |
-| max_layers | 16 | 1–64; layer indices start at zero |
-| max_connections | 32 | 2–128; layer zero targets 2×M |
-| ef_construction | 200 | 1–4,096 |
-| ef_search | 50 | 1–4,096; actual beam is max(ef, top_k) |
-| scale_factor | None / 1.0 | Finite and positive |
 | distance_metric | Euclidean | Euclidean, Cosine, InnerProduct, Manhattan |
+| graph_threshold | 10,000 | Up to this many vectors, every search is an exact scan; 0 always uses the graph |
+| max_connections | 32 | 2–128 links per node and layer (M); layer zero has 2×M |
+| ef_construction | 200 | 1–4,096 |
+| ef_search | 50 | 1–4,096; the actual beam is max(ef, top_k) |
+| max_layers | 16 | 1–64 |
+| scale_factor | None / 1.0 | Finite and positive |
 | select_neighbors_strategy | Heuristic | Simple or Heuristic |
-| reconnect_on_delete | false | Whether deletion attempts local reconnection |
 
-Per-layer out-degree is bounded by `capacity + capacity/5`, where capacity is
-2×M at layer zero and M above it. The allowance amortizes pruning.
+Invalid values are errors. A node may exceed its number of links by a fifth, so
+that not every new link needs a selection.
 
-Both query APIs treat `top_k == 0` as an unconditional no-op, without input
-validation or a search-counter increment. Positive requests validate dimension
-and finite input values. Requests above 4,096 return an error instead of
-silently returning fewer results because of a hidden beam cap. An approximate
-search can still return fewer than k results on a small or disconnected graph.
+`search_f32` does not quantize the query; `search` takes a bf16 query. Hits are
+sorted by distance, then by document id. A search returns nothing for
+`top_k == 0` and an error for more than 4,096, for a wrong dimension, and for a
+vector that is out of range. A search through the graph is approximate, so it
+can miss a neighbor.
 
-`search_f32` keeps the query in f32, avoiding query quantization.
-`search` promotes a bf16 query once. Results are sorted by ascending distance, with document ID breaking ties among the hits.
+`search_f32_in_ids` scores a set of ids chosen by the caller, such as the result
+of a metadata filter. It is exact, skips unknown ids, and does not count as a
+search in the statistics.
 
-`search_f32_with_options` changes ef for one query. The default methods reuse
-thread-local scratch storage with a safe fallback for reentrant calls.
-`search_f32_with_workspace` accepts an exclusively borrowed `SearchWorkspace`
-for applications that want to own those allocations.
-
-`search_f32_in_ids` exactly scores a caller-bounded id set, such as the
-result of a metadata prefilter, without walking the graph. It applies the
-same query checks and distances as graph search, skips missing ids, sorts by
-distance then id, and does not increment the search counter.
-
-## Distance semantics and numeric bounds
+## Distances
 
 | Metric | Distance |
 | --- | --- |
@@ -77,284 +66,142 @@ distance then id, and does not increment the search counter.
 | InnerProduct | −dot(a, b) |
 | Manhattan | sum(abs(a − b)) |
 
-Smaller distances are better, including negative inner-product distances.
-Cosine returns 1 when either norm is below f32::EPSILON.
+Smaller is better for all of them. Cosine is 1 when either norm is below
+`f32::EPSILON`.
 
-Public `DistanceMetric::compute`, `compute_f32` and `compute_mixed` reject
-dimension mismatches and non-finite inputs. Kernels keep the ordinary f32 fast
-path, with wider arithmetic for overflow and Euclidean square underflow.
-A result outside the finite f32 range is an error.
+Vectors and queries need finite components and an L2 norm of at most about
+9.2e18. This single check, made when a vector enters the index or a query
+arrives, keeps every distance between two of them finite, so the kernels need no
+checks of their own. Embeddings are nowhere near this limit.
+`DistanceMetric::compute`, `compute_f32` and `compute_mixed` apply the same
+check.
 
-The index also checks a conservative **stored-vector** magnitude bound before
-mutation so that every pair of accepted nodes has a finite bf16 edge distance.
-Let B = bf16::MAX expressed as f64:
+All metrics share one kernel, generic over the element types and over a vector
+register: NEON on AArch64, AVX2 with FMA on x86-64 when the CPU has it, and
+`[f32; 4]` elsewhere.
 
-| Metric | Stored-vector bound |
-| --- | --- |
-| Euclidean | L2 norm ≤ B / 4 |
-| Manhattan | L1 norm ≤ B / 4 |
-| InnerProduct | L2 norm ≤ sqrt(B / 4) |
-| Cosine | Any finite bf16 elements |
+## Exact scan and graph
 
-These ranges are far larger than typical embeddings. A finite f32 input that
-overflows during bf16 conversion is rejected too. Query distance overflow
-returns an error rather than inserting NaN/Inf into ranking heaps.
-Rejected vector input leaves the graph and public operation counters unchanged.
+A vector is either linked into the graph or waits in a list of unlinked
+vectors. A search scans the unlinked vectors and walks the graph, so it always
+sees every vector.
 
-Cosine query norms are prepared once; immutable node norms are cached and
-reused during neighbor selection, pruning and deletion repair as well as search.
-The API still returns Euclidean distance, not squared L2.
+- Up to `graph_threshold` vectors there is no graph. Inserting costs under a
+  microsecond, and a scan of 10,000 vectors with 384 dimensions about 0.3 ms on
+  an Apple M1 Pro. Results are exact.
+- Above the threshold, each insertion links two of the waiting vectors. The
+  graph therefore takes over gradually, without a pause to build it, and no
+  vector waits once it has caught up.
+- When half of the threshold or fewer vectors are left, the graph is dropped.
 
-## Graph storage and mutation
+Removing a linked vector only marks it as dead. Searches still walk through it
+and leave it out of their results. When dead nodes exceed a sixteenth of the
+linked ones, one pass cuts all links to them, and gives nodes that are left
+with less than half of their links new ones among the neighbors of their dead
+neighbors. Recall survives long sequences of updates and removals; the tests in
+`tests/recall.rs` state the bounds.
 
-The public `HnswNode` type and its existing serde fields remain available:
+The heuristic selection uses identical vectors last, so many copies of one
+vector do not push a different one out of the graph.
 
-```rust
-# use anda_db_hnsw::half::bf16;
-pub struct HnswNode {
-    pub id: u64,
-    pub layer: u8,
-    pub vector: Vec<bf16>,
-    pub neighbors: Vec<smallvec::SmallVec<[(u64, bf16); 64]>>,
-    pub version: u64,
-}
-```
+## Memory
 
-The hot runtime representation is separate: an immutable node is held by Arc,
-its bf16 vector is shared by Arc, and each adjacency layer stores sorted,
-deduplicated u32 slots. On export and flush, slots resolve to document IDs
-and bf16 distances in document ID order. Updating edges copies only adjacency. Exact reverse references are
-maintained per target and layer, including asymmetric edges created by pruning.
-
-Heuristic selection defers identical candidate vectors to the final backfill,
-leaving room for distinct directions before filling the remaining slots. Pruning
-and deletion repair score candidates in f32 rather than comparing rounded bf16
-edge weights with full-precision pair distances. This prevents a repeated-vector
-cluster from pruning every incoming edge of a newly inserted distinct vector.
-It does not guarantee global connectivity for arbitrary data or deletion orders.
-
-Serialized writers reuse bounded construction scratch for searches, candidate
-selection and pair-distance caches. Ordinary modern snapshots load without
-building the legacy distance-repair lookup table or allocating a deduplication
-set for each adjacency layer.
-
-`get_node_with` materializes the public owned representation for compatibility;
-it is intended for inspection/export, not the search hot path. Individual
-`HnswNode::version` counters describe mutations of one node instance, not a
-globally unique incarnation of a reusable ID. Use the index's persistence APIs
-for generation-safe acknowledgement.
-
-Deletion removes **all** incoming references before the ID can be reused.
-A non-entry deletion retains the maximum layer because the surviving entry
-already proves that layer exists. Only entry deletion scans for a replacement.
-
-With `reconnect_on_delete=false`, deletions only remove edges; deletion-heavy
-workloads can lose recall and connectivity. With true, affected incoming
-neighbors also consider the deleted node's peers as reconnection candidates.
-This improves resilience, but it is not a proof of connectivity for every
-dataset/deletion order and costs additional distance work under the writer gate.
+Vectors live in segments: arrays for a power of two of vectors, 256 KiB at most
+and up to 1,024 vectors. The links of layer zero are arrays of `u32` positions
+in the same segments, allocated once the graph is used. A vector takes
+2 bytes per dimension plus about 60 bytes, and with the default M another
+320 bytes in the graph.
 
 ## Concurrency
 
-Insert and remove take the structural mutex. A search holds the graph read
-lock during traversal and reads the entry point under that lock.
-`get_vector_with` retains the vector and releases the graph lock before
-calling user code.
+Writers take turns. A writer plans the links of a new vector while searches
+continue, and holds the lock that excludes them only to store the result.
+Searches run in parallel.
 
-**All persistence and purge calls must be serialized by the caller.**
-Structural mutations may overlap with a flush; later changes stay pending.
-AndaDB's Collection already holds its exclusive operation gate across flush,
-which also excludes collection mutations.
+A flush must not run next to a write or another flush; `flush_with` then fails
+without committing, and the changes stay pending. A `Collection` of AndaDB
+already guarantees that.
 
-Snapshots capture immutable nodes and their neighbors under the gate.
-Encoding and I/O callbacks run after the gate is released. A successful flush clears a node's dirty mark only if its
-current Arc identity still matches the snapshot. Remove/reinsert cannot cause an
-ABA acknowledgement even when the public node counter restarts.
-
-## Persistence APIs
-
-Prefer `flush_with_options` for owned buffers and explicit status:
+## Persistence
 
 ```rust
-use anda_db_hnsw::{BoxError, FlushOptions, FlushOutcome, HnswIndex};
+use anda_db_hnsw::{BoxError, HnswIndex, HnswObject};
 
 # async fn example(index: &HnswIndex) -> Result<(), BoxError> {
-let outcome = index.flush_with_options(
-    1234,
-    FlushOptions {
-        node_concurrency: 8,
-        max_in_flight_bytes: 16 * 1024 * 1024,
-    },
-    |id, bytes| async move {
-        // Atomically persist this node object and confirm durability.
-        # let _ = (id, bytes);
-        Ok(true)
-    },
-    |bytes| async move {
-        // Atomically persist the IDs object.
-        # let _ = bytes;
+let outcome = index.flush_with(
+    1234, // now, in milliseconds
+    HnswIndex::DEFAULT_CONCURRENCY,
+    async |metadata| {
+        // Replace the metadata atomically. This commits the flush.
+        # let _ = metadata;
         Ok(())
     },
-    |bytes| async move {
-        // Persist metadata last; use the backend's conditional-write token.
-        # let _ = bytes;
+    async |object, data| {
+        // Store one object under a name made of all fields of `object`.
+        # let _ = (object, data);
         Ok(())
     },
 ).await?;
-
-match outcome {
-    FlushOutcome::Committed => { /* a complete pass was acknowledged */ }
-    FlushOutcome::NoChanges => { /* no callbacks ran */ }
-    FlushOutcome::Stopped => { /* no commit; changes remain pending */ }
+for object in outcome.obsolete {
+    // Nothing refers to this object any more: delete it.
+    # let _: HnswObject = object;
 }
 # Ok(()) }
 ```
 
-The placeholders above illustrate callback contracts; the complete
-[filesystem demo](../rs/anda_db_hnsw/examples/hnsw_demo.rs) uses
-`anda_object_store::MetaStore` over `object_store::LocalFileSystem` for
-generation-backed CAS and staged cross-platform replacement, and requests
-fsync durability where the platform supports it.
+The metadata lists the objects that make up the index. An object is named by
+its position and the generation that wrote it, and is never changed after a
+commit:
 
-Upload concurrency is 1–64. The aggregate node callback buffers in flight and
-each later IDs/metadata callback buffer stay within the configured byte budget.
-A single payload larger than the budget is an error. All node, IDs and metadata
-payload sizes are checked before invoking any write callback. IDs and metadata
-are encoded during this preflight and retained until their callbacks; the byte
-budget bounds callback payloads, not the entire snapshot and staging memory.
-Preflight uses a size bound for each node and measures it exactly if the bound
-exceeds the budget. Flush expands adjacency for one node at a time. IDs are written only after all node
-callbacks succeed; metadata is written last. A node callback returning false stops without
-committing. On an error or stop, every node callback already started by the
-flush is awaited before the method returns. Cancellation can still leave an
-individual backend write durable, so dirty evidence is retained for recovery.
-
-Compatibility `flush_with` returns true only for a committed pass and false
-for no changes; an early stop is now an error. `flush_outcome` gives the same
-explicit status for borrowed-buffer node callbacks and synchronous writers.
-`flush` is its bool compatibility adapter.
-
-Writer adapters check both write_all and Write::flush before acknowledging the
-pass. Write::flush is **not** a file fsync or remote durability guarantee.
-For those guarantees use callbacks. Never truncate existing metadata/IDs files
-before calling an API that may return NoChanges.
-
-Granular interfaces remain available:
-
-| API | Contract |
+| Object | Content |
 | --- | --- |
-| metadata_bytes | Pure serialization; advances no watermark |
-| store_metadata | Checks the writer flush, acknowledges metadata only |
-| store_metadata_with | Acknowledges metadata after callback success |
-| store_ids | Writes the IDs image and checks the writer flush |
-| store_dirty_nodes | Acknowledges each unchanged node after callback success |
+| `Vectors { segment, generation }` | Ids and vectors of one segment |
+| `Links { part, generation }` | Links of up to 16,384 positions |
+| `LegacyIds`, `LegacyNode { id }` | Objects of releases before 0.15, only read |
 
-Granular metadata writes do not acknowledge a complete generation or authorize
-purging. Writing to an in-memory Vec does not confirm an external backend write;
-use metadata_bytes to serialize or store_metadata_with to confirm the backend.
+A flush writes the segments that changed, then the metadata. New vectors share a
+segment, while each changed or removed old vector can rewrite one of its own, of
+256 KiB at most plus the ids. An interrupted
+flush leaves the previous commit as it was, and at most some objects that
+nothing refers to. The same index can repeat a failed flush.
+`outcome.saved` tells whether there was anything to write.
 
-## Tombstones and purge
+Links can be computed from the vectors, so they are not written every time: a
+flush stores all of them once more than a sixteenth of the linked nodes, and at
+least 256, have changed. After loading, vectors that are newer than the stored
+links count as unlinked: they are scanned, and linked by later insertions. No
+search is worse for it, and loading never builds a graph.
 
-The normal sequence is:
+`HnswIndex::load_all(metadata, concurrency, f)` reads the objects through `f`.
+Missing or invalid vectors are an error. Missing or invalid links only cause a
+warning, and are computed again over time.
 
-1. Complete a flush containing the deletion.
-2. Call `purge_removed_nodes` to delete eligible node blobs.
-3. Flush again, or on the next periodic pass, to save the reduced tombstone set.
+The caller must be the only writer. Replacing the metadata conditionally, as
+AndaDB does, turns a second writer into an error. The
+[demo](../rs/anda_db_hnsw/examples/hnsw_demo.rs) shows this with
+`object_store`.
 
-A tombstone becomes eligible only when its exact removal instance was included
-in a **complete** acknowledged snapshot, or loaded from committed metadata.
-A removal occurring during flush belongs to a later pass. Reinserted IDs and
-newer removal instances are checked around the callback and cannot accidentally
-consume an older acknowledgement.
+### Indexes of older releases
 
-Purge callbacks return true to acknowledge, false to stop, or an error. Treat
-“blob not found” as success: a crash after physical deletion but before the next
-metadata flush can replay the deletion. Cancellation preserves unacknowledged
-tombstones. `has_pending_flush` includes nodes, metadata/IDs and tombstones.
+Releases before 0.15 stored one object per vector and a separate set of ids.
+Such an index is converted while it is loaded: the vectors are read, and the old
+links are ignored. Above `graph_threshold`, searches scan all vectors at first,
+and later insertions build the graph. The first flush replaces all old objects and reports them as
+obsolete. Older releases cannot read the result.
 
-## Wire compatibility and recovery
+Vectors beyond the range above are skipped with a warning, and so are ids
+without an object, which older releases tolerated.
 
-The existing metadata fields and public node fields remain readable.
-New node objects add an optional `g` field containing the pass generation.
-A node's `vec` field is a CBOR byte string of little-endian bf16 values. Older
-releases wrote an array of bit patterns instead: such nodes load as they are
-and change form when they are next written, but those releases reject the byte
-string. JSON and other human-readable formats keep the array.
-The IDs object remains exactly one CBOR byte string containing the Portable
-Roaring treemap, so older AndaDB readers and strict single-item CBOR validators
-read the same framing for it.
-
-Each backend must atomically replace individual objects. Fixed-key node and
-metadata replacements must also use backend conditional writes (CAS), or node
-objects must use immutable generation-specific paths. This prevents an old
-request whose result arrives late from replacing a newer committed object. The
-sequence nodes → IDs → metadata is **recoverable partial progress**, not a
-multi-object transaction or a promise to reopen the previous snapshot.
-The AndaDB adapter retains one backend `ObjectVersion` token per live node (and
-per unpurged tombstone); purging a blob removes its token.
-
-Bootstrap proceeds transactionally in memory:
-
-1. Validate metadata/config and stage IDs without changing a live graph.
-2. Fetch/validate node objects with bounded concurrency, up to 32 in flight.
-3. Remove missing references, duplicate edges, self-loops and invalid layer
-   edges; repair the entry point and maximum layer. Reject non-finite numeric
-   data, invalid node IDs/layer shapes and excessive degree. Persisted finite
-   vectors that predate current insertion bounds remain loadable after later
-   repair passes and saves.
-4. Recompute legacy cached distances once during migration. Drop a legacy edge
-   whose distance cannot be represented by the persisted `bf16` edge format.
-5. If a node pass marker is newer than committed metadata, rebuild from vectors
-   referenced by the loaded IDs. When a historical vector exceeds current
-   insertion bounds, normalize topology and cached distances in place instead.
-   If pruning still isolates nodes, reserve one bounded ring edge per node in a
-   rebuilt graph. Coherent modern and legacy images retain their original graph,
-   even if approximate pruning or cheap deletion left it disconnected.
-6. Publish the replacement only after success; mark repairs dirty.
-
-The loaded IDs object defines which vectors recovery retains. A failed pass can
-therefore recover earlier or later progress depending on whether IDs were
-replaced. Operation counters originate from the saved metadata; they are not
-an audit log of writes that occurred after it. AndaDB's Collection additionally
-replays document mutation intents to recover authoritative document state.
-
-`recovery_report` exposes missing-node count, repair count and whether rebuilding
-was required. A loader returning None explicitly permits dropping a missing blob;
-return an error instead if missing data must abort your application's open.
-Failure or cancellation during node loading leaves the previous runtime graph
-intact and the staged IDs available for retry.
-
-Invalid persisted configuration is rejected, rather than silently changing a
-dimension or graph limit. Persisted repair results are saved by the next flush.
-
-## Testing, sizing and benchmarks
+## Testing and benchmarks
 
 ```sh
-cargo test -p anda_db_hnsw --all-targets
-cargo clippy -p anda_db_hnsw --all-targets -- -D warnings
+cargo test -p anda_db_hnsw
 cargo run -p anda_db_hnsw --example hnsw_demo
 ```
 
-The regression suite covers numeric overflow, ID reuse, buffered-writer failure,
-stop/cancellation contracts, tombstone generations, mixed-image recovery,
-transactional load retries, query bounds and bounded parallel uploads.
-Recall tests use deterministic data and graph seeds, cover all four metrics
-on uniform and signed clustered data, and count negative-distance boundary ties
-with an absolute-value tolerance. Duplicate-vector regressions also check a
-distinct insert's incoming edges and self-query before and after persistence.
+The unit tests compare random sequences of writes, flushes, failures and
+restarts with a plain map, and check the graph after each step. `tests/recall.rs`
+asserts recall floors for all metrics.
 
-Memory estimates must include alignment, capacities, Arc/hash-table overhead,
-reverse references and temporary snapshots. On the measured 64-bit build,
-(u64,bf16) occupies 16 bytes, not 10. A bf16 vector's elements take 2×dimension
-bytes, but this does not describe the whole index footprint.
-
-See the [benchmark guide](../rs/anda_db_hnsw/benches/README.md) for the configurable
-data matrix, allocation/latency/recall measurements and release-profile controls.
-
-The [September 2026 comparison](../rs/anda_db_hnsw/benches/README.md#september-23-2026-comparison)
-records three-trial medians for 1,000-vector workloads: construction time fell
-6–36%, load allocations fell about 29%, and 768-dimensional cosine deletion
-with reconnection became about 42% faster. Euclidean queries took 5–8% longer;
-recall stayed equal or improved. Reused scratch increased retained heap; the
-benchmark guide records that tradeoff too. See the raw measurements and environment
-before applying these synthetic results to application sizing.
+See the [benchmark guide](../rs/anda_db_hnsw/benches/README.md) for parameters
+and recorded results.

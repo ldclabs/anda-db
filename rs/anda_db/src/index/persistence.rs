@@ -1,5 +1,5 @@
-//! Shared conditional metadata publication, bucket loading and best-effort
-//! object retirement. HNSW keeps its distinct node/ids/tombstone protocol.
+//! Conditional metadata publication, object loading and best-effort object
+//! retirement, shared by the indexes.
 use futures::StreamExt;
 use parking_lot::RwLock;
 

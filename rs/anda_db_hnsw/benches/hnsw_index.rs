@@ -1,11 +1,11 @@
 //! Opt-in repeatable benchmark, CSV output. See benches/README.md.
 mod support;
 use anda_db_hnsw::{
-    BoxError, DistanceMetric, FlushOptions, HnswConfig, HnswIndex, SelectNeighborsStrategy,
+    BoxError, DistanceMetric, HnswConfig, HnswIndex, HnswObject, SelectNeighborsStrategy,
     half::bf16,
 };
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     env,
     hint::black_box,
     sync::Mutex,
@@ -38,7 +38,7 @@ struct Options {
     ef: usize,
     ef_build: usize,
     layers: u8,
-    reconnect: bool,
+    threshold: usize,
     distribution: String,
     data: Option<String>,
     upload: usize,
@@ -82,7 +82,7 @@ impl Options {
             ef_build: number("--ef-construction", "200")?,
             layers: u8::try_from(number("--layers", "16")?)
                 .map_err(|_| "layer count exceeds u8")?,
-            reconnect: value("--reconnect", "false") == "true",
+            threshold: number("--graph-threshold", "0")?,
             distribution: value("--distribution", "uniform"),
             data: args
                 .windows(2)
@@ -101,7 +101,7 @@ impl Options {
             ef_construction: self.ef_build,
             ef_search: self.ef,
             max_layers: self.layers,
-            reconnect_on_delete: self.reconnect,
+            graph_threshold: self.threshold,
             ..Default::default()
         }
     }
@@ -303,35 +303,49 @@ fn query_phase(
 #[derive(Default)]
 struct Disk {
     metadata: Mutex<Vec<u8>>,
-    ids: Mutex<Vec<u8>>,
-    nodes: Mutex<BTreeMap<u64, Vec<u8>>>,
+    objects: Mutex<HashMap<HnswObject, Vec<u8>>>,
 }
-async fn flush(index: &HnswIndex, disk: &Disk, options: &Options) {
-    index
-        .flush_with_options(
+impl Disk {
+    fn bytes(&self) -> usize {
+        let objects = self.objects.lock().unwrap();
+        self.metadata.lock().unwrap().len() + objects.values().map(Vec::len).sum::<usize>()
+    }
+}
+async fn latency(options: &Options) {
+    if options.io_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(options.io_ms)).await;
+    }
+}
+/// Returns the number and the size of the objects written.
+async fn flush(index: &HnswIndex, disk: &Disk, options: &Options) -> (usize, usize) {
+    let written = Mutex::new((0, 0));
+    let count = |data: &[u8]| {
+        let mut written = written.lock().unwrap();
+        *written = (written.0 + 1, written.1 + data.len());
+    };
+    let outcome = index
+        .flush_with(
             1,
-            FlushOptions {
-                node_concurrency: options.upload,
-                ..Default::default()
-            },
-            |id, bytes| async move {
-                if options.io_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(options.io_ms)).await;
-                }
-                disk.nodes.lock().unwrap().insert(id, bytes);
-                Ok(true)
-            },
-            |bytes| async {
-                *disk.ids.lock().unwrap() = bytes;
+            options.upload,
+            async |data| {
+                latency(options).await;
+                count(&data);
+                *disk.metadata.lock().unwrap() = data;
                 Ok(())
             },
-            |bytes| async {
-                *disk.metadata.lock().unwrap() = bytes;
+            async |object, data| {
+                latency(options).await;
+                count(&data);
+                disk.objects.lock().unwrap().insert(object, data);
                 Ok(())
             },
         )
         .await
         .unwrap();
+    for object in outcome.obsolete {
+        disk.objects.lock().unwrap().remove(&object);
+    }
+    written.into_inner().unwrap()
 }
 async fn run(mut options: Options) -> Result<(), BoxError> {
     let mut data = corpus(&mut options)?;
@@ -354,7 +368,7 @@ async fn run(mut options: Options) -> Result<(), BoxError> {
         .collect();
     let index = create_index(options.config(), options.seed);
     eprintln!(
-        "n={} dim={} metric={:?} M={} ef={} efConstruction={} layers={} seed={} distribution={} strategy={:?} reconnect={} upload={} io_ms={}",
+        "n={} dim={} metric={:?} M={} ef={} efConstruction={} layers={} seed={} distribution={} strategy={:?} graph_threshold={} upload={} io_ms={}",
         options.n,
         options.dim,
         options.metric,
@@ -365,7 +379,7 @@ async fn run(mut options: Options) -> Result<(), BoxError> {
         options.seed,
         options.distribution,
         options.strategy,
-        options.reconnect,
+        options.threshold,
         options.upload,
         options.io_ms
     );
@@ -392,15 +406,7 @@ async fn run(mut options: Options) -> Result<(), BoxError> {
     let start = Instant::now();
     flush(&index, &disk, &options).await;
     let elapsed = start.elapsed();
-    let bytes = disk
-        .nodes
-        .lock()
-        .unwrap()
-        .values()
-        .map(Vec::len)
-        .sum::<usize>()
-        + disk.ids.lock().unwrap().len()
-        + disk.metadata.lock().unwrap().len();
+    let bytes = disk.bytes();
     report(
         "flush",
         index.len(),
@@ -411,14 +417,11 @@ async fn run(mut options: Options) -> Result<(), BoxError> {
         f64::NAN,
     );
     let metadata = disk.metadata.lock().unwrap().clone();
-    let ids = disk.ids.lock().unwrap().clone();
     let allocation = Snapshot::start();
     let start = Instant::now();
-    let loaded = HnswIndex::load_all(metadata.as_slice(), ids.as_slice(), async |id| {
-        if options.io_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(options.io_ms)).await;
-        }
-        Ok(disk.nodes.lock().unwrap().get(&id).cloned())
+    let loaded = HnswIndex::load_all(&metadata[..], options.upload, async |object| {
+        latency(&options).await;
+        Ok(disk.objects.lock().unwrap().get(&object).cloned())
     })
     .await?;
     let elapsed = start.elapsed();
@@ -440,6 +443,33 @@ async fn run(mut options: Options) -> Result<(), BoxError> {
         &options,
     );
     drop(loaded);
+
+    // What a flush costs after few changes.
+    let extra = data.len() as u64;
+    for count in [1, 10, 100] {
+        for i in 0..count {
+            index.insert_f32(extra + i, data[i as usize % data.len()].clone(), 1)?;
+        }
+        let allocation = Snapshot::start();
+        let start = Instant::now();
+        let (objects, bytes) = flush(&index, &disk, &options).await;
+        let elapsed = start.elapsed();
+        eprintln!("flush after {count} inserts: {objects} objects, {bytes} bytes");
+        let name = format!("flush_after_{count}");
+        report(
+            &name,
+            objects,
+            elapsed,
+            vec![elapsed],
+            allocation,
+            bytes,
+            f64::NAN,
+        );
+        for i in 0..count {
+            assert!(index.remove(extra + i, 1));
+        }
+        flush(&index, &disk, &options).await;
+    }
     drop(disk);
 
     let victims: Vec<_> = (1..data.len()).filter(|i| i % 5 == 0).collect();

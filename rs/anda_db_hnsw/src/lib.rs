@@ -1,29 +1,22 @@
 //! # Anda-DB HNSW Vector Search Library
 //!
-//! A high-performance implementation of Hierarchical Navigable Small World (HNSW) algorithm
-//! for approximate nearest neighbor search in high-dimensional spaces.
+//! A vector index that scans small collections exactly and searches larger ones
+//! through a Hierarchical Navigable Small World (HNSW) graph.
 //!
-//! HNSW is a graph-based indexing algorithm that creates a multi-layered structure
-//! to enable fast and accurate nearest neighbor search in high-dimensional spaces.
+//! - Euclidean, Cosine, Inner Product and Manhattan distances;
+//! - vectors stored as bf16 (brain floating point), queries in `f32`;
+//! - searches that run next to a writer;
+//! - incremental persistence through callbacks, committed by a single write.
 //!
-//! ## Features
-//!
-//! - Fast approximate nearest neighbor search;
-//! - Multiple distance metrics (Euclidean, Cosine, Inner Product, Manhattan);
-//! - Configurable index parameters;
-//! - Thread-safe implementation with concurrent read/write operations;
-//! - Serialization and deserialization support;
-//! - Support for bf16 (brain floating point) vector storage for memory efficiency.
-//!
+//! [`HnswIndex`] is the entry point.
 
 mod config;
 mod distance;
 mod error;
 mod hnsw;
-mod node;
 
 pub use config::*;
 pub use distance::*;
 pub use error::*;
+pub use half;
 pub use hnsw::*;
-pub use node::{HnswNode, serialize_node};

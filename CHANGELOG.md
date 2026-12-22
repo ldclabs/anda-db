@@ -4,15 +4,15 @@ All notable changes to this workspace are documented in this file.
 
 ## [Unreleased]
 
-**Storage-format change** for BM25 indexes, for documents with a `Vector` field
-and for HNSW index nodes: this release reads everything older releases wrote,
-but older releases cannot read what this one writes. They fail to open a
-collection with a BM25 index, or with an HNSW index over such vectors; without
-one, `get` fails and `search` skips the documents. There is no way back after
-the first flush.
+**Storage-format change** for BM25 and HNSW indexes and for documents with a
+`Vector` field: this release reads everything older releases wrote, but older
+releases cannot read what this one writes. They fail to open a collection with
+a BM25 or HNSW index; without one, `get` fails and `search` skips documents
+with a `Vector` field. There is no way back after the first flush.
 Release it as a new minor version with its own format fixture. `anda_db` calls
-`DocumentOwned::from_stored` and the new `BM25Index::load_all`, so it must
-require the `anda_db_schema` and `anda_db_tfs` releases that add them.
+`DocumentOwned::from_stored` and the new `load_all` of the BM25 and HNSW
+indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
+`anda_db_hnsw` releases that add them.
 
 - `anda_db_tfs`: a bucket now holds the complete index of *some documents*
   instead of the complete postings of some tokens. Adding, updating or removing
@@ -71,12 +71,49 @@ require the `anda_db_schema` and `anda_db_tfs` releases that add them.
   output and vectors nested in maps or arrays are unchanged.
   A 1536-dimension document takes 3082 bytes instead of 4618, or 2470 instead
   of 2934 after the default compression.
-- `anda_db_hnsw`: the vector of a persisted node is stored the same way. Older
-  nodes load as they are and change form when they are next written. For 1,000
-  nodes of 1536 dimensions, loading measured 4.2 ms instead of 8.9 ms at
-  `opt-level = 3` and 6.9 ms instead of 28 ms at `"z"`; flushing took 7.5 ms
-  instead of 11.6 ms and 13 ms instead of 42 ms. A node takes 3342 bytes instead
-  of 4878, or 2716 instead of 3116 after the default compression.
+- `anda_db_hnsw`: rewritten, with a new storage format. Vectors are kept and
+  stored in segments of up to 1,024 instead of one object each, so a flush
+  writes the segments that changed instead of every node whose links did. The
+  links are stored apart, and only once a sixteenth of them changed. Existing
+  indexes are converted when they are opened, and replaced by the first flush.
+  Measured with 384 dimensions and cosine distance on a busy Apple M1 Pro, as
+  old to new, at `opt-level = 3`:
+  - insert one of 10,000 vectors: 898 to 0.4 µs; 840 to 514 µs into a graph of
+    12,000
+  - search for 10 of 10,000 vectors: 342 to 309 µs, recall 0.993 to 1; 338 to
+    227 µs in a graph of 12,000, recall 0.990 to 0.991
+  - objects written after inserting 1, 10 and 100 vectors into 5,000: 65, 627
+    and 3,692, now 1 each time, of up to 200 KB
+  - flush of a database of 1,500 documents on a disk with fsync, after adding 1
+    and 10: 1.4 and 10.8 s, now 0.1 s both times; without a vector index it
+    takes 0.06 s
+  - reopen a database of 3,000 documents: 183 to 9 ms
+  - remove 1,000 of 5,000 vectors: 44 to 0.3 ms; 65 to 5 ms from a graph
+- `anda_db_hnsw`: up to `HnswConfig::graph_threshold` vectors (10,000 by
+  default), a search compares the query with every vector, and its results are
+  exact. Above it, each insertion links two waiting vectors into the graph, so
+  there is no pause to build it. Set it to 0 to always use the graph.
+- `anda_db_hnsw`: removing a vector marks it, and one pass over the graph takes
+  out all marked ones when they exceed a sixteenth of it. Nodes that lose more
+  than half of their links always get new ones, which replaces the option
+  `reconnect_on_delete`. Stored configurations with that field stay readable.
+- `anda_db_hnsw`: vectors and queries need an L2 norm of at most 9.2e18, for
+  every metric. `Cosine` had no such limit, and the others had a limit for
+  stored vectors but not for queries. Stored vectors beyond it are skipped with
+  a warning when an old index is converted.
+- `anda_db_hnsw`: all metrics share one distance kernel for NEON, AVX2 and
+  plain Rust, instead of 18 functions.
+- `anda_db_hnsw`: a smaller API.
+  - `HnswIndex::load_all(metadata, concurrency, f)` and
+    `flush_with(now_ms, concurrency, metadata_f, f)` read and write
+    `HnswObject`s, like the BM25 index. `flush_with` returns the replaced
+    objects for the caller to delete, and must not run next to a write.
+  - Removed: the other ways to flush and load, `purge_removed_nodes`,
+    `RecoveryReport`, `HnswNode`, `get_node_with`, `LayerGen`,
+    `SearchWorkspace`, `HnswIndex::new` (use `try_new`) and
+    `HnswError::NotFound`. `get_vector` replaces `get_vector_with`.
+- `anda_db`: `Hnsw::search` and `HnswIndexView::search`, which returned nothing
+  on an error, are gone; use `try_search`.
 - `anda_db`, `anda_db_schema`: collection reads decode a field declared as
   `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
   a value per component first. With the packed form, decoding and validating

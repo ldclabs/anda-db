@@ -335,12 +335,6 @@ impl From<HnswError> for DBError {
                 name: name.clone(),
                 source: err.into(),
             },
-            HnswError::NotFound { name, id, .. } => DBError::NotFound {
-                name: name.clone(),
-                path: "unknown".to_string(),
-                _id: *id,
-                source: err.into(),
-            },
             HnswError::AlreadyExists { name, id, .. } => DBError::AlreadyExists {
                 name: name.clone(),
                 path: "unknown".to_string(),
@@ -636,14 +630,6 @@ mod tests {
                 got: 2,
             }),
             "vec",
-        );
-        assert_not_found(
-            DBError::from(HnswError::NotFound {
-                name: "vec".into(),
-                id: 7,
-            }),
-            "vec",
-            7,
         );
         assert_already_exists(
             DBError::from(HnswError::AlreadyExists {

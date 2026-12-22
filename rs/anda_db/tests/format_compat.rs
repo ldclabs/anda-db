@@ -25,6 +25,7 @@ use anda_db::{
     schema::{AndaDBSchema, Fv, Vector, bf16},
     storage::StorageConfig,
 };
+use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path as ObjPath};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -260,6 +261,20 @@ async fn verify_fixture(store: Arc<InMemory>, fixture: &str) {
     collection.remove(2).await.expect("remove failed");
     db.close().await.expect("close failed");
 
+    // The objects of older releases, one per vector, are gone.
+    let mut names: Vec<String> = store
+        .list(Some(&ObjPath::from("fixturedb/docs/hnsw_indexes")))
+        .map_ok(|object| object.location.filename().unwrap_or_default().to_string())
+        .try_collect()
+        .await
+        .expect("list objects");
+    names.sort_unstable();
+    let [metadata, vectors] = &names[..] else {
+        panic!("{fixture}: unexpected objects of the vector index: {names:?}");
+    };
+    assert_eq!(metadata, "meta.cbor", "{fixture}");
+    assert!(vectors.starts_with("v_0_"), "{fixture}: {vectors}");
+
     let db = AndaDB::connect(store, db_config())
         .await
         .unwrap_or_else(|err| panic!("{fixture}: upgraded database does not open: {err:?}"));
@@ -289,6 +304,18 @@ async fn verify_fixture(store: Arc<InMemory>, fixture: &str) {
             "{fixture}: {text} diverged after the upgrade"
         );
     }
+    let ids = collection
+        .search_ids(Query {
+            search: Some(Search {
+                vector: Some(vec![0.0, 0.1, 0.0, 1.0]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("hnsw query failed");
+    assert_eq!(ids.first(), Some(&4), "{fixture}: added vector not found");
+    assert!(!ids.contains(&2), "{fixture}: removed vector found");
     let got: FixtureDoc = collection.get_as(4).await.expect("added doc unreadable");
     assert_eq!(got, added, "{fixture}: added doc diverged");
     db.close().await.expect("close failed");
@@ -395,7 +422,6 @@ async fn generate_fixture_for_current_version() {
     }
     fs::create_dir_all(&root).expect("create fixture dir");
 
-    use futures::TryStreamExt;
     let objects: Vec<_> = store.list(None).try_collect().await.expect("list objects");
     assert!(!objects.is_empty());
     for meta in objects {

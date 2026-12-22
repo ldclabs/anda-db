@@ -241,6 +241,8 @@ Important properties:
 - Index construction is parameterized by `HnswConfig`
 - Query vectors are supplied as `Vec<f32>`
 - Search returns ranked document ids which can be fused with BM25 results
+- Up to `HnswConfig::graph_threshold` vectors (10,000 by default) a search is
+  an exact scan; above it, it is approximate and walks a graph
 - Documents store a vector as a byte string of little-endian bf16 values;
   older ones hold an array of integers. Loading a document turns either form
   into a `Vector` before the index hooks see it.
@@ -361,7 +363,7 @@ Within a collection, persisted objects include:
 - document bodies
 - B-Tree metadata and buckets
 - BM25 metadata and buckets
-- HNSW metadata, ids, and node files
+- HNSW metadata, vector segments, and graph links
 - storage metadata for checkpointing and I/O statistics
 
 ### Small Objects vs Streaming Writes
@@ -720,8 +722,8 @@ If documents and index objects are mostly small, caching and small-object writes
 Production Collection code is split under `src/collection/` into lifecycle,
 persistence, recovery, index operations, CRUD, query execution and extensions.
 The public `collection::Collection` path is unchanged. Typed reverse-order undo
-records centralize rollback; index wrappers share conditional metadata commit
-and obsolete-object retirement helpers while HNSW keeps its graph protocol.
+records centralize rollback; all index wrappers share object loading,
+conditional metadata commit and obsolete-object retirement.
 
 ## Module Reference
 

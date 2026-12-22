@@ -1,8 +1,6 @@
-//! Single-writer demo: cross-platform atomic object replacement and recovery
-//! of partial progress. Local filesystem writes request fsync durability where
-//! the platform supports it.
+//! Single-writer demo: stores an index in a directory, with atomic commits.
 //! Optional first argument: a fresh directory. Default: a new temporary directory.
-use anda_db_hnsw::{BoxError, FlushOptions, FlushOutcome, HnswConfig, HnswIndex};
+use anda_db_hnsw::{BoxError, HnswConfig, HnswIndex, HnswObject};
 use anda_object_store::MetaStoreBuilder;
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion, local::LocalFileSystem,
@@ -10,14 +8,12 @@ use object_store::{
 };
 use rand::{RngExt, SeedableRng};
 use std::{
-    collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-type ObjectVersions = Arc<Mutex<BTreeMap<String, UpdateVersion>>>;
-type Store = Arc<dyn ObjectStore>;
+const METADATA: &str = "metadata.cbor";
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -26,85 +22,66 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-async fn put_object(
-    store: Store,
-    versions: ObjectVersions,
-    path: String,
-    bytes: Vec<u8>,
-) -> Result<(), BoxError> {
-    // LocalFileSystem stages and atomically publishes conditional object
-    // writes on every supported platform, including Windows.
-    let mode = versions
-        .lock()
-        .expect("version map")
-        .get(&path)
-        .cloned()
-        .map(PutMode::Update)
-        .unwrap_or(PutMode::Create);
-    let result = store
-        .put_opts(
-            &ObjectPath::from(path.clone()),
-            bytes.into(),
-            PutOptions {
-                mode,
-                ..Default::default()
+/// The generation is part of the name, so a committed object never changes.
+fn path(object: HnswObject) -> ObjectPath {
+    ObjectPath::from(match object {
+        HnswObject::Vectors {
+            segment,
+            generation,
+        } => format!("vectors_{segment}_{generation}.cbor"),
+        HnswObject::Links { part, generation } => format!("links_{part}_{generation}.cbor"),
+        HnswObject::LegacyIds => "ids.cbor".to_string(),
+        HnswObject::LegacyNode { id } => format!("node_{id}.cbor"),
+    })
+}
+
+/// Flushes the index and returns whether there was something to write.
+/// `version` is the one of the stored metadata: replacing it conditionally
+/// keeps a second writer from overwriting this one.
+async fn save(
+    index: &HnswIndex,
+    store: &dyn ObjectStore,
+    version: &mut Option<UpdateVersion>,
+) -> Result<bool, BoxError> {
+    let outcome = index
+        .flush_with(
+            unix_ms(),
+            HnswIndex::DEFAULT_CONCURRENCY,
+            async |data| {
+                let mode = version.take().map_or(PutMode::Create, PutMode::Update);
+                let options = PutOptions::from(mode);
+                let result = store
+                    .put_opts(&METADATA.into(), data.into(), options)
+                    .await?;
+                *version = Some(UpdateVersion {
+                    e_tag: result.e_tag,
+                    version: result.version,
+                });
+                Ok(())
+            },
+            async |object, data| {
+                store.put(&path(object), data.into()).await?;
+                Ok(())
             },
         )
         .await?;
-    versions.lock().expect("version map").insert(
-        path,
-        UpdateVersion {
-            e_tag: result.e_tag,
-            version: result.version,
-        },
-    );
-    Ok(())
+    for object in outcome.obsolete {
+        store.delete(&path(object)).await?;
+    }
+    Ok(outcome.saved)
 }
 
-async fn read_object(
-    store: &dyn ObjectStore,
-    path: impl Into<ObjectPath>,
-) -> Result<Vec<u8>, BoxError> {
-    Ok(store.get(&path.into()).await?.bytes().await?.to_vec())
-}
-
-async fn save_with_versions(
-    index: &HnswIndex,
-    store: Store,
-    versions: ObjectVersions,
-) -> Result<FlushOutcome, BoxError> {
-    let node_store = store.clone();
-    let ids_store = store.clone();
-    let metadata_store = store;
-    let node_versions = versions.clone();
-    let ids_versions = versions.clone();
-    let metadata_versions = versions;
-    Ok(index
-        .flush_with_options(
-            unix_ms(),
-            FlushOptions {
-                node_concurrency: 8,
-                ..Default::default()
-            },
-            move |id, bytes| {
-                let store = node_store.clone();
-                let versions = node_versions.clone();
-                async move {
-                    put_object(store, versions, format!("node_{id}.cbor"), bytes).await?;
-                    Ok(true)
-                }
-            },
-            move |bytes| put_object(ids_store, ids_versions, "ids.cbor".into(), bytes),
-            move |bytes| {
-                put_object(
-                    metadata_store,
-                    metadata_versions,
-                    "metadata.cbor".into(),
-                    bytes,
-                )
-            },
-        )
-        .await?)
+async fn load(store: &dyn ObjectStore) -> Result<HnswIndex, BoxError> {
+    let metadata = store.get(&METADATA.into()).await?.bytes().await?;
+    let concurrency = HnswIndex::DEFAULT_CONCURRENCY;
+    let index = HnswIndex::load_all(&metadata[..], concurrency, async |object| {
+        match store.get(&path(object)).await {
+            Ok(result) => Ok(Some(result.bytes().await?.to_vec())),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    });
+    Ok(index.await?)
 }
 
 #[tokio::main]
@@ -125,14 +102,16 @@ async fn main() -> Result<(), BoxError> {
         return Err("The demo requires a fresh directory; existing data was left untouched".into());
     }
     let local = LocalFileSystem::new_with_prefix(&dir)?.with_fsync(true);
-    let store: Store = Arc::new(MetaStoreBuilder::new(local, 10_000).build());
-    let versions = Arc::new(Mutex::new(BTreeMap::new()));
+    let store: Arc<dyn ObjectStore> = Arc::new(MetaStoreBuilder::new(local, 10_000).build());
+    let mut version = None;
     const DIM: usize = 384;
     const N: u64 = 1000;
     let index = HnswIndex::try_new_seeded(
         "demo".into(),
         Some(HnswConfig {
             dimension: DIM,
+            // Builds a graph that a thousand vectors do not need.
+            graph_threshold: 0,
             ..Default::default()
         }),
         42,
@@ -140,67 +119,20 @@ async fn main() -> Result<(), BoxError> {
     let mut random = rand::rngs::StdRng::seed_from_u64(42);
     let start = Instant::now();
     for id in 0..N {
-        index.insert_f32(
-            id,
-            (0..DIM).map(|_| random.random::<f32>()).collect(),
-            unix_ms(),
-        )?;
+        let vector = (0..DIM).map(|_| random.random::<f32>()).collect();
+        index.insert_f32(id, vector, unix_ms())?;
     }
     println!("Inserted {N} vectors in {:?}", start.elapsed());
-    assert_eq!(
-        save_with_versions(&index, store.clone(), versions.clone()).await?,
-        FlushOutcome::Committed
-    );
+    assert!(save(&index, &store, &mut version).await?);
 
-    // Commit deletions before purging blobs, then save the cleared tombstones.
     for id in (0..N).step_by(10) {
         assert!(index.remove(id, unix_ms()));
     }
-    save_with_versions(&index, store.clone(), versions.clone()).await?;
-    let purge_store = store.clone();
-    let purge_versions = versions.clone();
-    index
-        .purge_removed_nodes(async move |id| {
-            let path = ObjectPath::from(format!("node_{id}.cbor"));
-            match purge_store.delete(&path).await {
-                Ok(()) => {
-                    purge_versions
-                        .lock()
-                        .expect("version map")
-                        .remove(path.as_ref());
-                    Ok(true)
-                }
-                Err(object_store::Error::NotFound { .. }) => {
-                    purge_versions
-                        .lock()
-                        .expect("version map")
-                        .remove(path.as_ref());
-                    Ok(true)
-                }
-                Err(error) => Err(error.into()),
-            }
-        })
-        .await?;
-    save_with_versions(&index, store.clone(), versions.clone()).await?;
-    assert_eq!(
-        save_with_versions(&index, store.clone(), versions).await?,
-        FlushOutcome::NoChanges
-    );
+    assert!(save(&index, &store, &mut version).await?);
+    assert!(!save(&index, &store, &mut version).await?);
 
-    let metadata = read_object(&store, "metadata.cbor").await?;
-    let ids = read_object(&store, "ids.cbor").await?;
-    let load_store = store.clone();
-    let loaded = HnswIndex::load_all(metadata.as_slice(), ids.as_slice(), async move |id| {
-        let path = ObjectPath::from(format!("node_{id}.cbor"));
-        match load_store.get(&path).await {
-            Ok(result) => Ok(Some(result.bytes().await?.to_vec())),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    })
-    .await?;
+    let loaded = load(&store).await?;
     assert_eq!(loaded.len(), 900);
-    assert!(!loaded.has_removed_nodes());
     let query: Vec<f32> = (0..DIM).map(|_| random.random::<f32>()).collect();
     let results = loaded.search_f32(&query, 10)?;
     assert!(results.iter().all(|(id, _)| id % 10 != 0));
