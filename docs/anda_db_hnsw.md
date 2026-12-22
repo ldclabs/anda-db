@@ -132,7 +132,6 @@ and deletion repair score candidates in f32 rather than comparing rounded bf16
 edge weights with full-precision pair distances. This prevents a repeated-vector
 cluster from pruning every incoming edge of a newly inserted distinct vector.
 It does not guarantee global connectivity for arbitrary data or deletion orders.
-The serialized node and edge formats are unchanged.
 
 Serialized writers reuse bounded construction scratch for searches, candidate
 selection and pair-distance caches. Ordinary modern snapshots load without
@@ -277,9 +276,13 @@ tombstones. `has_pending_flush` includes nodes, metadata/IDs and tombstones.
 
 The existing metadata fields and public node fields remain readable.
 New node objects add an optional `g` field containing the pass generation.
+A node's `vec` field is a CBOR byte string of little-endian bf16 values. Older
+releases wrote an array of bit patterns instead: such nodes load as they are
+and change form when they are next written, but those releases reject the byte
+string. JSON and other human-readable formats keep the array.
 The IDs object remains exactly one CBOR byte string containing the Portable
-Roaring treemap. Older AndaDB readers and strict single-item CBOR validators
-therefore read the same framing.
+Roaring treemap, so older AndaDB readers and strict single-item CBOR validators
+read the same framing for it.
 
 Each backend must atomically replace individual objects. Fixed-key node and
 metadata replacements must also use backend conditional writes (CAS), or node

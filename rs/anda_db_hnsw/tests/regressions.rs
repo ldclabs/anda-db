@@ -1115,3 +1115,71 @@ fn seeded_construction_is_reproducible() {
         );
     }
 }
+
+/// The on-disk form of a node's vector: changing it needs a reader for this one.
+#[tokio::test]
+async fn node_vectors_are_packed_and_older_arrays_still_load() {
+    use cbor2::Value;
+
+    let vec_of = |blob: &[u8]| {
+        let Value::Map(fields) = cbor2::from_slice(blob).unwrap() else {
+            panic!("a node is a map");
+        };
+        let at = fields.iter().position(|(key, _)| *key == "vec".into());
+        (at.unwrap(), fields)
+    };
+
+    let index = index();
+    for id in 0..30 {
+        index
+            .insert_f32(id, vec![id as f32, -(id as f32)], 0)
+            .unwrap();
+    }
+    let disk = Disk::default();
+    disk.flush(&index).await;
+    let (at, fields) = vec_of(&disk.nodes.lock().unwrap()[&1]);
+    assert_eq!(fields[at].1, Value::Bytes(vec![0x80, 0x3f, 0x80, 0xbf]));
+
+    // Rewrite half of the nodes the way older releases stored them.
+    for (id, blob) in disk.nodes.lock().unwrap().iter_mut() {
+        if id % 2 == 0 {
+            let (at, mut fields) = vec_of(blob);
+            let vector = index
+                .get_node_with(*id, |node| node.vector.clone())
+                .unwrap();
+            let bits = vector.iter().map(|v| Value::from(v.to_bits())).collect();
+            fields[at].1 = Value::Array(bits);
+            *blob = cbor2::to_vec(&Value::Map(fields)).unwrap();
+        }
+        let node: HnswNode = cbor2::from_slice(blob).unwrap();
+        let expected = index.get_node_with(*id, serialize_node).unwrap();
+        assert_eq!(serialize_node(&node), expected);
+    }
+    let loaded = disk.load().await;
+    assert!(!loaded.recovery_report().rebuilt);
+    assert!(!loaded.has_dirty_nodes());
+    let query = [3.2, -3.2];
+    assert_eq!(
+        loaded.search_f32(&query, 10).unwrap(),
+        index.search_f32(&query, 10).unwrap()
+    );
+
+    // Half a component, or a component too few.
+    let metadata = disk.metadata.lock().unwrap().clone();
+    let ids = disk.ids.lock().unwrap().clone();
+    let good = disk.nodes.lock().unwrap().clone();
+    for bytes in [vec![0; 3], vec![0; 2], vec![]] {
+        let (at, mut fields) = vec_of(&good[&1]);
+        fields[at].1 = Value::Bytes(bytes);
+        let bad = cbor2::to_vec(&Value::Map(fields)).unwrap();
+        let result = HnswIndex::load_all(metadata.as_slice(), ids.as_slice(), async |id| {
+            Ok(Some(if id == 1 {
+                bad.clone()
+            } else {
+                good[&id].clone()
+            }))
+        })
+        .await;
+        assert!(result.is_err());
+    }
+}

@@ -4,19 +4,26 @@ All notable changes to this workspace are documented in this file.
 
 ## [Unreleased]
 
-**Storage-format change** for documents with a `Vector` field: this release
-reads everything older releases wrote, but older releases cannot read vectors
-written by this one (`get` fails and `search` skips such documents). Release it
-as a new minor version with its own format fixture. `anda_db` calls
+**Storage-format change** for documents with a `Vector` field and for HNSW index
+nodes: this release reads everything older releases wrote, but older releases
+cannot read vectors written by this one. They fail to open a collection with
+such an HNSW index; without one, `get` fails and `search` skips the documents.
+Release it as a new minor version with its own format fixture. `anda_db` calls
 `DocumentOwned::from_stored`, so it must require the `anda_db_schema` release
 that adds it.
 
 - `anda_db_schema`: a `Vector` field of a `Document` is stored as a byte string
   of little-endian bf16 values instead of an array of integers. Existing
-  documents need no migration and change form when they are next written. HNSW
-  index files, JSON output and vectors nested in maps or arrays are unchanged.
+  documents need no migration and change form when they are next written. JSON
+  output and vectors nested in maps or arrays are unchanged.
   A 1536-dimension document takes 3082 bytes instead of 4618, or 2470 instead
   of 2934 after the default compression.
+- `anda_db_hnsw`: the vector of a persisted node is stored the same way. Older
+  nodes load as they are and change form when they are next written. For 1,000
+  nodes of 1536 dimensions, loading measured 4.2 ms instead of 8.9 ms at
+  `opt-level = 3` and 6.9 ms instead of 28 ms at `"z"`; flushing took 7.5 ms
+  instead of 11.6 ms and 13 ms instead of 42 ms. A node takes 3342 bytes instead
+  of 4878, or 2716 instead of 3116 after the default compression.
 - `anda_db`, `anda_db_schema`: collection reads decode a field declared as
   `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
   a value per component first. With the packed form, decoding and validating
