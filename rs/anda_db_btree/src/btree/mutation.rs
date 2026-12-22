@@ -161,7 +161,6 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         }
 
         // If the index was modified, update bucket state
-        let mut new_bucket = 0;
         if size_increase > 0 {
             // Update bucket state
             let mut b = self.buckets.entry(target_bucket).or_default();
@@ -182,62 +181,57 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                 // Add field value to bucket if not already present
                 b.fields.insert(field_value.clone());
             } else {
-                // If the current bucket is full, create a new one.
+                // The bucket is full: move the posting to one with room.
                 //
-                // Known benign drift: this migration writes `posting.bucket_id =
-                // new_bucket` before the destination bucket entry is created
-                // below. A concurrent `remove` that empties the posting in
-                // that window skips its bucket accounting (the destination
-                // entry does not exist yet), so the in-memory bucket size may
-                // over-count and `bucket.fields` may keep the field value until the
-                // next compaction. This only degrades packing decisions —
-                // flush filters postings through the live `postings` map, so
-                // the persisted state stays correct — and all size arithmetic
+                // Known benign drift: `posting.bucket_id` changes before the
+                // destination bucket lists the posting. A concurrent `remove`
+                // that empties the posting in that window skips its bucket
+                // accounting, so the in-memory bucket size may over-count and
+                // `bucket.fields` may keep the field value until the next
+                // compaction. This only degrades packing decisions — flush
+                // filters postings through the live `postings` map, so the
+                // persisted state stays correct — and all size arithmetic
                 // saturates.
-                let mut source_size_decrease = 0;
-                new_bucket = self.max_bucket_id.fetch_add(1, Ordering::Relaxed) + 1;
-                {
-                    if let Some(mut posting) = self.postings.get_mut(&field_value) {
-                        // Update the posting's bucket ID
-                        // The source bucket tracked this posting WITHOUT the
-                        // just-appended doc_id (the migration path never added
-                        // `size_increase` to it), so reclaim the exact
-                        // pre-insert size. Compute this only on migration: CBOR
-                        // sequence length and integer width can grow at
-                        // boundaries such as 23 -> 24, so subtracting only the
-                        // appended doc_id from the post-insert size is not exact.
-                        source_size_decrease = if appended_existing_posting {
-                            previous_posting_size_after_append(
-                                &*field_value,
-                                target_bucket,
-                                &posting.docs,
-                            )
-                        } else {
-                            0
-                        };
-
-                        posting.bucket_id = new_bucket;
-                        let migrated_posting_size = posting_entry_size(&*field_value, &*posting);
-                        size_increase = migrated_posting_size;
+                drop(b);
+                // The source bucket tracked this posting WITHOUT the
+                // just-appended doc_id (`size_increase` was never added to
+                // it), so reclaim the exact pre-insert size. CBOR sequence
+                // length and integer width can grow at boundaries such as
+                // 23 -> 24, so subtracting only the appended doc_id from the
+                // post-insert size is not exact.
+                let sizes = self.postings.get(&field_value).map(|posting| {
+                    let previous = if appended_existing_posting {
+                        previous_posting_size_after_append(
+                            &*field_value,
+                            target_bucket,
+                            &posting.docs,
+                        )
                     } else {
-                        size_increase = 0;
-                        new_bucket = 0;
+                        0
+                    };
+                    (posting_entry_size(&*field_value, &*posting), previous)
+                });
+                // `None`: the posting was concurrently removed.
+                size_increase = 0;
+                if let Some((size, previous_size)) = sizes {
+                    size_increase = size;
+                    let destination = self.migration_target(target_bucket, size);
+                    if let Some(mut posting) = self.postings.get_mut(&field_value) {
+                        posting.bucket_id = destination;
                     }
-                }
-                // Remove the current field value from the current bucket
-                // The freed space can still accommodate small growth in other field values
-                if self.detach_bucket_key(target_bucket, &mut b, &field_value) {
-                    b.size = b.size.saturating_sub(source_size_decrease);
-                    // Source bucket must be marked dirty, otherwise stale on-disk
-                    // entries may survive and be resurrected after restart.
-                    self.mark_bucket_dirty(&mut b);
+                    // The freed space can still accommodate small growth in
+                    // other field values.
+                    if let Some(mut source) = self.buckets.get_mut(&target_bucket)
+                        && self.detach_bucket_key(target_bucket, &mut source, &field_value)
+                    {
+                        source.size = source.size.saturating_sub(previous_size);
+                        // Source bucket must be marked dirty, otherwise stale on-disk
+                        // entries may survive and be resurrected after restart.
+                        self.mark_bucket_dirty(&mut source);
+                    }
+                    self.register_in_bucket(destination, size, field_value);
                 }
             }
-        }
-
-        if new_bucket > 0 {
-            // Create a new bucket and migrate this data to it
-            self.register_in_new_bucket(new_bucket, size_increase, field_value);
         }
 
         if size_increase > 0 {
@@ -309,9 +303,9 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
     ///    isolated instead of dragging its neighbours into every rewrite; one
     ///    that already fills the bucket by itself grows in place (see
     ///    [`Self::insert`]).
-    /// 3. **Migration** — scheduled postings are moved to freshly allocated
-    ///    buckets; both source and destination buckets are marked dirty so a
-    ///    crash cannot resurrect stale data.
+    /// 3. **Migration** — scheduled postings are moved to the current bucket, or
+    ///    to a new one when it is full; both source and destination buckets are
+    ///    marked dirty so a crash cannot resurrect stale data.
     ///
     /// # Arguments
     ///
@@ -518,7 +512,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
                     // Bucket has room (size already includes this fv via size_delta).
                     bucket_entry.fields.insert(fv);
                 } else {
-                    // Bucket is over the soft limit; migrate this fv to a fresh
+                    // Bucket is over the soft limit; migrate this fv to another
                     // bucket. A new posting was never listed by this bucket, so
                     // roll back the size tentatively added for it here; a
                     // listed posting is detached — and its size reclaimed — in
@@ -531,57 +525,21 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             }
         }
 
-        // Phase 3: Create new buckets if needed
-        if !field_values_to_migrate.is_empty() {
-            let mut next_bucket_id = self.max_bucket_id.fetch_add(1, Ordering::Relaxed) + 1;
+        // Phase 3: move the scheduled postings
+        for (old_bucket_id, field_value, size) in field_values_to_migrate {
+            let destination = self.migration_target(old_bucket_id, size);
+            if let Some(mut posting) = self.postings.get_mut(&field_value) {
+                posting.bucket_id = destination;
+            }
 
+            if let Some(mut ob) = self.buckets.get_mut(&old_bucket_id)
+                && self.detach_bucket_key(old_bucket_id, &mut ob, &field_value)
             {
-                self.buckets.entry(next_bucket_id).or_default();
-                // release the lock on the entry
+                ob.size = ob.size.saturating_sub(size);
+                // Source bucket must be marked dirty, see insert() migration path.
+                self.mark_bucket_dirty(&mut ob);
             }
-
-            for (old_bucket_id, field_value, size) in field_values_to_migrate {
-                if let Some(mut posting) = self.postings.get_mut(&field_value) {
-                    posting.bucket_id = next_bucket_id;
-                }
-
-                if let Some(mut ob) = self.buckets.get_mut(&old_bucket_id)
-                    && self.detach_bucket_key(old_bucket_id, &mut ob, &field_value)
-                {
-                    ob.size = ob.size.saturating_sub(size);
-                    // Source bucket must be marked dirty, see insert() migration path.
-                    self.mark_bucket_dirty(&mut ob);
-                }
-
-                let mut new_bucket = false;
-                {
-                    // entry().or_insert_with() instead of get_mut(): the bucket
-                    // normally exists, but if it ever went missing the posting
-                    // would silently stop being tracked by any bucket and be
-                    // lost on the next reload.
-                    let mut nb = self.buckets.entry(next_bucket_id).or_default();
-                    if nb.fields.is_empty()
-                        || nb.size.saturating_add(size) < self.config.bucket_overload_size
-                    {
-                        // Bucket has enough space, update directly
-                        nb.size = nb.size.saturating_add(size);
-                        self.mark_bucket_dirty(&mut nb);
-                        nb.fields.insert(field_value.clone());
-                    } else {
-                        // Bucket doesn't have enough space, need to migrate to the next bucket
-                        new_bucket = true;
-                    }
-                }
-
-                if new_bucket {
-                    next_bucket_id = self.max_bucket_id.fetch_add(1, Ordering::Relaxed) + 1;
-                    // update the posting's bucket_id again
-                    if let Some(mut posting) = self.postings.get_mut(&field_value) {
-                        posting.bucket_id = next_bucket_id;
-                    }
-                    self.register_in_new_bucket(next_bucket_id, size, field_value);
-                }
-            }
+            self.register_in_bucket(destination, size, field_value);
         }
 
         // Update metadata if any items were inserted

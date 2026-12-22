@@ -567,29 +567,34 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         bucket_id
     }
 
-    /// Registers `field_value` — whose posting already points at
-    /// `bucket_id` — in the freshly allocated bucket `bucket_id`, creating
-    /// the entry unless a concurrent writer materialized it first.
-    fn register_in_new_bucket(&self, bucket_id: u32, size: usize, field_value: SharedKey<FV>) {
-        match self.buckets.entry(bucket_id) {
-            dashmap::Entry::Vacant(entry) => {
-                // Born dirty, so the hint is raised here rather than through
-                // `mark_bucket_dirty` (same ordering rationale).
-                self.dirty_hint.store(true, Ordering::Release);
-                entry.insert(BucketState::new(
-                    size,
-                    true,
-                    FxHashSet::from_iter([field_value]),
-                    1,
-                ));
-            }
-            dashmap::Entry::Occupied(mut entry) => {
-                let bucket = entry.get_mut();
-                bucket.size = bucket.size.saturating_add(size);
-                self.mark_bucket_dirty(bucket);
-                bucket.fields.insert(field_value);
-            }
+    /// Picks the bucket that a posting of `size` bytes leaving `source` moves
+    /// to: the current bucket while it has room, otherwise a new one. Opening
+    /// a new bucket for every move would scatter growing postings over
+    /// thousands of tiny objects.
+    ///
+    /// Call without holding a bucket lock. Concurrent writers may pick the
+    /// same bucket and overshoot its soft limit slightly.
+    fn migration_target(&self, source: u32, size: usize) -> u32 {
+        let current = self.current_bucket();
+        let has_room = current != source
+            && self.buckets.get(&current).is_some_and(|bucket| {
+                bucket.fields.is_empty()
+                    || bucket.size.saturating_add(size) < self.config.bucket_overload_size
+            });
+        if has_room {
+            current
+        } else {
+            self.max_bucket_id.fetch_add(1, Ordering::Relaxed) + 1
         }
+    }
+
+    /// Lists `field_value`, whose posting already points at `bucket_id`, in
+    /// that bucket, creating the bucket if needed.
+    fn register_in_bucket(&self, bucket_id: u32, size: usize, field_value: SharedKey<FV>) {
+        let mut bucket = self.buckets.entry(bucket_id).or_default();
+        bucket.size = bucket.size.saturating_add(size);
+        self.mark_bucket_dirty(&mut bucket);
+        bucket.fields.insert(field_value);
     }
 
     /// Whether `field_value`'s posting, already listed by `bucket`, may keep

@@ -375,3 +375,38 @@ fn paged_queries_and_flush_do_not_clone_postings_and_delete_does_not_scan_them()
     }
     assert!(reloaded.is_empty());
 }
+
+/// Every posting that left a full bucket used to open a bucket of its own.
+#[test]
+fn growing_postings_share_buckets_after_leaving_a_full_one() {
+    for batch in [false, true] {
+        let index = BTreeIndex::<u64, u64>::new(
+            "growing".into(),
+            Some(BTreeConfig {
+                bucket_overload_size: 4096,
+                allow_duplicates: true,
+            }),
+        );
+        for id in 0..20_000u64 {
+            let key = id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55; // 512 keys
+            if batch {
+                assert_eq!(index.insert_array(id, vec![key], 1).unwrap(), 1);
+            } else {
+                assert!(index.insert(id, key, 1).unwrap());
+            }
+        }
+        let mut sizes = Vec::new();
+        block_on(index.flush(Vec::new(), 1, |_, data| {
+            sizes.push(data.len());
+            std::future::ready(Ok(()))
+        }))
+        .unwrap();
+        let total: usize = sizes.iter().sum();
+        assert!(
+            sizes.len() <= total / 4096 * 3,
+            "{} buckets for {total} bytes",
+            sizes.len()
+        );
+        assert!(sizes.iter().all(|size| *size < 2 * 4096));
+    }
+}

@@ -30,6 +30,12 @@ that adds it.
   a 1536-dimension document measured 0.26 µs instead of 23 µs at
   `opt-level = 3`, and 0.84 µs instead of 29 µs at `"z"`. Older documents take
   4.8 µs and 13 µs.
+- `anda_db_btree`: a posting that outgrows its full bucket moves to the current
+  bucket while that has room, instead of always opening a new one. Indexes past
+  `bucket_overload_size` used to scatter into thousands of small objects: with
+  20,000 keys and 400,000 documents, 14,645 buckets for 2.5 MB are now 4. Run
+  `Collection::compact_btree_index` once to repack an index that is already
+  fragmented.
 - `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
   a typed or `Json` field either stores what they stand for or fails, as the
   CBOR route does. Some of these writes used to store the marker's internal

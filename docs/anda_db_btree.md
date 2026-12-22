@@ -210,9 +210,9 @@ it: even a no-op flush would leave it truncated.
 
 ## Compaction
 
-Bucket size is advisory. A growing posting in a shared full bucket migrates
-away; a posting already alone grows in place. The soft limit does not split
-one posting.
+Bucket size is advisory. A growing posting in a shared full bucket migrates to
+the current bucket, or to a new one when that has no room; a posting already
+alone grows in place. The soft limit does not split one posting.
 
 `compact_buckets_with_outcome()` returns
 `CompactionOutcome { old_bucket_count, new_bucket_count, changed }`.
