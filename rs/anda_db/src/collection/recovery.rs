@@ -1,7 +1,25 @@
 //! Collection recovery implementation.
 use super::*;
 
+/// Only legacy schema upgrades need the document images. Ordinary replay
+/// decodes them as `IgnoredAny` and repairs the current document by id.
+#[derive(Deserialize)]
+struct LegacyIntent<T> {
+    sequence: u64,
+    document_id: DocumentId,
+    previous: Option<T>,
+    proposed: Option<T>,
+}
+
 impl MutationLog {
+    fn recorded_id(path: &str) -> Option<DocumentId> {
+        path.strip_prefix(Collection::MUTATION_LOG_PREFIX)?
+            .strip_prefix("doc_")?
+            .strip_suffix(".cbor")?
+            .parse()
+            .ok()
+    }
+
     /// Lists the records a crash or failed checkpoint left behind.
     pub(super) async fn load(storage: &Storage, collection: &str) -> Result<Self, DBError> {
         let mut records = storage
@@ -16,13 +34,13 @@ impl MutationLog {
                             source: "mutation record outside the collection prefix".into(),
                         })?;
                 let path = relative.collect::<Path>().to_string();
-                let recorded = path
-                    .strip_prefix(Collection::MUTATION_LOG_PREFIX)
-                    .and_then(|name| name.strip_prefix("doc_")?.strip_suffix(".cbor"))
-                    .and_then(|id| id.parse().ok());
-                let id = match recorded {
+                let id = match Self::recorded_id(&path) {
                     Some(id) => Some(id),
-                    None => Self::legacy_id(storage, collection, &path).await?,
+                    None => {
+                        Self::legacy_intent::<serde::de::IgnoredAny>(storage, collection, &path)
+                            .await?
+                            .map(|intent| intent.document_id)
+                    }
                 };
                 Ok::<_, DBError>((path, id))
             })
@@ -36,23 +54,31 @@ impl MutationLog {
         Ok(log)
     }
 
-    /// Reads the id out of a record written before 0.15, which was named by a
+    /// Reads a record written before 0.15, which was named by a
     /// sequence number and also held copies of the document. An unreadable
     /// record must not make the collection unopenable (nothing would ever
     /// clear it): it is skipped and deleted by the next checkpoint. Storage
     /// failures propagate, retrying the open is the right answer to those.
-    async fn legacy_id(
+    async fn legacy_intent<T: DeserializeOwned>(
         storage: &Storage,
         collection: &str,
         path: &str,
-    ) -> Result<Option<DocumentId>, DBError> {
-        #[derive(Deserialize)]
-        struct LegacyIntent {
-            document_id: DocumentId,
-        }
-        let reason = match storage.fetch::<LegacyIntent>(path).await {
-            Ok((intent, _)) if intent.document_id > 0 => return Ok(Some(intent.document_id)),
-            Ok(_) => "it names the reserved document id 0".to_string(),
+    ) -> Result<Option<LegacyIntent<T>>, DBError> {
+        let reason = match storage.fetch::<LegacyIntent<T>>(path).await {
+            Ok((intent, _)) if intent.document_id == 0 => {
+                "it names the reserved document id 0".to_string()
+            }
+            Ok((intent, _)) => {
+                let expected = format!(
+                    "{}{:020}.cbor",
+                    Collection::MUTATION_LOG_PREFIX,
+                    intent.sequence
+                );
+                if path == expected {
+                    return Ok(Some(intent));
+                }
+                "its sequence does not match its path".to_string()
+            }
             Err(err @ DBError::Serialization { .. }) => format!("{err:?}"),
             Err(err) => return Err(err),
         };
@@ -240,6 +266,11 @@ impl Collection {
             match result {
                 Ok(doc) => {
                     if self.repair_document(id, doc, now_ms)? {
+                        // A later fetch may fail. The next flush must still
+                        // save the ids already repaired by this scan.
+                        if recovered == 0 {
+                            self.update_metadata(|meta| meta.stats.version += 1);
+                        }
                         recovered += 1;
                     }
                 }
@@ -260,9 +291,6 @@ impl Collection {
         let dropped = dead_ids.len();
         self.heal_missing_docs(&dead_ids, now_ms);
 
-        if recovered > 0 {
-            self.update_metadata(|meta| meta.stats.version += 1);
-        }
         if recovered > 0 || dropped > 0 {
             log::warn!(
                 action = "Collection::reconcile_storage",
@@ -422,6 +450,19 @@ impl Collection {
             let mut documents = self.storage.list::<DocumentOwned>(Some("data/"), None);
             while let Some(document) = documents.next().await {
                 recovery.observe(&document?.0)?;
+            }
+            // A legacy image may be the only evidence of a retired field.
+            // New id-only records need no reads here.
+            for path in &self.mutations.get_mut().paths {
+                if MutationLog::recorded_id(path).is_none()
+                    && let Some(intent) =
+                        MutationLog::legacy_intent::<DocumentOwned>(&self.storage, &self.name, path)
+                            .await?
+                {
+                    for image in [intent.previous, intent.proposed].into_iter().flatten() {
+                        recovery.observe(&image)?;
+                    }
+                }
             }
             old_schema = Arc::new(recovery.finish());
         }

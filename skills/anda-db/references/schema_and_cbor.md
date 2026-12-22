@@ -130,8 +130,9 @@ A fresh open merges the new schema with persisted field indexes:
   and changes to existing uniqueness flags are rejected.
 - Retired nested keys cannot be reused without a data migration. Incomplete
   legacy allocation/key history requires a complete consistent scan. The
-  collection upgrade path recovers it from stored documents; standalone users can use `Schema::history_recovery`. Do not invent
-  allocation history.
+  collection scans stored documents and valid document images in pending
+  legacy mutation records. Standalone users can use `Schema::history_recovery`.
+  Do not invent allocation history.
 - The upgraded schema is stored before the open callback can write documents.
   A subsequent callback error does **not** roll back a completed upgrade.
   Schema upgrades do not rebuild or remove indexes. An upgrade that retires a

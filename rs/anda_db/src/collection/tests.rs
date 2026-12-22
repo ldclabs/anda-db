@@ -29,7 +29,7 @@ struct TestDoc {
     pub vector: Vector,
 }
 
-/// The update/remove record written before 0.15. Its images are ignored now.
+/// The update/remove record written before 0.15.
 #[derive(Serialize)]
 struct LegacyIntent {
     sequence: u64,
@@ -169,21 +169,38 @@ async fn schema_upgrade_recovers_unregistered_documents() -> Result<(), DBError>
 }
 
 #[tokio::test]
-async fn schema_upgrade_ignores_legacy_mutation_intents() -> Result<(), DBError> {
+async fn schema_upgrade_uses_only_valid_legacy_mutation_images() -> Result<(), DBError> {
     let mut wire = serde_json::to_value(simple_upgrade_schema(1, false)).unwrap();
     wire.as_object_mut().unwrap().remove("next_idx");
     wire.as_object_mut().unwrap().remove("history");
     let legacy: Schema = serde_json::from_value(wire).unwrap();
     let db = setup_test_db().await?;
-    let mut collection = Collection::create(
-        db.clone(),
-        legacy,
-        CollectionConfig {
-            name: "invalid_intent_history".into(),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let config = CollectionConfig {
+        name: "legacy_intent_history".into(),
+        ..Default::default()
+    };
+    let collection = db
+        .create_collection(legacy, config.clone(), async |_| Ok(()))
+        .await?;
+    let retired = DocumentOwned {
+        fields: BTreeMap::from([
+            (0, Fv::U64(1)),
+            (12, Fv::Text("only present in the old image".into())),
+        ]),
+    };
+    collection
+        .storage
+        .create(
+            &legacy_intent_path(1),
+            &LegacyIntent {
+                sequence: 1,
+                document_id: 1,
+                previous: Some(retired),
+                proposed: None,
+                purge_by_id: false,
+            },
+        )
+        .await?;
     let foreign_image = DocumentOwned {
         fields: BTreeMap::from([
             (0, Fv::U64(1)),
@@ -217,10 +234,11 @@ async fn schema_upgrade_ignores_legacy_mutation_intents() -> Result<(), DBError>
         )
         .await?;
 
-    collection
-        .try_upgrade_schema(simple_upgrade_schema(2, true))
+    db.close_collection(collection.name()).await?;
+    let collection = db
+        .open_or_create_collection(simple_upgrade_schema(2, true), config, async |_| Ok(()))
         .await?;
-    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 2);
+    assert_eq!(collection.schema.get_field("fresh").unwrap().idx(), 13);
     db.close().await?;
     Ok(())
 }
@@ -435,6 +453,25 @@ impl IndexHooks for RecoveryCustomHooks {
         }
         IndexHooks::bm25_index_value(&DefaultIndexHooks, index, doc)
     }
+}
+
+#[tokio::test]
+async fn partial_reconciliation_keeps_repaired_ids_dirty() -> Result<(), DBError> {
+    let (store, faults) = fault_store();
+    let db = connect_test_db(store).await?;
+    let c = create_test_collection(&db, async |_| Ok(())).await?;
+    for id in [1, 2] {
+        let doc = Document::try_from(c.schema(), &create_test_doc(id, "alice", 30, vec![]))?;
+        c.storage.create(&Collection::doc_path(id), &doc).await?;
+    }
+    faults.push_rule(FaultRule::fail_once(FaultOp::Get, "data/2.cbor"));
+    assert!(c.reconcile_storage().await.is_err());
+    assert_eq!(c.ids(), [1]);
+    db.close_collection(c.name()).await?;
+    let reopened = create_test_collection(&db, async |_| Ok(())).await?;
+    assert_eq!(reopened.ids(), [1]);
+    assert_eq!(reopened.reconcile_storage().await?, (1, 0));
+    Ok(())
 }
 
 #[tokio::test]
@@ -5074,6 +5111,28 @@ async fn oversized_legacy_history_can_reindex_and_update_status_but_not_be_newly
     );
     db.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn range_pages_stop_within_sorted_postings() -> Result<(), DBError> {
+    let db = setup_test_db().await?;
+    let c = create_test_collection(&db, async |c| c.create_btree_index_nx(&["tags"]).await).await?;
+    for id in 1..=64 {
+        let tags = if id % 2 == 0 {
+            vec!["a", "b"]
+        } else {
+            vec!["b"]
+        };
+        c.add_from(&create_test_doc(0, "same", 30, tags)).await?;
+    }
+    let filter = Filter::Field(("tags".into(), RangeQuery::Ge(Fv::Text("a".into()))));
+    let (page, stats) = c.query_ids_with_stats(filter.clone(), Some(2)).await?;
+    assert_eq!(page, [1, 2]);
+    assert_eq!(stats.index_keys, 2);
+    assert!(stats.posting_ids <= 6, "{stats:?}");
+    assert_eq!(stats.peak_intermediate_ids, 2);
+    assert_eq!(c.query_last_ids(filter, Some(2)).await?, [63, 64]);
+    db.close().await
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use futures::{stream, stream::StreamExt};
-use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+use object_store::ObjectStore;
 use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -161,6 +161,13 @@ pub struct DBMetadata {
 impl Debug for AndaDB {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "AndaDB({})", self.inner.name)
+    }
+}
+
+impl DBMetadata {
+    fn register_collection(&mut self, name: &str) {
+        self.collections.insert(name.to_string());
+        self.pending_collections.remove(name);
     }
 }
 
@@ -584,7 +591,7 @@ impl AndaDB {
     /// Creation checks: no pending delete and no registered handle.
     fn ensure_creatable(&self, name: &str) -> Result<(), DBError> {
         self.ensure_not_dropping(name)?;
-        if self.inner.collections.read().contains_key(name) {
+        if self.inner.collections.read().contains_key(name) || self.contains_collection(name) {
             return Err(DBError::AlreadyExists {
                 name: name.to_string(),
                 path: self.inner.name.clone(),
@@ -731,11 +738,6 @@ impl AndaDB {
         })
     }
 
-    /// Object-store path of a collection's prefix.
-    fn collection_path(&self, name: &str) -> Path {
-        Path::from(self.name()).join(name)
-    }
-
     /// Creates the objects of a new collection, which nothing references yet.
     ///
     /// The name is durably marked as pending first (see
@@ -757,35 +759,33 @@ impl AndaDB {
             .read()
             .pending_collections
             .contains(&name);
-        if pending {
-            self.drop_collection_prefix(&name).await?;
-        } else {
-            let path = self.collection_path(&name);
-            match self
+        // A partial collection can still hold documents without meta.cbor.
+        if !pending
+            && self
                 .inner
-                .object_store
-                .head(&path.clone().join(Collection::METADATA_PATH))
+                .storage
+                .list_meta(Some(&name), None)
+                .next()
                 .await
-            {
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(err) => return Err(err.into()),
-                Ok(_) => {
-                    return Err(DBError::AlreadyExists {
-                        name,
-                        path: path.to_string(),
-                        source: "storage holds an unregistered collection of this name".into(),
-                        _id: 0,
-                    });
-                }
-            }
-            self.update_metadata(|metadata| {
-                metadata.pending_collections.insert(name.clone());
+                .transpose()?
+                .is_some()
+        {
+            return Err(DBError::AlreadyExists {
+                path: self.inner.storage.full_path(&name).to_string(),
+                name,
+                source: "storage holds an unregistered collection of this name".into(),
+                _id: 0,
             });
         }
-        // Flush even when already marked in memory: an earlier attempt may
-        // have failed before persisting `pending_collections`. When already
-        // durable this is a no-op.
+        // Reassert the marker before cleanup too: a previous registration
+        // PUT may have succeeded even though its acknowledgement was lost.
+        self.update_metadata(|metadata| {
+            metadata.pending_collections.insert(name.clone());
+        });
         self.flush_metadata().await?;
+        if pending {
+            self.inner.storage.drop_prefix(&name).await?;
+        }
 
         let created = Collection::create(self.clone(), schema, config).await;
         if matches!(created, Err(DBError::AlreadyExists { .. })) {
@@ -795,19 +795,6 @@ impl AndaDB {
             self.flush_metadata().await?;
         }
         created
-    }
-
-    /// Deletes every object under a collection's prefix.
-    async fn drop_collection_prefix(&self, name: &str) -> Result<(), DBError> {
-        let config = { self.inner.metadata.read().config.storage.clone() };
-        Storage::connect(
-            self.collection_path(name).to_string(),
-            self.object_store(),
-            config,
-        )
-        .await?
-        .drop_data()
-        .await
     }
 
     /// Runs the creation callback on a freshly created collection, registers
@@ -829,19 +816,15 @@ impl AndaDB {
                 let _ = collection.drop_data().await;
                 return Err(err);
             }
+            // A cached handle admits writes immediately. Publish it only
+            // once a restart can no longer discard the collection as pending.
+            collection.flush(unix_ms()).await?;
+            self.persist_metadata(Some(collection.name())).await?;
             let collection = Arc::new(collection);
-            {
-                let mut collections = self.inner.collections.write();
-                collections.insert(collection.name().to_string(), collection.clone());
-                self.update_metadata(|metadata| {
-                    metadata.collections.insert(collection.name().to_string());
-                    metadata.pending_collections.remove(collection.name());
-                });
-            }
-
-            let now = unix_ms();
-            collection.flush(now).await?;
-            self.flush_metadata().await?;
+            self.inner
+                .collections
+                .write()
+                .insert(collection.name().to_string(), collection.clone());
             let elapsed = start.elapsed();
             log::info!(
                 action = "AndaDB::create_collection",
@@ -1191,7 +1174,7 @@ impl AndaDB {
             // available and no fresh writer can open over the same prefix.
             let drop_result = match &collection {
                 Some(collection) => collection.drop_data().await,
-                None => self.drop_collection_prefix(name).await,
+                None => self.inner.storage.drop_prefix(name).await,
             };
 
             if let Err(err) = drop_result {
@@ -1234,6 +1217,12 @@ impl AndaDB {
     /// # Returns
     /// A Result indicating success or an error
     pub async fn flush_metadata(&self) -> Result<(), DBError> {
+        self.persist_metadata(None).await
+    }
+
+    /// Commit a new registration in the snapshot first. The name lock keeps
+    /// other lifecycle operations on this collection out until publication.
+    async fn persist_metadata(&self, registering: Option<&str>) -> Result<(), DBError> {
         // Keep the lock across snapshot creation and the durable write. In
         // particular, do not clone `metadata` before awaiting this guard: an
         // older waiter must observe changes made while it was queued instead
@@ -1242,7 +1231,7 @@ impl AndaDB {
         // Version and snapshot are taken under the same lock the mutators
         // bump under (`update_metadata`), so the version describes exactly
         // this snapshot.
-        let (version, metadata) = {
+        let (version, mut metadata) = {
             let metadata = self.inner.metadata.read();
             (
                 self.inner.metadata_version.load(Ordering::Acquire),
@@ -1250,13 +1239,20 @@ impl AndaDB {
             )
         };
 
-        if self.inner.saved_metadata_version.load(Ordering::Acquire) >= version {
+        if let Some(name) = registering {
+            metadata.register_collection(name);
+        } else if self.inner.saved_metadata_version.load(Ordering::Acquire) >= version {
             return Ok(());
         }
         self.inner
             .storage
             .put(Self::METADATA_PATH, &metadata, None)
             .await?;
+        if let Some(name) = registering {
+            // Only merge the durable registration. Other names and
+            // extensions may have changed during the PUT and stay dirty.
+            self.inner.metadata.write().register_collection(name);
+        }
         // Claimed only after the PUT succeeded: a failed or cancelled write
         // leaves the version unclaimed, so the next flush (or a
         // `delete_collection` retry) writes the snapshot again.
@@ -2030,9 +2026,8 @@ mod tests {
 
     /// Regression (P0-05): different collection names use independent
     /// lifecycle locks, but their full-database metadata snapshots must still
-    /// be persisted in one global order. The backing store below holds x's old
-    /// `{x}` PUT while y is registered in memory. Without the flush gate, y's
-    /// `{x,y}` PUT overtakes it and the released `{x}` PUT wins last.
+    /// be persisted in one global order. While x's PUT is blocked, y must
+    /// wait for it and include x in its own snapshot.
     #[tokio::test]
     async fn test_different_collection_registrations_serialize_db_metadata_puts() {
         const DB_NAME: &str = "metadata_race_db";
@@ -2099,9 +2094,7 @@ mod tests {
             ..FaultRule::fail_once(FaultOp::Put, metadata_path.clone())
         });
 
-        // Register x and poll through to its blocked db_meta PUT. The payload
-        // has already been serialized here, so it is permanently the old
-        // `{x}` snapshot even though y will be registered before release.
+        // Register x and poll through to its blocked db_meta PUT.
         let mut x_registration = Box::pin(db.register_created_collection(x, async |_| Ok(())));
         assert!(matches!(
             futures::poll!(x_registration.as_mut()),
@@ -2109,7 +2102,7 @@ mod tests {
         ));
         assert_eq!(metadata_puts(), 1);
 
-        // Registration of another name reaches flush_metadata in the same
+        // Registration of another name reaches the metadata gate in the same
         // poll, but must wait on x's gate instead of issuing an overtaking PUT.
         let mut y_registration = Box::pin(db.register_created_collection(y, async |_| Ok(())));
         assert!(matches!(
@@ -2117,7 +2110,10 @@ mod tests {
             Poll::Pending
         ));
         let both = BTreeSet::from(["x".to_string(), "y".to_string()]);
-        assert_eq!(db.metadata().collections, both);
+        assert!(db.metadata().collections.is_empty());
+        assert!(db.get_open_collection("x").is_none());
+        assert!(db.get_open_collection("y").is_none());
+        db.set_extension("during_registration".into(), FieldValue::U64(42));
         assert_eq!(
             metadata_puts(),
             1,
@@ -2127,6 +2123,7 @@ mod tests {
         gate.release();
         let x = x_registration.await.unwrap();
         let y = y_registration.await.unwrap();
+        assert_eq!(db.metadata().collections, both);
         assert_eq!(metadata_puts(), 2);
 
         // Simulate a crash: do not call close/flush on the original instance.
@@ -2137,6 +2134,10 @@ mod tests {
         drop(db);
         let reopened = AndaDB::open(object_store, config).await.unwrap();
         assert_eq!(reopened.metadata().collections, both);
+        assert_eq!(
+            reopened.get_extension("during_registration"),
+            Some(FieldValue::U64(42))
+        );
         reopened
             .open_collection("x".to_string(), async |_| Ok(()))
             .await

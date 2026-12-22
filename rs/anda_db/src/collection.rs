@@ -220,8 +220,7 @@ impl IndexRegistry {
 /// in ascending id order — the direction decides *which* ids a bounded query
 /// selects, not how they are ordered. Walks over the id set and over equality
 /// postings run in the requested direction and stop early; a B-tree range scan
-/// walks the *key* space, whose order is not id order, so it is evaluated in
-/// full and trimmed afterwards.
+/// visits each matching key and keeps a bounded page across its postings.
 ///
 /// Deriving it from the filter instead is what made 0.11.0 return opposite
 /// pages for the same predicate depending on where it sat: a bare
@@ -388,7 +387,7 @@ impl Debug for Collection {
 
 impl Collection {
     /// Path to the collection metadata file
-    pub(crate) const METADATA_PATH: &'static str = "meta.cbor";
+    const METADATA_PATH: &'static str = "meta.cbor";
 
     /// Path to the document IDs bitmap file
     const IDS_PATH: &'static str = "ids.cbor";

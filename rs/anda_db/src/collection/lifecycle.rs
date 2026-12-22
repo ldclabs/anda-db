@@ -55,10 +55,13 @@ impl Collection {
             // recorded this name as pending before calling this.
             let metadata_version = storage.create(Self::METADATA_PATH, &metadata).await?;
             let ids_data = Treemap::new().serialize::<Portable>();
-            let (ids_version, ()) = try_join_await!(
+            // Drain both PUTs before a retry can start clearing this prefix.
+            let (ids_version, stored) = futures::join!(
                 storage.create(Self::IDS_PATH, &ids_data),
                 storage.store_metadata(0, unix_ms()),
-            )?;
+            );
+            let ids_version = ids_version?;
+            stored?;
 
             Ok(Self::from_snapshot(
                 &db,

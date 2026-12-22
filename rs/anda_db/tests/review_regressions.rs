@@ -1132,6 +1132,88 @@ async fn unregistered_collections_are_never_cleared_implicitly() {
     db.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn creation_preserves_unregistered_data_without_collection_metadata() {
+    let store = Arc::new(InMemory::new());
+    let db = AndaDB::connect(store.clone(), cfg()).await.unwrap();
+    let path = Path::from("reviewdb/docs/data/1.cbor");
+    store
+        .put(&path, b"old document".to_vec().into())
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        indexed(&db).await,
+        Err(DBError::AlreadyExists { .. })
+    ));
+    assert!(!db.metadata().pending_collections.contains("docs"));
+    assert!(store.head(&path).await.is_ok());
+    db.delete_collection("docs").await.unwrap();
+    assert!(indexed(&db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_creation_drains_outstanding_writes_before_retry() {
+    let (store, faults) = FaultStore::wrap(InMemory::new());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    let gate = FaultGate::new();
+    faults.push_rule(FaultRule {
+        kind: FaultKind::PauseBefore(gate.clone()),
+        ..FaultRule::fail_once(FaultOp::Put, "docs/ids.cbor")
+    });
+    faults.push_rule(FaultRule::fail_once(FaultOp::Put, "docs/storage_meta.cbor"));
+    let mut creating = Box::pin(indexed(&db));
+    tokio::select! {
+        _ = gate.wait_entered() => {}
+        result = &mut creating => panic!("returned with a PUT pending: {result:?}"),
+    }
+    assert!(futures::poll!(&mut creating).is_pending());
+    gate.release();
+    assert!(creating.await.is_err());
+    assert!(indexed(&db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retried_creation_survives_crash_after_failed_registration() {
+    let backend = Arc::new(InMemory::new());
+    let (store, faults) = FaultStore::wrap(backend.clone());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    // Persist the pending marker, then fail the final registration.
+    faults.push_rule(FaultRule {
+        skip: 1,
+        ..FaultRule::fail_once(FaultOp::Put, "db_meta.cbor")
+    });
+    assert!(indexed(&db).await.is_err());
+    assert!(db.get_open_collection("docs").is_none());
+    let c = indexed(&db).await.unwrap();
+    let id = c.add_from(&doc("kept", "body")).await.unwrap();
+    c.flush(unix_ms()).await.unwrap();
+    drop((c, db));
+
+    let db = AndaDB::connect(backend, cfg()).await.unwrap();
+    let c = indexed(&db).await.unwrap();
+    assert_eq!(c.query_all_ids(eq("kept")).await.unwrap(), [id]);
+}
+
+#[tokio::test]
+async fn cleanup_after_lost_registration_ack_is_recoverable() {
+    let backend = Arc::new(InMemory::new());
+    let (store, faults) = FaultStore::wrap(backend.clone());
+    let db = AndaDB::connect(Arc::new(store), cfg()).await.unwrap();
+    faults.push_rule(FaultRule {
+        skip: 1,
+        kind: FaultKind::ErrorAfter,
+        ..FaultRule::fail_once(FaultOp::Put, "db_meta.cbor")
+    });
+    assert!(indexed(&db).await.is_err());
+    // Stop after the retry cleared the prefix, before recreating it.
+    faults.push_rule(FaultRule::fail_once(FaultOp::Put, "docs/meta.cbor"));
+    assert!(indexed(&db).await.is_err());
+    drop(db);
+    let db = AndaDB::connect(backend, cfg()).await.unwrap();
+    assert!(indexed(&db).await.unwrap().is_empty());
+}
+
 /// A written document used to leave the cache, so reading it back and every
 /// update of the same document started with a fetch.
 #[tokio::test]

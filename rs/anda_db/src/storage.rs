@@ -675,6 +675,8 @@ impl Storage {
     ///
     /// Objects that start with the zstd magic bytes are transparently
     /// decompressed; see the round-trip caveat on [`Storage::put_bytes`].
+    /// Both encoded and decoded bytes have the same limit, at least 256 MiB,
+    /// to accommodate objects written with the former streaming API.
     ///
     /// # Arguments
     ///
@@ -684,9 +686,13 @@ impl Storage {
     ///
     /// Returns `DBError` if the object is not found or fetching fails.
     pub async fn fetch_bytes(&self, doc_path: &str) -> Result<(Bytes, ObjectVersion), DBError> {
-        let path = self.full_path(doc_path);
-        // Try to get the document
-        self.inner_fetch(&path).await
+        self.inner_fetch_with_budget(&self.full_path(doc_path), Some(self.raw_object_limit()))
+            .await
+    }
+
+    fn raw_object_limit(&self) -> usize {
+        self.internal_object_limit()
+            .max(self.max_small_object_size().saturating_mul(16))
     }
 
     fn internal_object_limit(&self) -> usize {
@@ -742,11 +748,7 @@ impl Storage {
             || (self.inner.metadata.config.max_small_object_size as u64).saturating_mul(16),
             |limit| limit as u64,
         );
-        let raw_limit: usize = internal_budget.unwrap_or_else(|| {
-            usize::try_from(max_decompress_size)
-                .unwrap_or(usize::MAX)
-                .max(self.internal_object_limit())
-        });
+        let raw_limit = internal_budget.unwrap_or_else(|| self.raw_object_limit());
         if size > raw_limit as u64 {
             return Err(DBError::PayloadTooLarge {
                 path: path.to_string(),
@@ -1995,8 +1997,18 @@ mod tests {
     async fn reads_reject_trailing_bytes_after_unknown_size_zstd_frame() {
         use zstd_safe::zstd_sys::ZSTD_EndDirective::{ZSTD_e_continue, ZSTD_e_end};
 
-        let storage = create_test_storage().await;
-        let payload = vec![b'z'; 4096];
+        // A legacy stream could exceed the document decompression limit.
+        let storage = Storage::connect(
+            "legacy_stream".into(),
+            Arc::new(InMemory::new()),
+            StorageConfig {
+                max_small_object_size: 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let payload = vec![b'z'; 64 * 1024];
         // What `stream_writer` stored before 0.15: the encoder did not know
         // the size when it wrote the frame header.
         let mut unknown_size_frame = Vec::with_capacity(4096);

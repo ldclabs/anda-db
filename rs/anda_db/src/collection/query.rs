@@ -426,8 +426,8 @@ impl Collection {
     /// `And([user Eq u, _id Lt cursor])` page identically here, and
     /// [`Collection::query_last_ids`] returns the other end for both. `_id`
     /// scans walk in the direction the method asks for and stop after one
-    /// page; a B-tree field filter is evaluated in full (its key order is not
-    /// id order) and trimmed to the requested end afterwards.
+    /// page. A B-tree range visits every matching key and keeps the requested
+    /// end of the union of its postings.
     ///
     /// # Limit semantics
     ///
@@ -721,14 +721,14 @@ impl Collection {
             return Ok(page);
         }
         if let Filter::Field((name, query)) = filter {
-            // One range needs no id set.
+            let index = self.filter_index(name)?;
+            if limit > 0 {
+                return self.range_page(index, query, limit, order, stats);
+            }
             let settled = self.settled_below();
-            let mut ids = Self::scan_field(self.filter_index(name)?, query, stats)?;
+            let mut ids = Self::scan_field(index, query, stats)?;
             if ids.last().is_some_and(|last| *last >= settled) {
                 ids.retain(|id| *id < settled || self.contains(*id));
-            }
-            if limit > 0 && ids.len() > limit {
-                ids = order.slice(&ids, limit).to_vec();
             }
             return Ok(ids);
         }
@@ -869,6 +869,49 @@ impl Collection {
             ids.and_inplace(within);
         }
         Ok(ids)
+    }
+
+    /// Key order differs from id order, but each posting is sorted. Once an
+    /// id falls outside a full page, the rest of that posting does too.
+    fn range_page(
+        &self,
+        index: &BTree,
+        query: &RangeQuery<Fv>,
+        limit: usize,
+        order: ScanOrder,
+        stats: &mut QueryStats,
+    ) -> Result<Vec<DocumentId>, DBError> {
+        let settled = self.settled_below();
+        let mut page = BTreeSet::new();
+        index.try_range_query_ids(query.clone(), order.is_descending(), |mut posting| {
+            stats.index_keys += 1;
+            while let Some((&id, rest)) = match order {
+                ScanOrder::Ascending => posting.split_first(),
+                ScanOrder::Descending => posting.split_last(),
+            } {
+                stats.posting_ids += 1;
+                if page.len() == limit {
+                    match order {
+                        ScanOrder::Ascending if page.last() <= Some(&id) => break,
+                        ScanOrder::Descending if page.first() >= Some(&id) => break,
+                        _ => {}
+                    }
+                }
+                if id < settled || self.contains(id) {
+                    page.insert(id);
+                    if page.len() > limit {
+                        match order {
+                            ScanOrder::Ascending => page.pop_last(),
+                            ScanOrder::Descending => page.pop_first(),
+                        };
+                    }
+                }
+                posting = rest;
+            }
+            true
+        })?;
+        stats.peak_intermediate_ids = stats.peak_intermediate_ids.max(page.len());
+        Ok(page.into_iter().collect())
     }
 
     /// The ids a range query matches, ascending.

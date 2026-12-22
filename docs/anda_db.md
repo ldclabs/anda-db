@@ -373,6 +373,11 @@ Every object is written and read as a whole. `StorageConfig.max_small_object_siz
 limits documents and other objects written by `put` or `put_bytes`, before
 compression. Store large application data in the object store directly.
 
+`Storage::fetch_bytes` can read objects written by the former `stream_writer`.
+Both the stored bytes and the decompressed result must fit within
+`max(256 MiB, 16 × max_small_object_size)`. This covers the old default stream
+limit. For larger custom streams, read the object directly from the backend.
+
 Internal index buckets/manifests, HNSW objects and the collection ID bitmap use
 an independent `max(256 MiB, max_small_object_size)` encoded/plaintext budget,
 shared by their read and write paths. A repeated B-Tree key can therefore grow
@@ -538,10 +543,11 @@ reopening refreshes its CAS token.
 Creating and deleting a collection survives a crash as well. The database
 metadata records the name as pending (`DBMetadata::pending_collections`) before
 the first object is written, or together with the unregistration that precedes a
-deletion. The next creation of that name first deletes what was left behind.
-Objects under a name that is neither registered nor pending are never deleted
-implicitly: creating a collection there fails with `AlreadyExists`, and
-`delete_collection` removes them explicitly.
+deletion. The database exposes the new collection only after the collection and
+its registration are durable. A retry of a pending name clears the leftovers
+first. For any other unregistered name, even a single remaining document
+without `meta.cbor` causes creation to fail with `AlreadyExists`. Use
+`delete_collection` to remove those objects explicitly.
 
 Opening a relocated database adopts the requested prefix for database and
 collection paths; the persisted old database name cannot redirect operations.

@@ -153,8 +153,9 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   an index are private now; `BTreeIndexView`, `BM25IndexView` and `HnswIndexView`
   are gone. So are the unused streaming functions of `Storage` (`stream_reader`,
   `stream_writer`, their `_with_limit` variants, `to_writer`, `SingleWriter`,
-  `DEFAULT_STREAM_LIMIT`) and the `async-compression` dependency. What
-  `stream_writer` stored stays readable with `fetch_bytes`.
+  `DEFAULT_STREAM_LIMIT`) and the `async-compression` dependency. Use
+  `fetch_bytes` for legacy streams up to `max(256 MiB, 16 × max_small_object_size)`
+  in both stored and decompressed form.
   `StorageConfig::object_chunk_size` has no effect any more.
 - `anda_db`, `anda_db_schema`: collection reads decode a field declared as
   `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
