@@ -126,18 +126,17 @@ fn last_id_removal_never_exposes_empty_postings_or_rejects_same_id_reinsertion()
 fn purge_cannot_remove_both_sides_of_a_batch_update() {
     let index = BTreeIndex::<u64, u64>::new("replace".into(), None);
     let ids = BTreeSet::from([1]);
-    let start = Barrier::new(2);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            start.wait();
-            for _ in 0..1000 {
+        let updates = scope.spawn(|| {
+            for _ in 0..20_000 {
                 index.insert(1, 10, 1).unwrap();
                 index.batch_update(1, vec![10], vec![20], 2).unwrap();
                 index.remove(1, 20, 3);
             }
         });
-        start.wait();
-        for _ in 0..1000 {
+        // Purge for as long as the updates run: a fixed number of purges is
+        // often over before one lands between the two halves of an update.
+        while !updates.is_finished() {
             assert!(
                 index.purge_ids(&ids, 4) <= 1,
                 "purged both old and new keys"

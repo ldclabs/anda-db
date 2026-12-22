@@ -60,8 +60,15 @@ that adds it.
   slower than one thread, and needed rechecks for every interleaving.
   `insert_array` now inserts all values or none, where a serialization failure
   or a concurrent uniqueness conflict used to leave a prefix behind.
+  `batch_update` holds the lock across its insertion and removal, so a purge of
+  the same document can no longer run in between and drop both the old and the
+  new value.
 - `anda_db_btree`: added `BTreeIndex::purge_ids`, which removes documents with
   unknown field values in one pass; `BTree::purge_ids` in `anda_db` uses it.
+- `anda_db`: a page of an AND of indexed equalities and an `_id` list walks the
+  list and looks each id up in the posting when the list is the shorter of the
+  two, instead of scanning the posting between the smallest and largest listed
+  id. `QueryStats` counts these lookups as `membership_probes`.
 - `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
   a typed or `Json` field either stores what they stand for or fails, as the
   CBOR route does. Some of these writes used to store the marker's internal
