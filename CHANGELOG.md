@@ -206,8 +206,10 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   them took 420 ms and now take less than 1 ms; 5,000 objects of 20 KB took 440 to
   620 ms and now take 170 to 220 ms.
 - `anda_db_server`, `anda_cognitive_nexus_server`: collect garbage in the
-  background after opening a local store. Nothing in this workspace called it
-  before, so payloads left by a crash were never reclaimed.
+  background after opening a local store, only under the databases they opened,
+  because another process may be writing other databases in the same directory.
+  Nothing in this workspace called it before, so payloads left by a crash were
+  never reclaimed.
 - `anda_object_store`: a read whose payload was replaced meanwhile takes the newer
   commit from the cache, and retries for as long as the key keeps changing
   instead of once.

@@ -82,6 +82,9 @@ after it means the put took effect; torn reads are impossible because readers
 resolve the pointer and then read an immutable object. Replaced payloads are
 deleted best-effort. An interrupted write can leave one behind, which
 `collect_garbage` reclaims; run it in the background after opening a store.
+It covers the whole store and may delete a payload that another process is
+about to commit. If other processes write other databases in the same store, use
+`collect_garbage_with_options` with your database name as the `prefix`.
 
 ETags are opaque commit identities derived from fresh generation ids, not
 content hashes, so identical payloads written by successive commits get

@@ -193,5 +193,6 @@ the [core reference](anda_db_quick_ref.md#index-configuration-and-maintenance).
 `collect_garbage_with_options(GarbageCollectionOptions)` for unreferenced
 payload generations, which an interrupted write can leave behind. Readers and
 writers of the same instance may run concurrently, so run it in the background
-after opening; another process must not write. A logical prefix limits its
-scope. Garbage collection is not a replacement for collection recovery.
+after opening; no other process may write what it covers. If other processes
+write other databases in the same store, set `prefix` to your database name.
+Garbage collection is not a replacement for collection recovery.
