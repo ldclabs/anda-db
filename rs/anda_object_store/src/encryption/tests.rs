@@ -897,6 +897,46 @@ async fn stripped_metadata_auth_is_rejected() {
 }
 
 #[tokio::test]
+async fn stripped_inline_metadata_auth_is_rejected() {
+    for payload in [&b""[..], b"small secret"] {
+        let inner = InMemory::new();
+        let storage = EncryptedStoreBuilder::with_secret(inner.clone(), 100, [0u8; 32]).build();
+        let location = Path::from("stripped-inline");
+        storage.put(&location, payload.into()).await.unwrap();
+
+        // Strip every post-legacy field except `inline`, attempting a
+        // downgrade to unauthenticated legacy metadata.
+        let mut meta = read_meta(&inner, &location).await;
+        assert!(meta.inline.is_some());
+        meta.auth_nonce = None;
+        meta.auth_tag = None;
+        meta.chunk_aad_version = None;
+        meta.generation = None;
+        meta.committed_at_ms = None;
+        let mut stripped = Vec::new();
+        cbor2::to_writer(&meta, &mut stripped).unwrap();
+        inner
+            .put(&Path::from("meta/stripped-inline"), stripped.into())
+            .await
+            .unwrap();
+
+        let reopened = EncryptedStoreBuilder::with_secret(inner, 100, [0u8; 32]).build();
+        for err in [
+            reopened.get(&location).await.unwrap_err(),
+            reopened
+                .copy(&location, &Path::from("resealed"))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                err.to_string().contains("stripped metadata authentication"),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_mode_rejects_legacy_metadata() {
     let inner = InMemory::new();
     let legacy = Path::from("strict-legacy");

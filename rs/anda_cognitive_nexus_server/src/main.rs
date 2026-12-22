@@ -187,15 +187,15 @@ async fn main() -> Result<(), BoxError> {
         })
     });
 
-    if let Some(store) = backend.local.clone() {
+    let gc_task = backend.local.clone().map(|store| {
         let cancel = background_cancel.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = cancel.cancelled() => {}
                 _ = collect_garbage(store) => {}
             }
-        });
-    }
+        })
+    });
 
     log::warn!(
         "{APP_NAME}@{APP_VERSION} listening on {:?}",
@@ -218,6 +218,9 @@ async fn main() -> Result<(), BoxError> {
     executions.admission.cancel();
     stop_accepting.cancel();
     background_cancel.cancel();
+    if let Some(task) = gc_task {
+        let _ = task.await;
+    }
     let deadline =
         tokio::time::Instant::now() + Duration::from_secs(cli.shutdown_drain_timeout_secs.max(1));
     let server_result = match server_event {

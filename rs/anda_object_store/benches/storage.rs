@@ -353,13 +353,19 @@ fn main() {
         .iter()
         .filter(|(op, _)| *op == FaultOp::Copy)
         .count();
-    let generations = runtime
+    let generations: Vec<_> = runtime
         .block_on(
             copy_backend
-                .list(Some(&Path::from("gen/copy/target")))
+                .list(Some(&Path::from("gen/copy")))
                 .try_collect::<Vec<_>>(),
         )
-        .unwrap();
+        .unwrap()
+        .into_iter()
+        .filter(|meta| {
+            let path = meta.location.as_ref();
+            path.starts_with("gen/copy/target.") || path.starts_with("gen/copy/target/")
+        })
+        .collect();
     eprintln!(
         "conditional_copy: attempts=17, backend_copies={copies}, target_generations={}, target_payload_bytes={}",
         generations.len(),

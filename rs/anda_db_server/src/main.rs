@@ -161,17 +161,23 @@ async fn main() -> Result<(), BoxError> {
     .await
     .map_err(|err| err.message)?;
 
-    if let Some(store) = local {
-        tokio::spawn(collect_garbage(store));
-    }
-
-    let app = build_router(state.clone());
-    log::warn!("{APP_NAME}@{APP_VERSION} listening on {addr:?}");
-
     // A termination signal cancels the token; graceful shutdown then drains
     // in-flight connections, bounded by `shutdown_timeout_secs` so a hung
     // client cannot keep the process alive forever.
     let shutdown = CancellationToken::new();
+    let gc_task = local.map(|store| {
+        let cancel = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = collect_garbage(store) => {}
+            }
+        })
+    });
+
+    let app = build_router(state.clone());
+    log::warn!("{APP_NAME}@{APP_VERSION} listening on {addr:?}");
+
     tokio::spawn({
         let shutdown = shutdown.clone();
         let state = state.clone();
@@ -200,6 +206,13 @@ async fn main() -> Result<(), BoxError> {
             Ok(())
         }
     };
+
+    // Stop background garbage collection before final flush/close, including
+    // when the server loop exits with an error without a termination signal.
+    shutdown.cancel();
+    if let Some(task) = gc_task {
+        let _ = task.await;
+    }
 
     // Drain tracked mutations, then flush and close every open database even
     // when the server loop returned an error. `shutdown` enforces its own

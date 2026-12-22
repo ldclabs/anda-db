@@ -557,15 +557,17 @@ fn verify_metadata(
     let (nonce, tag) = match (meta.auth_nonce.as_ref(), meta.auth_tag.as_ref()) {
         (Some(nonce), Some(tag)) => (nonce, tag),
         (None, None) => {
-            // `chunk_aad_version` and the generation pointer were introduced
-            // together with (or after) metadata authentication: every writer
-            // that records them also seals the document. Their presence
-            // without authentication fields therefore means the fields were
-            // stripped (a downgrade attack) or the document is corrupted —
-            // never genuine legacy metadata.
+            // `chunk_aad_version`, the generation pointer, the commit
+            // timestamp and inline payloads were introduced together with (or
+            // after) metadata authentication: every writer that records them
+            // also seals the document. Their presence without authentication
+            // fields therefore means the fields were stripped (a downgrade
+            // attack) or the document is corrupted — never genuine legacy
+            // metadata.
             if meta.chunk_aad_version.is_some()
                 || meta.generation.is_some()
                 || meta.committed_at_ms.is_some()
+                || meta.inline.is_some()
             {
                 return Err(Error::Generic {
                     store: "EncryptedStore",
