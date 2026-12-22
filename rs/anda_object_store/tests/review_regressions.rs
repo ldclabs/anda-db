@@ -3,7 +3,7 @@ use anda_object_store::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, stream::BoxStream};
 use object_store::{memory::InMemory, path::Path, *};
 use std::{
     sync::{
@@ -1940,5 +1940,30 @@ async fn cached_commits_deletes_and_heads_skip_metadata_reads() {
             store.head(&path).await,
             Err(Error::NotFound { .. })
         ));
+    }
+}
+
+#[tokio::test]
+async fn damaged_payload_is_an_error_instead_of_short_data() {
+    let path = Path::from("damaged/object");
+    let size = 64 * 1024;
+    for keep in [0, 100] {
+        let backend = InMemory::new();
+        let plain = MetaStoreBuilder::new(backend.clone(), 10).build();
+        plain.put(&path, vec![7; size].into()).await.unwrap();
+        let payload = backend
+            .list(Some(&Path::from("gen")))
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .location;
+        backend.put(&payload, vec![7; keep].into()).await.unwrap();
+
+        let err = plain.get(&path).await.unwrap_err();
+        assert!(err.to_string().contains("payload size"), "{err}");
+        let full = 0..size as u64;
+        assert!(plain.get_range(&path, full.clone()).await.is_err());
+        assert!(plain.get_ranges(&path, &[full]).await.is_err());
     }
 }

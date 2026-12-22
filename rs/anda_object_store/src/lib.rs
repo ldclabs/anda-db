@@ -359,6 +359,15 @@ impl<T: ObjectStore> MetaStore<T> {
             .inner
             .payload_path(location, meta.generation.as_deref());
         let mut res = self.inner.store.get_opts(&payload_path, options).await?;
+        // A generation is immutable, so another size means a damaged payload,
+        // for example after a power failure without fsync. The pre-0.10 layout
+        // overwrote payloads in place and can legitimately disagree.
+        if meta.generation.is_some() && res.meta.size != meta.size {
+            return Err(limit_error(
+                "MetaStore",
+                "payload size does not match its metadata",
+            ));
+        }
         res.meta = object.unwrap_or_else(|| backend_object_meta(location, &*meta, &res.meta));
         Ok(res)
     }
@@ -455,7 +464,19 @@ impl<T: ObjectStore> ObjectStore for MetaStore<T> {
                 let payload_path = self
                     .inner
                     .payload_path(location, meta.generation.as_deref());
-                self.inner.store.get_ranges(&payload_path, ranges).await
+                let data = self.inner.store.get_ranges(&payload_path, ranges).await?;
+                // Every range lies within the committed size.
+                if data
+                    .iter()
+                    .zip(ranges)
+                    .any(|(data, range)| data.len() as u64 != range.end - range.start)
+                {
+                    return Err(limit_error(
+                        "MetaStore",
+                        "payload size does not match its metadata",
+                    ));
+                }
+                Ok(data)
             })
             .await
     }
