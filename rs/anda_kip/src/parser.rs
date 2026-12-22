@@ -940,9 +940,13 @@ mod tests {
         assert_eq!(unquote_str(r#""\u+041""#), None);
         assert_eq!(unquote_str(r#""\u-041""#), None);
         assert_eq!(unquote_str(r#""\u 041""#), None);
+        // Lone or unpaired surrogates are invalid Unicode scalar values.
+        assert_eq!(unquote_str(r#""\uD800""#), None);
+        assert_eq!(unquote_str(r#""\uDC00""#), None);
+        assert_eq!(unquote_str(r#""\uD83D\u0041""#), None);
         // Valid escapes (including surrogate pairs) still decode.
-        assert_eq!(unquote_str(r#""A""#), Some("A".to_string()));
-        assert_eq!(unquote_str(r#""😀""#), Some("😀".to_string()));
+        assert_eq!(unquote_str(r#""\u0041""#), Some("A".to_string()));
+        assert_eq!(unquote_str(r#""\uD83D\uDE00""#), Some("😀".to_string()));
     }
 
     #[test]
