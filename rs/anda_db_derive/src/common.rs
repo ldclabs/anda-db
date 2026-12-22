@@ -1124,7 +1124,8 @@ pub fn is_bytes_type(ty: &Type) -> bool {
         "ByteBufB64",
         "ByteArrayB64",
     ];
-    match peel_wrappers(ty) {
+    let ty = peel_wrappers(ty);
+    match ty {
         Type::Slice(slice) => is_u8_type(&slice.elem),
         Type::Array(array) => is_u8_type(&array.elem),
         Type::Path(type_path) if is_named(ty, &["Vec"]) => type_path
@@ -1133,7 +1134,7 @@ pub fn is_bytes_type(ty: &Type) -> bool {
             .last()
             .and_then(first_type_argument)
             .is_some_and(is_u8_type),
-        ty => is_named(ty, BYTES),
+        _ => is_named(ty, BYTES),
     }
 }
 
@@ -1876,6 +1877,19 @@ mod tests {
         assert!(is_signed_integer_type(&isize_ty));
         assert!(!is_signed_integer_type(&u64_ty));
         assert!(is_bytes_type(&vec_u8_ty));
+        let box_vec_u8_ty: Type = parse_quote!(Box<Vec<u8>>);
+        let ref_vec_u8_ty: Type = parse_quote!(&Vec<u8>);
+        let arc_vec_u8_ty: Type = parse_quote!(Arc<Vec<u8>>);
+        let box_vec_u64_ty: Type = parse_quote!(Box<Vec<u64>>);
+        assert!(is_bytes_type(&box_vec_u8_ty));
+        assert!(is_bytes_type(&ref_vec_u8_ty));
+        assert!(is_bytes_type(&arc_vec_u8_ty));
+        assert!(!is_bytes_type(&box_vec_u64_ty));
+        let map_wrapped_vec_u8_ty: Type = parse_quote!(BTreeMap<Box<Vec<u8>>, u64>);
+        assert!(
+            tokens(dft(&map_wrapped_vec_u8_ty).unwrap())
+                .contains(":: anda_db_schema :: FieldKey :: from (b\"*\")")
+        );
         assert!(is_bytes_type(&bytes_ty));
         let u8_array_ty: Type = parse_quote!([u8; 4]);
         assert!(is_bytes_type(&u8_array_ty));

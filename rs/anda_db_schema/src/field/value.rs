@@ -774,7 +774,11 @@ pub fn vector_from_f64(v: Vec<f64>) -> Vector {
 
 /// The form of a [`Vector`] in a stored document.
 pub(crate) fn vector_to_le_bytes(vector: &[bf16]) -> Vec<u8> {
-    vector.iter().flat_map(|v| v.to_le_bytes()).collect()
+    let mut bytes = vec![0; vector.len() * 2];
+    for (bytes, value) in bytes.as_chunks_mut().0.iter_mut().zip(vector) {
+        *bytes = value.to_le_bytes();
+    }
+    bytes
 }
 
 /// The inverse of [`vector_to_le_bytes`]; `None` for half a component.
