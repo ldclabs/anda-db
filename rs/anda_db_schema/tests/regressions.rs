@@ -743,6 +743,7 @@ fn from_stored_agrees_with_schema_less_decoding() {
         Cbor::Array(vec![1.into(), (-1).into()]),
         Cbor::Array(vec![1.into(), 1.5.into()]),
         Cbor::Array(vec![1.into(), Cbor::Null]),
+        Cbor::Array(vec![Cbor::Tag(1, Box::new(1.into()))]),
         Cbor::Array(vec![good.clone()]),
         Cbor::Bytes(vec![1, 2, 3]),
         "text".into(),
@@ -829,4 +830,13 @@ fn stored_vectors_are_little_endian_byte_strings() {
         doc.set_field("embedding", Fv::Bytes(vec![0x80, 0x3f]))
             .is_err()
     );
+
+    // Only top-level document fields use the packed form.
+    let mut invalid = owned;
+    let nested = schema.get_field("nested").unwrap().idx();
+    invalid.fields.insert(
+        nested,
+        Fv::Map([("v".into(), Fv::Bytes(vec![0x80, 0x3f]))].into()),
+    );
+    assert!(Document::try_from_doc(schema, invalid).is_err());
 }

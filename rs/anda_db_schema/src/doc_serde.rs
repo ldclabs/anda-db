@@ -387,9 +387,12 @@ fn value_before_key() -> SerError {
     ser::Error::custom("serialize_value called before serialize_key")
 }
 
-/// Writes one value as its declared type.
+type ValueSerializer<'a> = Serializer<'a, false>;
+type KeySerializer<'a> = Serializer<'a, true>;
+
+/// Writes one value as its declared type, or a map key.
 #[derive(Clone, Copy)]
-struct ValueSerializer<'a> {
+struct Serializer<'a, const MAP_KEY: bool> {
     /// `None` infers the type, as `FieldValue::try_from(Cbor)` does.
     ft: Option<&'a FieldType>,
     depth: usize,
@@ -398,7 +401,7 @@ struct ValueSerializer<'a> {
 static JSON: FieldType = FieldType::Json;
 static OPEN_MAP: BTreeMap<FieldKey, FieldType> = BTreeMap::new();
 
-impl<'a> ValueSerializer<'a> {
+impl<'a, const MAP_KEY: bool> Serializer<'a, MAP_KEY> {
     /// The declared type without its `Option` wrappers, once the depth is
     /// known to be within bounds.
     fn target(self) -> SerResult<Option<&'a FieldType>> {
@@ -444,6 +447,9 @@ impl<'a> ValueSerializer<'a> {
     fn array(self, len: usize) -> SerResult<ArrayWriter<'a>> {
         // `len` comes from an in-process `Serialize` impl, never from input.
         let items = match self.target()? {
+            // Byte strings are the only sequence-shaped keys. Collect the
+            // bytes directly instead of building a FieldValue per byte.
+            None if MAP_KEY => Items::Bytes(Vec::with_capacity(len)),
             None => Items::Values(&[], Vec::with_capacity(len)),
             Some(FieldType::Array(types)) => Items::Values(types, Vec::with_capacity(len)),
             Some(FieldType::Json) => Items::Json(Vec::with_capacity(len)),
@@ -499,7 +505,7 @@ impl<'a> ValueSerializer<'a> {
     }
 }
 
-impl<'a> ser::Serializer for ValueSerializer<'a> {
+impl<'a, const MAP_KEY: bool> ser::Serializer for Serializer<'a, MAP_KEY> {
     type Ok = FieldValue;
     type Error = SerError;
     type SerializeSeq = ArrayWriter<'a>;
@@ -867,9 +873,9 @@ impl ser::SerializeMap for MapWriter<'_> {
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> SerResult<()> {
         let depth = self.depth;
-        let key = match key.serialize(ValueSerializer { ft: None, depth })? {
+        let key = match key.serialize(KeySerializer { ft: None, depth })? {
             FieldValue::Text(key) => FieldKey::Text(key),
-            // Integers, and byte strings in either shape serde gives them.
+            FieldValue::Bytes(key) => FieldKey::Bytes(key),
             other => FieldKey::from_cbor(other.into())?,
         };
         self.pending = Some(key);

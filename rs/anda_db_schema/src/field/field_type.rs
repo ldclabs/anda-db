@@ -141,7 +141,7 @@ impl FieldType {
             _ => {}
         }
         if mode == ValueMode::Read {
-            self.normalize_read_back(&mut value);
+            self.normalize_read_back(&mut value, depth);
             self.validate_inner(&value)?;
             return Ok(value);
         }
@@ -441,7 +441,7 @@ impl FieldType {
     /// shapes). Composite and `Json` values never get here: `prepare`
     /// recurses into them itself. Anything else is left unchanged for the
     /// following validation to report.
-    fn normalize_read_back(&self, value: &mut FieldValue) {
+    fn normalize_read_back(&self, value: &mut FieldValue, depth: usize) {
         match self {
             FieldType::I64 => {
                 if let FieldValue::U64(v) = value
@@ -472,10 +472,13 @@ impl FieldType {
                 _ => {}
             },
             FieldType::Vector => {
-                if let FieldValue::Bytes(bytes) = value {
-                    if let Some(vector) = vector_from_le_bytes(bytes) {
-                        *value = FieldValue::Vector(vector);
-                    }
+                // Only top-level document fields are packed. Nested vectors
+                // are always stored as arrays of bit patterns.
+                if depth == 0
+                    && let FieldValue::Bytes(bytes) = value
+                    && let Some(vector) = vector_from_le_bytes(bytes)
+                {
+                    *value = FieldValue::Vector(vector);
                 } else if let FieldValue::Array(values) = value {
                     // This iterator pipeline benchmarks better with the
                     // workspace's size-optimized release profile. Reads

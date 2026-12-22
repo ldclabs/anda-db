@@ -223,8 +223,8 @@ impl<'de> de::Visitor<'de> for StoredVector {
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut access: A) -> Result<Fv, A::Error> {
         let mut vector = Vec::with_capacity(access.size_hint().unwrap_or(0).min(4096));
-        while let Some(bits) = access.next_element()? {
-            vector.push(bf16::from_bits(bits));
+        while let Some(component) = access.next_element_seed(StoredComponent)? {
+            vector.push(component);
         }
         Ok(Fv::Vector(vector))
     }
@@ -235,6 +235,30 @@ impl<'de> de::Visitor<'de> for StoredVector {
 
     fn visit_none<E>(self) -> Result<Fv, E> {
         Ok(Fv::Null)
+    }
+}
+
+/// A legacy array holds plain integers. Asking cbor2 for a `u16` would
+/// silently strip tags that generic `FieldValue` decoding rejects.
+struct StoredComponent;
+
+impl<'de> de::DeserializeSeed<'de> for StoredComponent {
+    type Value = bf16;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, input: D) -> Result<bf16, D::Error> {
+        input.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for StoredComponent {
+    type Value = bf16;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a bf16 bit pattern")
+    }
+
+    fn visit_u64<E: de::Error>(self, bits: u64) -> Result<bf16, E> {
+        u16::try_from(bits).map(bf16::from_bits).map_err(E::custom)
     }
 }
 
