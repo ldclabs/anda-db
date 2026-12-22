@@ -561,6 +561,12 @@ When the schema is at hand, read stored bytes with
 deserialization, except that a field declared as `Vector` is read straight
 into one, which makes documents with embeddings much cheaper to load.
 
+In CBOR, a document field that holds a `Vector` is a byte string of
+little-endian bf16 values. Without the schema it reads back as `Bytes`;
+`from_stored` and `Document::try_from_doc` restore the `Vector`, and also
+accept the array of integers that older documents hold. Vectors nested in a
+map or array, `FieldValue` on its own, and JSON output keep the integer array.
+
 ### 6.2 Construction
 
 ```rust

@@ -472,7 +472,11 @@ impl FieldType {
                 _ => {}
             },
             FieldType::Vector => {
-                if let FieldValue::Array(values) = value {
+                if let FieldValue::Bytes(bytes) = value {
+                    if let Some(vector) = vector_from_le_bytes(bytes) {
+                        *value = FieldValue::Vector(vector);
+                    }
+                } else if let FieldValue::Array(values) = value {
                     // This iterator pipeline benchmarks better with the
                     // workspace's size-optimized release profile. Reads
                     // validate after normalization, avoiding a second scan.

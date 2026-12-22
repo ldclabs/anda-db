@@ -17,7 +17,7 @@ pub use value::{FieldValue, vector_from_f32, vector_from_f64};
 
 pub(crate) use budget::check_conversion_depth;
 pub(crate) use key::{check_required_keys, map_value_type};
-pub(crate) use value::exact_f32_from_integer;
+pub(crate) use value::{exact_f32_from_integer, vector_from_le_bytes, vector_to_le_bytes};
 
 use field_type::{ValueMode, is_f32_read_back};
 use key::check_wildcard_key;

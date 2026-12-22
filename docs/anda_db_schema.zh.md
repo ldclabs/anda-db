@@ -458,6 +458,8 @@ pub type   DocumentId = u64;
 
 `Document` 是运行时操作接口（可逐字段对照 Schema 进行实时校验）。`DocumentOwned` 是磁盘存储与网络传输形态；其序列化结构为 `{ "f": IndexedFieldValues }` —— 采用单一短键以保持记录极度紧凑。从存储字节读取时，若已有 Schema，请使用 `DocumentOwned::from_stored(&schema, &bytes)`：结果与通用 CBOR 反序列化一致，但声明为 `Vector` 的字段会直接读成向量，加载带嵌入向量的文档要快得多。
 
+在 CBOR 中，文档里值为 `Vector` 的字段存储为小端 bf16 字节串。没有 Schema 时它会读回为 `Bytes`；`from_stored` 与 `Document::try_from_doc` 会将其还原为 `Vector`，并兼容旧文档中的整数数组。嵌套在 Map 或 Array 中的向量、单独序列化的 `FieldValue` 以及 JSON 输出仍使用整数数组。
+
 ### 6.2 构造
 
 ```rust

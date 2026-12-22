@@ -1,7 +1,7 @@
 //! Boundary regressions: exercise persisted data and the public API together.
 use anda_db_schema::{
     Cbor, Document, DocumentOwned, Fe, FieldKey, FieldValueBudget, Ft, Fv, Json,
-    MAX_CONVERSION_DEPTH, Schema,
+    MAX_CONVERSION_DEPTH, Schema, bf16,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -705,10 +705,16 @@ fn from_stored_agrees_with_schema_less_decoding() {
     let bits = |values: &[u64]| Cbor::Array(values.iter().map(|v| Cbor::from(*v)).collect());
 
     let good = bits(&[0, 0x3f80, 0x7fc0, 0xffff]);
-    for optional in [None, Some(Cbor::Null), Some(good.clone())] {
+    let packed = Cbor::Bytes(vec![0, 0, 0x80, 0x3f, 0xc0, 0x7f, 0xff, 0xff]);
+    for (embedding, optional) in [
+        (&packed, None),
+        (&good, Some(Cbor::Null)),
+        (&packed, Some(good.clone())),
+        (&good, Some(packed.clone())),
+    ] {
         let mut fields = vec![
             (idx("_id"), 1.into()),
-            (idx("embedding"), good.clone()),
+            (idx("embedding"), embedding.clone()),
             (idx("note"), "text".into()),
         ];
         fields.extend(optional.map(|value| (idx("optional"), value)));
@@ -721,7 +727,11 @@ fn from_stored_agrees_with_schema_less_decoding() {
         assert!(expected.starts_with("Ok("), "{expected}");
         let doc = DocumentOwned::from_stored(&schema, &bytes).unwrap();
         let embedding = &doc.fields[&schema.get_field("embedding").unwrap().idx()];
-        assert!(matches!(embedding, Fv::Vector(v) if v.len() == 4));
+        let Fv::Vector(embedding) = embedding else {
+            panic!("expected a Vector, got {embedding:?}");
+        };
+        let bits: Vec<u16> = embedding.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(bits, [0, 0x3f80, 0x7fc0, 0xffff]);
         for len in 0..bytes.len() {
             check(&bytes[..len]);
         }
@@ -734,7 +744,7 @@ fn from_stored_agrees_with_schema_less_decoding() {
         Cbor::Array(vec![1.into(), 1.5.into()]),
         Cbor::Array(vec![1.into(), Cbor::Null]),
         Cbor::Array(vec![good.clone()]),
-        Cbor::Bytes(vec![1, 2]),
+        Cbor::Bytes(vec![1, 2, 3]),
         "text".into(),
         Cbor::Map(vec![(1.into(), 1.into())]),
         Cbor::Tag(1, Box::new(good.clone())),
@@ -745,7 +755,9 @@ fn from_stored_agrees_with_schema_less_decoding() {
                 fields.push((idx("embedding"), good.clone()));
             }
             let doc = Cbor::Map(vec![("f".into(), Cbor::Map(fields))]);
-            check(&cbor2::to_vec(&doc).unwrap());
+            let result = check(&cbor2::to_vec(&doc).unwrap());
+            let null = matches!(bad, Cbor::Null) && name == "optional";
+            assert_eq!(result.starts_with("Ok("), null, "{name} {bad:?}: {result}");
         }
     }
 
@@ -762,4 +774,59 @@ fn from_stored_agrees_with_schema_less_decoding() {
     ] {
         assert!(check(&cbor2::to_vec(&doc).unwrap()).starts_with("undecodable"));
     }
+}
+
+/// The on-disk form of a vector: changing it needs a reader for this one.
+#[test]
+fn stored_vectors_are_little_endian_byte_strings() {
+    let vector = |values: &[f32]| Fv::Vector(values.iter().map(|v| bf16::from_f32(*v)).collect());
+    let mut builder = Schema::builder();
+    for (name, ft) in [
+        ("embedding", Ft::Vector),
+        ("optional", Ft::Option(Box::new(Ft::Vector))),
+        ("nested", map(&[("v", Ft::Vector)])),
+    ] {
+        builder
+            .add_field(Fe::new(name.into(), ft).unwrap())
+            .unwrap();
+    }
+    let schema = Arc::new(builder.build().unwrap());
+    let mut doc = Document::new(schema.clone());
+    let nested = Fv::Map([("v".into(), vector(&[1.0]))].into());
+    doc.set_field("_id", 7u64.into()).unwrap();
+    doc.set_field("embedding", vector(&[1.0, -2.0])).unwrap();
+    doc.set_field("optional", vector(&[])).unwrap();
+    doc.set_field("nested", nested).unwrap();
+
+    let bytes = cbor2::to_vec(&doc).unwrap();
+    let idx = |name: &str| Cbor::from(schema.get_field(name).unwrap().idx() as u64);
+    let nested = Cbor::Map(vec![("v".into(), Cbor::Array(vec![0x3f80.into()]))]);
+    let expected = Cbor::Map(vec![(
+        "f".into(),
+        Cbor::Map(vec![
+            (idx("_id"), 7.into()),
+            (idx("embedding"), Cbor::Bytes(vec![0x80, 0x3f, 0x00, 0xc0])),
+            (idx("optional"), Cbor::Bytes(vec![])),
+            (idx("nested"), nested),
+        ]),
+    )]);
+    assert_eq!(cbor2::from_slice::<Cbor>(&bytes).unwrap(), expected);
+    let owned = DocumentOwned::from(doc.clone());
+    assert_eq!(cbor2::to_vec(&owned).unwrap(), bytes);
+
+    // Both with and without the schema, as mutation intents are read.
+    for stored in [
+        DocumentOwned::from_stored(&schema, &bytes).unwrap(),
+        cbor2::from_slice(&bytes).unwrap(),
+        serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap(),
+    ] {
+        let read = Document::try_from_doc(schema.clone(), stored).unwrap();
+        assert_eq!(read.fields(), doc.fields());
+    }
+
+    // The packed form belongs to storage; it is not an input for a field.
+    assert!(
+        doc.set_field("embedding", Fv::Bytes(vec![0x80, 0x3f]))
+            .is_err()
+    );
 }

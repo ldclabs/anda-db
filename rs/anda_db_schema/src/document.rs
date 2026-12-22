@@ -3,10 +3,14 @@
 use serde::{
     Deserialize, Serialize,
     de::{self, DeserializeOwned},
+    ser::SerializeMap,
 };
 use std::{collections::btree_map::Entry, fmt, sync::Arc};
 
-use super::{FieldType, Fv, IndexedFieldValues, Schema, SchemaError, bf16};
+use super::{
+    FieldType, Fv, IndexedFieldValues, Schema, SchemaError, bf16,
+    field::{vector_from_le_bytes, vector_to_le_bytes},
+};
 
 /// The unique identifier for a document within a collection.
 ///
@@ -40,12 +44,19 @@ pub struct Document {
 /// [`Document::try_from_doc`].
 ///
 /// The serialized layout is `{ "f": IndexedFieldValues }`. The single key
-/// `f` is intentionally short to keep records compact.
+/// `f` is intentionally short to keep records compact. In CBOR, a field that
+/// holds a `Vector` is a byte string of little-endian bf16 values; only the
+/// schema tells it apart from `Bytes`, so read stored documents with
+/// [`DocumentOwned::from_stored`] or pass them to [`Document::try_from_doc`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DocumentOwned {
     /// Field values indexed by their stable schema-assigned `idx`.
     /// The `_id` field (`idx == 0`) is required.
-    #[serde(rename = "f", deserialize_with = "crate::value_serde::unique_map")]
+    #[serde(
+        rename = "f",
+        serialize_with = "serialize_fields",
+        deserialize_with = "crate::value_serde::unique_map"
+    )]
     pub fields: IndexedFieldValues,
 }
 
@@ -54,9 +65,9 @@ impl DocumentOwned {
     ///
     /// The result is the same as deserializing `DocumentOwned` from the CBOR
     /// bytes, except that a field declared as a `Vector` holds one instead of
-    /// an array with a value per component, which makes documents with
-    /// embeddings much cheaper to load. Nothing is validated: pass the result
-    /// to [`Document::try_from_doc`].
+    /// its stored form: a byte string, or an array of integers in documents
+    /// written before vectors were packed. Nothing is validated: pass the
+    /// result to [`Document::try_from_doc`].
     pub fn from_stored(schema: &Schema, bytes: &[u8]) -> Result<Self, cbor2::de::Error> {
         let is_vector = |ft: &FieldType| matches!(ft, FieldType::Vector);
         let vectors: Vec<usize> = schema
@@ -156,7 +167,37 @@ impl<'de> de::Visitor<'de> for StoredFields<'_> {
     }
 }
 
-/// Reads a sequence of bf16 bit patterns, or null.
+/// Writes the fields of a stored document. A `Vector` becomes a byte string,
+/// which is a third smaller than an array of integers and is copied instead of
+/// being encoded and decoded one component at a time.
+///
+/// Human-readable formats have no byte strings and keep the array.
+fn serialize_fields<S>(fields: &IndexedFieldValues, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if serializer.is_human_readable() {
+        return fields.serialize(serializer);
+    }
+    let mut map = serializer.serialize_map(Some(fields.len()))?;
+    for (idx, value) in fields {
+        match value {
+            Fv::Vector(vector) => map.serialize_entry(idx, &PackedVector(vector))?,
+            value => map.serialize_entry(idx, value)?,
+        }
+    }
+    map.end()
+}
+
+struct PackedVector<'a>(&'a [bf16]);
+
+impl Serialize for PackedVector<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&vector_to_le_bytes(self.0))
+    }
+}
+
+/// Reads a `Vector` field: a byte string, an array of bit patterns, or null.
 struct StoredVector;
 
 impl<'de> de::DeserializeSeed<'de> for StoredVector {
@@ -172,6 +213,12 @@ impl<'de> de::Visitor<'de> for StoredVector {
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a stored vector")
+    }
+
+    fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Fv, E> {
+        vector_from_le_bytes(bytes)
+            .map(Fv::Vector)
+            .ok_or_else(|| E::invalid_length(bytes.len(), &self))
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut access: A) -> Result<Fv, A::Error> {
@@ -193,7 +240,7 @@ impl<'de> de::Visitor<'de> for StoredVector {
 
 #[derive(Clone, Debug, Serialize)]
 struct DocumentRef<'a> {
-    #[serde(rename = "f")]
+    #[serde(rename = "f", serialize_with = "serialize_fields")]
     pub fields: &'a IndexedFieldValues,
 }
 
@@ -242,9 +289,9 @@ impl Document {
     ///
     /// Generic (schema-less) deserialization cannot restore the declared
     /// variant of every value: a non-negative `I64` reads back as `U64` and
-    /// an `F32` reads back as `F64`, a `Vector` reads back as an array of
-    /// U64 bf16 bit patterns and a `Json` payload as its plain map, array or
-    /// primitive shape. Such read-back shapes are normalized into the
+    /// an `F32` reads back as `F64`, a `Vector` reads back as `Bytes` (or, in
+    /// older documents, as an array of U64 bf16 bit patterns) and a `Json`
+    /// payload as its plain map, array or primitive shape. Such read-back shapes are normalized into the
     /// canonical variant here, so that index maintenance and field accessors
     /// always observe the declared variant.
     ///
@@ -993,7 +1040,7 @@ mod tests {
         cbor2::to_writer(&owned, &mut bytes).unwrap();
         let restored: DocumentOwned = cbor2::from_reader(bytes.as_slice()).unwrap();
 
-        assert!(matches!(restored.fields.get(&1), Some(Fv::Array(_))));
+        assert!(matches!(restored.fields.get(&1), Some(Fv::Bytes(b)) if b.len() == 6));
         let doc = Document::try_from_doc(schema, restored).unwrap();
         assert_eq!(
             doc.get_field("embedding"),

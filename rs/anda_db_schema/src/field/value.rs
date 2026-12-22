@@ -772,6 +772,18 @@ pub fn vector_from_f64(v: Vec<f64>) -> Vector {
     v.into_iter().map(bf16::from_f64).collect()
 }
 
+/// The form of a [`Vector`] in a stored document.
+pub(crate) fn vector_to_le_bytes(vector: &[bf16]) -> Vec<u8> {
+    vector.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// The inverse of [`vector_to_le_bytes`]; `None` for half a component.
+pub(crate) fn vector_from_le_bytes(bytes: &[u8]) -> Option<Vector> {
+    let (components, rest) = bytes.as_chunks();
+    rest.is_empty()
+        .then(|| components.iter().map(|v| bf16::from_le_bytes(*v)).collect())
+}
+
 /// Converts a JSON value into a CBOR value.
 ///
 /// Every JSON value has a CBOR representation, so the mapping itself needs no

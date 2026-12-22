@@ -4,13 +4,25 @@ All notable changes to this workspace are documented in this file.
 
 ## [Unreleased]
 
-No storage-format changes. `anda_db` calls `DocumentOwned::from_stored`, so its
-next release must require the `anda_db_schema` release that adds it.
+**Storage-format change** for documents with a `Vector` field: this release
+reads everything older releases wrote, but older releases cannot read vectors
+written by this one (`get` fails and `search` skips such documents). Release it
+as a new minor version with its own format fixture. `anda_db` calls
+`DocumentOwned::from_stored`, so it must require the `anda_db_schema` release
+that adds it.
 
+- `anda_db_schema`: a `Vector` field of a `Document` is stored as a byte string
+  of little-endian bf16 values instead of an array of integers. Existing
+  documents need no migration and change form when they are next written. HNSW
+  index files, JSON output and vectors nested in maps or arrays are unchanged.
+  A 1536-dimension document takes 3082 bytes instead of 4618, or 2470 instead
+  of 2934 after the default compression.
 - `anda_db`, `anda_db_schema`: collection reads decode a field declared as
   `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
-  a value per component first. Loading a document with a 1536-dimension
-  embedding measured about 5x faster at `opt-level = 3` and 1.6x at `"z"`.
+  a value per component first. With the packed form, decoding and validating
+  a 1536-dimension document measured 0.26 µs instead of 23 µs at
+  `opt-level = 3`, and 0.84 µs instead of 29 µs at `"z"`. Older documents take
+  4.8 µs and 13 µs.
 - `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
   a typed or `Json` field either stores what they stand for or fails, as the
   CBOR route does. Some of these writes used to store the marker's internal

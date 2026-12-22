@@ -241,9 +241,9 @@ Important properties:
 - Index construction is parameterized by `HnswConfig`
 - Query vectors are supplied as `Vec<f32>`
 - Search returns ranked document ids which can be fused with BM25 results
-- Persisted vectors may be read back as the schema-compatible
-  `Array(U64 bits)` representation; the default index hooks normalize this
-  form before inserting into HNSW.
+- Documents store a vector as a byte string of little-endian bf16 values;
+  older ones hold an array of integers. Loading a document turns either form
+  into a `Vector` before the index hooks see it.
 
 This index family is the semantic-retrieval path for embeddings or representation vectors.
 

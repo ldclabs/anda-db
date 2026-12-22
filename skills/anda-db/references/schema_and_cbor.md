@@ -173,7 +173,9 @@ Untyped `FieldValue` round trips preserve data but can change variants:
 `F32 -> F64`, non-negative `I64 -> U64`, `Vector -> Array(U64 bits)`, and
 `Json -> Map`/primitive. Use schema-aware conversion or `FieldType::extract`
 to restore the declared shape; do not demand enum-variant identity from an
-untyped decode.
+untyped decode. In a serialized `Document`, a top-level `Vector` field is a
+byte string of little-endian bf16 values: decode stored documents with
+`DocumentOwned::from_stored(&schema, &bytes)` and `Document::try_from_doc`.
 
 Schema-aware conversion recognizes byte arrays, but Serde does not serialize
 every arbitrary nested `Vec<u8>` as a CBOR byte string. Use explicit
