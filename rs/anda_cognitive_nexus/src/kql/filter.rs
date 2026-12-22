@@ -34,8 +34,9 @@ const MAX_REGEX_PATTERN_BYTES: usize = 4096;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Lazy DFA cache ceiling passed to [`regex::RegexBuilder::dfa_size_limit`].
 const REGEX_DFA_SIZE_LIMIT: usize = 512 * 1024;
-/// Maximum AST depth evaluated or validated for a `FILTER` expression, matching
-/// `anda_kip`'s transported AST ceiling (`MAX_KIP_NESTING_DEPTH * 3`).
+/// Maximum AST depth evaluated or validated for a `FILTER` expression. It covers
+/// the deepest one `anda_kip` parses: 128 `&&` and `||` operators on one path,
+/// plus 64 levels of `!`, unary `-` and nested lists.
 const MAX_FILTER_DEPTH: usize = 192;
 
 #[derive(Default)]

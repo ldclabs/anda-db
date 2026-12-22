@@ -309,9 +309,10 @@ Length and bracket depth are checked by a pre-scan before any parsing work, so a
 hostile input cannot exhaust the stack. The pre-scan skips string literals and
 line comments exactly as the parser does — otherwise a `"` inside a comment
 would latch string mode and every bracket after it would go uncounted.
-In a `FILTER` expression, each chain of `&&` or `||` allows up to 64 operators.
-Each path through the expression tree allows up to 128 of these operators
-combined, including those inside parentheses.
+In a `FILTER` expression, a chain of `&&` or `||` allows up to 64 operators, one
+fewer for each `(` or `!` around it. Each path through the expression tree
+allows up to 128 of these operators combined, including those inside
+parentheses.
 
 ### 5.4 Error reporting
 
