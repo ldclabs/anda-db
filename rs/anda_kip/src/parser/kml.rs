@@ -297,13 +297,14 @@ fn structural_removals(input: &str) -> Parsed<'_, Vec<StructuralRemoval>> {
 /// the trailing guards every mutation ends with (Spec §52.8), at most one per
 /// plane (§35.1).
 fn expect_version_clauses(input: &str) -> Parsed<'_, Vec<ExpectVersion>> {
-    let mut guards: Vec<ExpectVersion> = Vec::new();
+    let mut guards = Vec::new();
+    let mut seen = BTreeSet::new();
     let mut input = trivia(input);
     while let Some(rest) = eat(input, &["EXPECT", "VERSION"]) {
         let (rest, version) = scalar(rest)?;
         let (rest, plane) = opt_after(rest, &["OF"], version_plane)?;
         let guard = ExpectVersion { version, plane };
-        if guards.iter().any(|g| g.plane_key() == guard.plane_key()) {
+        if !seen.insert(guard.plane_key()) {
             return fail(
                 input,
                 "one EXPECT VERSION guard per plane: two guards on one plane cannot both be meant",

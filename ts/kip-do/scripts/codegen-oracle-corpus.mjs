@@ -63,7 +63,9 @@ for (const crate of ['anda_kip', 'anda_cognitive_nexus']) {
       for (const m of source.matchAll(/r#"([\s\S]*?)"#/g)) {
         if (STARTS_A_COMMAND.test(m[1])) commands.add(m[1].trim())
       }
-      for (const m of source.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+      // Consume Rust's backslash-newline continuations too. Otherwise a
+      // closing quote can swallow the opening quote of the next command.
+      for (const m of source.matchAll(/"((?:[^"\\]|\\.)*)"/gs)) {
         let text
         try {
           text = JSON.parse(`"${m[1]}"`)

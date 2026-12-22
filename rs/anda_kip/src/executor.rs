@@ -20,7 +20,7 @@ use crate::error::KipError;
 use crate::parser::parse_kip;
 use crate::request::{
     ExecutionMode, OnError, Operation, OperationResult, OperationStatus, Request, Response,
-    ResponseContext, ResponseExecution, TopLevelStatus,
+    ResponseExecution, TopLevelStatus,
 };
 
 /// How a KIP command is executed against a Cognitive Nexus.
@@ -316,7 +316,8 @@ async fn run_prepared_request(
     let mut results = Vec::with_capacity(request.operations.len());
     let mut stopped = false;
     let mut snapshot = None;
-    let mut contexts: Vec<ResponseContext> = Vec::new();
+    let mut context = None;
+    let mut executed = false;
     let mut outcome_unknown_error = None;
 
     for (operation, parsed) in request.operations.iter().zip(parsed) {
@@ -347,7 +348,14 @@ async fn run_prepared_request(
                 if response.snapshot.is_some() {
                     snapshot = response.snapshot.clone();
                 }
-                contexts.extend(response.context.take());
+                // Only the first execution can establish a shared context.
+                // A missing or different context rules it out for the batch.
+                if !executed {
+                    context = response.context.take();
+                    executed = true;
+                } else if context != response.context {
+                    context = None;
+                }
                 operation_result_from(response)
             }
             Err(err) => OperationResult::failed(err),
@@ -384,14 +392,7 @@ async fn run_prepared_request(
             extensions: None,
         }),
         results,
-        // One context describes the whole request only while every operation
-        // reports the same: a `DEFINE` in the middle of a sequence moves the
-        // Schema Environment version under the operations after it.
-        context: contexts
-            .windows(2)
-            .all(|pair| pair[0] == pair[1])
-            .then(|| contexts.pop())
-            .flatten(),
+        context,
         snapshot,
         error: outcome_unknown_error,
         ..Default::default()
@@ -443,7 +444,7 @@ mod tests {
     use super::*;
     use crate::ast::Json;
     use crate::error::KipErrorCode;
-    use crate::request::{Execution, Operation, Receipt, ReceiptStatus};
+    use crate::request::{Execution, Operation, Receipt, ReceiptStatus, ResponseContext};
 
     fn committed_receipt(tx_id: &str) -> Receipt {
         Receipt {
@@ -621,6 +622,9 @@ mod tests {
                 _request: &Request,
                 _operation: &Operation,
             ) -> Response {
+                if matches!(command, Command::Kql(_)) {
+                    return Response::failed(KipError::not_found_or_not_visible("missing"));
+                }
                 let moved = u64::from(command.is_mutation());
                 let before = self.0.fetch_add(moved, std::sync::atomic::Ordering::SeqCst);
                 Response {
@@ -654,6 +658,14 @@ mod tests {
         let define = r#"DEFINE PREDICATE "likes" { description: "x" }"#;
         assert_eq!(run(&["DESCRIBE PRIMER", define]).await, None);
         assert_eq!(run(&["nonsense"]).await, None);
+
+        // An operation that ran but returned no context breaks agreement.
+        let missing = "FIND(?x) WHERE { ?x {a: 1} } LIMIT 1";
+        assert_eq!(run(&[missing, "DESCRIBE PRIMER"]).await, None);
+        assert_eq!(
+            run(&["DESCRIBE PRIMER", missing, "DESCRIBE PRIMER"]).await,
+            None
+        );
     }
 
     #[tokio::test]

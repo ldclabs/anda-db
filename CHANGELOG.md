@@ -246,8 +246,9 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   1.5 ms.
 - `anda_kip`: a query may list more than 65,000 values, and `(…)` tuples nest as
   deep as any other bracket. A second set of limits, checked after parsing,
-  used to refuse both. Input length, bracket nesting and the JSON nesting of a
-  transported `ast` (128) are the limits that remain.
+  used to refuse both. The parser still bounds input length, bracket nesting
+  and the depth of `FILTER` operators across groups. A transported `ast` has
+  a JSON nesting limit of 128.
 
 - `anda_object_store`: an object of at most 16 KiB is stored inside its metadata
   document, so a put is one backend write instead of a payload write, a metadata

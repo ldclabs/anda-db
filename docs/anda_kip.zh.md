@@ -261,6 +261,7 @@ use anda_kip::{MAX_KIP_INPUT_LEN, MAX_KIP_NESTING_DEPTH, MAX_KIP_BATCH_COMMANDS}
 ```
 
 输入长度和括号嵌套深度在正式解析前通过轻量预扫描进行检查，防止恶意构造的载荷耗尽调用栈。预扫描与解析器保持完全相同的逻辑跳过字符串字面量与行注释——否则注释内的 `"` 会错误触发字符串模式导致后续括号漏记。
+在 `FILTER` 中，单条 `&&` 或 `||` 链最多包含 64 个运算符。沿表达式树的每条路径，两种运算符合计最多 128 个，括号内的运算符也计入总数。
 
 ### 5.4 错误报告
 
@@ -512,7 +513,7 @@ extension 值必须是对象，其中 `critical` 若存在则必须是布尔值�
 
 批处理 helper 将 independent/sequence 中每次事务的回执放在 `results[i].receipt`；
 顶层回执留给 atomic 执行，该 helper 不实现 atomic。恢复未知结果时应读取对应操作的回执。
-已执行的操作若都报告同一个 `context`，响应顶层也会带上它；各操作不一致时省略。
+仅当所有已执行的操作都返回相同的 `context` 时，响应顶层才会带上它。任一操作缺失该字段或返回不同的值，顶层就会省略它。跳过的操作和语法错误不参与判断。
 
 Core 类型保留 Concept 的结构关系、合并引用及 Evidence 的 payload 清除标记。
 生命周期引用数组使用 `Vec<Json>`，兼容 portable `{id}` 对象和已有 native view 的 ID 字符串；

@@ -602,15 +602,17 @@ const FILTER_TOO_DEEP: &str = "a filter expression within the nesting budget: `!
 /// they build — exhausts the stack, which aborts the process rather than
 /// failing the one request.
 pub(crate) fn filter_expression(input: &str) -> Parsed<'_, FilterExpression> {
-    filter_chain(input, 0, LogicalOperator::Or)
+    map(filter_chain(input, 0, LogicalOperator::Or), |(expr, _)| {
+        expr
+    })
 }
 
+// Parentheses start a new chain but leave the inner tree intact. Carry the
+// height of its binary operators so grouping cannot stack unlimited chains.
+type FilterTree = (FilterExpression, usize);
+
 /// `||` over `&&` over single conditions, each chain leaning left.
-fn filter_chain(
-    input: &str,
-    depth: usize,
-    operator: LogicalOperator,
-) -> Parsed<'_, FilterExpression> {
+fn filter_chain(input: &str, depth: usize, operator: LogicalOperator) -> Parsed<'_, FilterTree> {
     let symbol = match operator {
         LogicalOperator::Or => "||",
         LogicalOperator::And => "&&",
@@ -619,38 +621,44 @@ fn filter_chain(
         LogicalOperator::Or => filter_chain(input, depth, LogicalOperator::And),
         LogicalOperator::And => filter_unary(input, depth),
     };
-    let (mut rest, mut left) = operand(input)?;
+    let (mut rest, (mut left, mut height)) = operand(input)?;
     let mut terms = depth;
     while let Some(next) = trivia(rest).strip_prefix(symbol) {
         terms += 1;
         if terms > MAX_KIP_NESTING_DEPTH {
             return fail(next, FILTER_TOO_DEEP);
         }
-        let (next, right) = operand(trivia(next))?;
+        let (rest_after, (right, right_height)) = operand(trivia(next))?;
+        height = height.max(right_height) + 1;
+        // Allow both precedence levels a full chain on the same path.
+        if height > 2 * MAX_KIP_NESTING_DEPTH {
+            return fail(next, FILTER_TOO_DEEP);
+        }
         left = FilterExpression::Logical {
             left: Box::new(left),
             operator,
             right: Box::new(right),
         };
-        rest = next;
+        rest = rest_after;
     }
-    Ok((rest, left))
+    Ok((rest, (left, height)))
 }
 
-fn filter_unary(input: &str, depth: usize) -> Parsed<'_, FilterExpression> {
+fn filter_unary(input: &str, depth: usize) -> Parsed<'_, FilterTree> {
     if depth >= MAX_KIP_NESTING_DEPTH {
         return fail(input, FILTER_TOO_DEEP);
     }
     if let Some(rest) = input.strip_prefix('!') {
-        return map(filter_unary(trivia(rest), depth + 1), |inner| {
-            FilterExpression::Not(Box::new(inner))
+        return map(filter_unary(trivia(rest), depth + 1), |(inner, height)| {
+            (FilterExpression::Not(Box::new(inner)), height)
         });
     }
     if call(input).is_some() {
-        return filter_function_call(input, depth);
+        return map(filter_function_call(input, depth), |expr| (expr, 0));
     }
+    let comparison = || map(filter_comparison(input, depth), |expr| (expr, 0));
     if !input.starts_with('(') {
-        return filter_comparison(input, depth);
+        return comparison();
     }
     // The one place the next token does not decide: `(` regroups conditions or
     // wraps one operand, and only what follows tells. Reading an operand again
@@ -661,9 +669,7 @@ fn filter_unary(input: &str, depth: usize) -> Parsed<'_, FilterExpression> {
         let (rest, ()) = symbol(rest, ')')?;
         Ok((rest, inner))
     };
-    group().or_else(|err: SyntaxError<'_>| {
-        filter_comparison(input, depth).map_err(|other| err.or_further(other))
-    })
+    group().or_else(|err: SyntaxError<'_>| comparison().map_err(|other| err.or_further(other)))
 }
 
 /// `operand comparison_operator operand`
@@ -1556,6 +1562,16 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" && ");
         assert!(filter_expression(&ok_chain).is_ok());
+    }
+
+    #[test]
+    fn grouping_does_not_reset_the_depth_of_a_logical_chain() {
+        let mut expression = "1 == 1".to_string();
+        let tail = " && 1 == 1".repeat(MAX_KIP_NESTING_DEPTH - 4);
+        for _ in 0..4 {
+            expression = format!("({expression}){tail}");
+        }
+        assert!(filter_expression(&expression).is_err());
     }
 
     #[test]

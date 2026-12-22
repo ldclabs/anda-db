@@ -309,6 +309,9 @@ Length and bracket depth are checked by a pre-scan before any parsing work, so a
 hostile input cannot exhaust the stack. The pre-scan skips string literals and
 line comments exactly as the parser does — otherwise a `"` inside a comment
 would latch string mode and every bracket after it would go uncounted.
+In a `FILTER` expression, each chain of `&&` or `||` allows up to 64 operators.
+Each path through the expression tree allows up to 128 of these operators
+combined, including those inside parentheses.
 
 ### 5.4 Error reporting
 
@@ -609,8 +612,9 @@ The batch helpers return each independent/sequence transaction's receipt in
 `results[i].receipt`. The top-level receipt is reserved for atomic execution,
 which these helpers do not implement. Clients recovering an unknown outcome
 must inspect the correlated operation, not the most recent unrelated commit.
-The top-level `context` is set when every operation that ran reported the same
-one, and omitted when they differ.
+The top-level `context` is present only when all executed operations return
+the same context. A missing context on any of them suppresses it. Skipped
+operations and syntax errors do not participate in this check.
 
 Core element types preserve Concept structural/merge fields and purged Evidence
 payloads. Lifecycle reference arrays use `Vec<Json>` to retain both portable
