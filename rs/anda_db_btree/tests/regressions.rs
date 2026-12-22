@@ -86,6 +86,10 @@ fn missing_manifest_object_is_an_error_and_partial_load_is_read_only() {
     assert!(partial.batch_update(1, vec![1], vec![99], 2).is_err());
     assert!(!partial.remove(1, 1, 2));
     assert_eq!(partial.remove_array(1, vec![1], 2), 0);
+    assert_eq!(
+        partial.purge_ids(&std::collections::BTreeSet::from([1]), 2),
+        0
+    );
     assert!(!partial.compact_buckets_with_outcome().changed);
     assert!(block_on(partial.flush(Vec::new(), 2, |_, _| std::future::ready(Ok(())))).is_err());
     assert_eq!(partial.stats(), before);

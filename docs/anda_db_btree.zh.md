@@ -83,7 +83,7 @@ ID 集合具有唯一性，在内存和磁盘上始终按升序排列，成员�
 | 对只读句柄执行的操作 | 结果 |
 |---|---|
 | insert / insert_array / batch_update / flush | 返回错误 |
-| remove / remove_array | 返回 false / 0 |
+| remove / remove_array / purge_ids | 返回 false / 0 |
 | compaction | 空操作 (No-op) |
 
 部分加载状态下的查询仅反映当前已加载的倒排表，非完整结果。修复对象后重新调用 `load_buckets` 会丢弃未完成的尝试并重建完整索引。拒绝在已处于 Ready 状态的索引上重复加载；需显式重新打开以丢弃当前活跃状态。
@@ -97,7 +97,7 @@ Generation 0 用于寻址无后缀的旧对象。元数据中的 buckets map 是
 `flush_owned_with(now_ms, metadata_writer, bucket_writer)` 执行流程：
 
 1. 捕获脏桶标识并准备清单数据。不含倒排表的桶不进入清单、也不写对象，其原有对象会作为废弃对象返回；旧版本提交的空对象也会在下一次 flush 时移出清单。
-2. 逐个对桶进行编码和写入，不克隆倒排表或其辅助成员映射。
+2. 在每次写入前对桶进行编码，不克隆倒排表。
 3. 在所有必要桶写入成功后，调用 `metadata_writer`。
 4. 确认成功后，发布新清单，清除对应的脏标记，并返回 `FlushOutcome { saved, obsolete }`。
 

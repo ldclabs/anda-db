@@ -16,11 +16,21 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         }
     }
 
-    /// Takes an entry whose last id was removed out of the index. Its posting
-    /// stays as it was, because a query may still be reading it.
-    fn unpublish(&self, entry: &EntryRef<PK, FV>) {
-        self.btree.write().remove(entry);
-        self.postings.remove(entry);
+    /// Takes entries whose last id was removed out of the index. Their postings
+    /// stay as they were, because a query may still be reading them.
+    fn unpublish(&self, entries: &[EntryRef<PK, FV>]) {
+        if entries.is_empty() {
+            return;
+        }
+        {
+            let mut btree = self.btree.write();
+            for entry in entries {
+                btree.remove(entry);
+            }
+        }
+        for entry in entries {
+            self.postings.remove(entry);
+        }
     }
 
     fn already_exists(&self, doc_id: &PK, field_value: &FV) -> BTreeError {
@@ -44,7 +54,7 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
             last
         };
         let size = if last {
-            self.unpublish(&entry);
+            self.unpublish(std::slice::from_ref(&entry));
             entry_size(&entry)
         } else {
             cbor_serialized_size(doc_id)
@@ -307,32 +317,40 @@ impl<PK: BTreeKey, FV: BTreeKey> BTreeIndex<PK, FV> {
         let mut removed = 0;
         let mut gone = Vec::new();
         for entry in self.btree.read().iter() {
-            let (hits, len) = {
+            let (hit_count, hit_bytes, len) = {
                 let docs = entry.docs.read();
-                let hits: Vec<PK> = if doc_ids.len() < docs.len() {
-                    let hits = doc_ids.iter().filter(|id| docs.contains(id));
-                    hits.cloned().collect()
+                let mut hit_count = 0usize;
+                let mut hit_bytes = 0usize;
+                if doc_ids.len() < docs.len() {
+                    for id in doc_ids {
+                        if docs.contains(id) {
+                            hit_count += 1;
+                            hit_bytes = hit_bytes.saturating_add(cbor_serialized_size(id));
+                        }
+                    }
                 } else {
-                    let hits = docs.iter().filter(|id| doc_ids.contains(id));
-                    hits.cloned().collect()
-                };
-                (hits, docs.len())
+                    for id in docs.iter() {
+                        if doc_ids.contains(id) {
+                            hit_count += 1;
+                            hit_bytes = hit_bytes.saturating_add(cbor_serialized_size(id));
+                        }
+                    }
+                }
+                (hit_count, hit_bytes, docs.len())
             };
-            if hits.is_empty() {
+            if hit_count == 0 {
                 continue;
             }
-            removed += hits.len();
-            if hits.len() == len {
+            removed += hit_count;
+            if hit_count == len {
                 gone.push(entry.clone());
             } else {
                 entry.docs.write().retain(|id| !doc_ids.contains(id));
-                writer
-                    .bucket(entry.bucket_id())
-                    .shrink(hits.iter().map(cbor_serialized_size).sum());
+                writer.bucket(entry.bucket_id()).shrink(hit_bytes);
             }
         }
+        self.unpublish(&gone);
         for entry in &gone {
-            self.unpublish(entry);
             writer.detach(entry, entry_size(entry));
         }
         if removed > 0 {

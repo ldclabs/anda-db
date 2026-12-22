@@ -144,7 +144,7 @@ Only Ready accepts mutations:
 | Operation on a read-only handle | Result |
 |---|---|
 | insert / insert_array / batch_update / flush | Error |
-| remove / remove_array | false / zero |
+| remove / remove_array / purge_ids | false / zero |
 | compaction | No-op |
 
 Partial queries describe available postings, not complete results. Restore

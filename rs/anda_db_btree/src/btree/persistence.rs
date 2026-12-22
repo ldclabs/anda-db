@@ -67,12 +67,15 @@ impl<PK: BTreeKey, FV: BTreeKey> BucketLoad<'_, PK, FV> {
                 }
                 if empty {
                     // Rewrite the bucket without the tombstone.
-                    bucket.mark_dirty();
+                    bucket.shrink(entry_size(&entry));
                     continue;
                 }
                 index.postings.insert(entry.clone());
             }
             bucket.entries.insert(entry);
+        }
+        if bucket.entries.is_empty() {
+            bucket.size = 0;
         }
         writer.buckets.insert(id, bucket);
         Ok(())

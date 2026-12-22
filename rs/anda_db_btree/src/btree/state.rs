@@ -126,7 +126,7 @@ impl<PK, FV: Eq + Hash> Bucket<PK, FV> {
     /// so a hot posting ends up isolated instead of dragging its neighbours
     /// into every rewrite.
     pub(super) fn holds(&self, limit: usize) -> bool {
-        self.size < limit || self.entries.len() == 1
+        self.size < limit || self.entries.len() <= 1
     }
 }
 

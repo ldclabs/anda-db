@@ -3267,6 +3267,64 @@ async fn test_load_buckets_empty_posting_tombstones_stale_lower_bucket_copy() {
     assert!(loaded.has_dirty_buckets());
 }
 
+#[tokio::test]
+async fn test_load_tombstone_only_bucket_resets_size_and_keeps_compaction_noop() {
+    let metadata = BTreeMetadata {
+        name: "tombstone_size".to_string(),
+        config: BTreeConfig {
+            bucket_overload_size: 64,
+            allow_duplicates: true,
+        },
+        stats: BTreeStats {
+            version: 3,
+            max_bucket_id: 0,
+            ..Default::default()
+        },
+        buckets: BTreeMap::new(),
+    };
+    let mut metadata_buf = Vec::new();
+    cbor2::to_writer(
+        &LegacyIndexRef {
+            metadata: &metadata,
+        },
+        &mut metadata_buf,
+    )
+    .unwrap();
+
+    let mut postings = FxHashMap::default();
+    for i in 0..8 {
+        postings.insert(
+            format!("ghost_{i:02}_padding"),
+            (0u32, 1u64, PostingList::<u64>::default()),
+        );
+    }
+    let mut bucket_buf = Vec::new();
+    cbor2::to_writer(&BucketOwned { postings }, &mut bucket_buf).unwrap();
+    assert!(bucket_buf.len() >= 64);
+
+    let mut loaded: BTreeIndex<u64, String> = BTreeIndex::load_metadata(&metadata_buf[..]).unwrap();
+    loaded
+        .load_buckets(async |object| Ok((object.bucket_id == 0).then(|| bucket_buf.clone())))
+        .await
+        .unwrap();
+
+    assert!(loaded.is_empty());
+    assert_eq!(loaded.with_bucket(0, |bucket| bucket.size), 0);
+    assert!(loaded.has_dirty_buckets());
+
+    let before = loaded.stats();
+    assert!(!loaded.compact_buckets_with_outcome().changed);
+    assert_eq!(loaded.stats(), before);
+
+    // Two small keys should share bucket 0 instead of spilling on stale tombstone bytes.
+    loaded.insert(1, "a".to_string(), now_ms()).unwrap();
+    loaded.insert(2, "b".to_string(), now_ms()).unwrap();
+    assert_eq!(loaded.bucket_count(), 1);
+    assert_eq!(loaded.owner(&"a".to_string()), 0);
+    assert_eq!(loaded.owner(&"b".to_string()), 0);
+    assert_bucket_ownership(&loaded);
+}
+
 #[test]
 fn test_compact_buckets_restores_ownership_invariants() {
     let index = create_test_index();
