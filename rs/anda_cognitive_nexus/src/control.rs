@@ -549,13 +549,7 @@ impl Session {
                 .ok_or_else(|| {
                     KipError::not_found_or_not_visible("identity decision unavailable")
                 })?;
-            let current = authority.space.policies["_kip_identity_changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Json::as_u64)
-                .max()
-                .unwrap_or(0);
+            let current = authority.space.identity_version(u64::MAX);
             if current != expected_identity_version {
                 return Err(KipError::version_conflict("identity version changed"));
             }

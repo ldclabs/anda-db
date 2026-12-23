@@ -61,6 +61,41 @@ pub struct SpaceDraft {
     pub default_classification: String,
 }
 
+/// How many identity changes a Space row remembers. The row is written by every
+/// commit, so it must not grow with every merge the Space ever made.
+const KEPT_IDENTITY_CHANGES: usize = 256;
+
+impl SpaceRow {
+    fn identity_changes(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.policies["_kip_identity_changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_u64)
+    }
+
+    /// The sequence of the last identity change at or before `seq`, or 0.
+    ///
+    /// Before everything the row still remembers it is `seq` itself: identities
+    /// may have changed right there, so nothing derived earlier passes as current.
+    pub(crate) fn identity_version(&self, seq: u64) -> u64 {
+        let known = self.identity_changes().rev().find(|change| *change <= seq);
+        let forgotten = self.identity_changes().count() >= KEPT_IDENTITY_CHANGES;
+        known.unwrap_or(if forgotten { seq } else { 0 })
+    }
+
+    /// Records that the commit at `seq` changed which identities are one.
+    pub(crate) fn record_identity_change(&mut self, seq: u64) {
+        let mut changes: Vec<u64> = self.identity_changes().collect();
+        changes.push(seq);
+        changes.drain(..changes.len().saturating_sub(KEPT_IDENTITY_CHANGES));
+        if !self.policies.is_object() {
+            self.policies = serde_json::json!({});
+        }
+        self.policies["_kip_identity_changes"] = Json::from(changes);
+    }
+}
+
 /// One answer for a Space that does not exist and one the caller may not see.
 pub(crate) fn unknown_space(space_id: &str) -> KipError {
     KipError::not_found_or_not_visible(format!(
@@ -501,5 +536,25 @@ mod tests {
         ];
         let ids: Vec<String> = changes.iter().filter_map(changed_id).collect();
         assert_eq!(ids, vec!["C-1".to_string(), "A-2".to_string()]);
+    }
+
+    #[test]
+    fn a_space_remembers_a_bounded_number_of_identity_changes() {
+        let mut space = SpaceRow::default();
+        assert_eq!(space.identity_version(u64::MAX), 0);
+        space.record_identity_change(10);
+        space.record_identity_change(20);
+        assert_eq!(
+            [9, 10, 19, 20, 21].map(|seq| space.identity_version(seq)),
+            [0, 10, 10, 20, 20]
+        );
+        for seq in 21..1000 {
+            space.record_identity_change(seq);
+        }
+        assert_eq!(space.identity_changes().count(), KEPT_IDENTITY_CHANGES);
+        assert_eq!(space.identity_version(u64::MAX), 999);
+        assert_eq!(space.identity_version(999 - 255), 999 - 255);
+        // Older than anything kept: every coordinate is its own version.
+        assert_eq!(space.identity_version(500), 500);
     }
 }

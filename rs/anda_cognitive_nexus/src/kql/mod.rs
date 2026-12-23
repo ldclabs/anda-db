@@ -95,9 +95,6 @@ pub struct Context<'a> {
     identity_reviews: Option<BTreeSet<String>>,
     /// Merge classes already resolved at this read's coordinate.
     merge_classes: FxHashMap<ElementId, Vec<ElementId>>,
-    /// The Activities whose DependencyBasis pins each element, read once by
-    /// `LIST DEPENDENTS`.
-    pub(crate) dependency_pins: Option<BTreeMap<String, Vec<ElementId>>>,
     /// The policy `BELIEF` projects under.
     pub policy: crate::projection::Policy,
     /// Whether [`Self::policy`] has been resolved from storage for the current
@@ -131,6 +128,8 @@ pub struct Context<'a> {
     pub authority: &'a EffectiveAuthority,
     /// Who the caller is.
     pub auth: &'a AuthContext,
+    /// See `authorization_view()`.
+    pub(crate) authorization_view: std::sync::OnceLock<String>,
     /// Whether `_system.origin` may be returned at all (§29).
     ///
     /// Space-scoped and decided once: engine origin is operational information
@@ -214,7 +213,6 @@ impl<'a> Context<'a> {
                 audit_readable: FxHashMap::default(),
                 identity_reviews: None,
                 merge_classes: FxHashMap::default(),
-                dependency_pins: None,
                 policy: crate::projection::Policy::baseline(),
                 policy_loaded: false,
                 at: now.clone(),
@@ -243,6 +241,7 @@ impl<'a> Context<'a> {
                 dependency_cache: FxHashMap::default(),
                 ambient: Solutions::unit(),
                 next_internal_variable: 0,
+                authorization_view: Default::default(),
                 batch: None,
                 next_batch: None,
                 page_base: None,

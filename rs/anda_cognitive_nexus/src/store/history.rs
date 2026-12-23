@@ -478,8 +478,8 @@ impl Store {
             .query_all_ids(eq_field("space", Fv::Text(space_id.to_string())))
             .await
             .map_err(db_error)?;
-        let mut version = 0u64;
-        for id in ids {
+        // Versions are appended in order, each by a later commit than the last.
+        for id in ids.into_iter().rev() {
             let row: SchemaEnvRow = self.schema_envs().get_as(id).await.map_err(db_error)?;
             // The activation's own transaction is what puts it in force, so
             // its coordinate is the sequence that transaction produced.
@@ -488,11 +488,11 @@ impl Store {
                 .await?
                 .map(|tx| tx.seq)
                 .unwrap_or(0);
-            if activated_at <= seq && row.version > version {
-                version = row.version;
+            if activated_at <= seq {
+                return Ok(row.version);
             }
         }
-        Ok(version)
+        Ok(0)
     }
 
     /// The Space's current sequence, which is what a snapshot with no `AS OF`

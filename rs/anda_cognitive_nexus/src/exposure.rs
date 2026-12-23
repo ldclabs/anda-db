@@ -216,16 +216,25 @@ impl Session {
             let store = &self.nexus.store;
             let table = store.exposures();
             let mut scanned = after;
+            let mut wanted = vec![("space", Fv::Text(space.to_string()))];
+            if let Some(element) = &query.element_id {
+                wanted.push(("element", Fv::Text(element.clone())));
+            }
+            let wanted = crate::store::eq_fields(&wanted);
             let mut records = Vec::new();
             let mut last = None;
             let mut more = false;
             'pages: loop {
-                // Scan the id range directly: combining multiple equality indexes
-                // would materialize their full intersection before applying a limit.
                 // Each batch starts after the last scanned id, including hidden rows.
                 let ids = table
                     .query_ids(
-                        Filter::Field(("_id".into(), RangeQuery::Gt(Fv::U64(scanned)))),
+                        Filter::And(vec![
+                            Box::new(wanted.clone()),
+                            Box::new(Filter::Field((
+                                "_id".into(),
+                                RangeQuery::Gt(Fv::U64(scanned)),
+                            ))),
+                        ]),
                         Some(READ_BATCH),
                     )
                     .await
@@ -234,14 +243,6 @@ impl Session {
                 for id in ids {
                     scanned = id;
                     let row: ExposureRow = table.get_as(id).await.map_err(db_error)?;
-                    if row.space != space
-                        || query
-                            .element_id
-                            .as_ref()
-                            .is_some_and(|element| *element != row.element)
-                    {
-                        continue;
-                    }
                     let discoverable = match row.element.parse::<ElementId>() {
                         Ok(element) => {
                             store

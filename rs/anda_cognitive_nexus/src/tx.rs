@@ -1117,15 +1117,7 @@ impl Transaction {
             let mut space_effect = None;
             if identity_changed {
                 let mut space = self.store.get_space(&self.cx.space).await?;
-                let mut versions = space.policies["_kip_identity_changes"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                versions.push(Json::from(self.cx.seq));
-                if !space.policies.is_object() {
-                    space.policies = serde_json::json!({});
-                }
-                space.policies["_kip_identity_changes"] = Json::Array(versions);
+                space.record_identity_change(self.cx.seq);
                 space_effect = Some(space);
             }
             for (id, staged) in &self.staged {
@@ -1350,13 +1342,7 @@ impl Transaction {
     }
 
     pub(crate) fn record_reference(&mut self, supplied: &str, resolved: &str) {
-        let identity_version = self.authority.space.policies["_kip_identity_changes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Json::as_u64)
-            .max()
-            .unwrap_or(0);
+        let identity_version = self.authority.space.identity_version(u64::MAX);
         self.reference_bindings.push(serde_json::json!({
             "supplied": supplied, "resolved": resolved, "identity_version": identity_version,
             "path": format!("references[{}]", self.reference_bindings.len()), "op_id": self.cx.tx_id,

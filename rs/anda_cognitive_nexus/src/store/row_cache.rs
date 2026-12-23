@@ -16,6 +16,8 @@ use crate::id::ElementId;
 pub(crate) struct CachedRow {
     pub(crate) element: Arc<Element>,
     pub(crate) view: Arc<Json>,
+    /// Roughly the bytes this entry holds: the view, and a row about as large.
+    weight: usize,
 }
 
 impl CachedRow {
@@ -25,24 +27,21 @@ impl CachedRow {
         crate::repair::set_visible_reference(&mut view, None);
         Self {
             element: Arc::new(element),
+            weight: 2 * weigh(&view),
             view: Arc::new(view),
         }
     }
+}
 
-    /// Roughly the bytes this entry holds: the view, and a row about as large.
-    fn weight(&self) -> usize {
-        fn weigh(value: &Json) -> usize {
-            32 + match value {
-                Json::String(text) => text.len(),
-                Json::Array(items) => items.iter().map(weigh).sum(),
-                Json::Object(members) => members
-                    .iter()
-                    .map(|(name, value)| 24 + name.len() + weigh(value))
-                    .sum(),
-                _ => 0,
-            }
-        }
-        2 * weigh(&self.view)
+fn weigh(value: &Json) -> usize {
+    32 + match value {
+        Json::String(text) => text.len(),
+        Json::Array(items) => items.iter().map(weigh).sum(),
+        Json::Object(members) => members
+            .iter()
+            .map(|(name, value)| 24 + name.len() + weigh(value))
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -66,11 +65,12 @@ pub(crate) struct RowCache {
 
 impl RowCache {
     /// Half of what the database may keep as stored bytes, so a host that
-    /// turned that cache off or bounded it has bounded this one too.
+    /// turned that cache off or bounded it has bounded this one too. A cache
+    /// bounded by entries counts each as 8 KiB, about what a decoded row takes.
     pub(crate) fn new(storage: &anda_db::storage::StorageConfig) -> Self {
         let stored = storage
             .cache_max_bytes
-            .unwrap_or(storage.cache_max_capacity.saturating_mul(4096));
+            .unwrap_or(storage.cache_max_capacity.saturating_mul(8192));
         Self {
             capacity: usize::try_from(stored / 4).unwrap_or(usize::MAX),
             rows: Default::default(),
@@ -99,7 +99,7 @@ impl RowCache {
     }
 
     fn keep(&self, rows: &mut Generations, id: ElementId, row: Arc<CachedRow>) {
-        let weight = row.weight();
+        let weight = row.weight;
         if weight > self.capacity {
             return;
         }
@@ -120,7 +120,7 @@ impl RowCache {
                 let mut rows = self.0.rows.lock();
                 rows.epoch += 1;
                 if let Some(row) = rows.recent.remove(&self.1) {
-                    rows.weight -= row.weight();
+                    rows.weight -= row.weight;
                 }
                 rows.older.remove(&self.1);
             }
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn the_cache_keeps_what_is_used_and_stays_within_its_budget() {
-        let weight = row(1).1.weight() as u64;
+        let weight = row(1).1.weight as u64;
         let cache = RowCache::new(&StorageConfig::default().with_cache_max_bytes(weight * 40));
         for seq in 1..=100 {
             let (id, row) = row(seq);

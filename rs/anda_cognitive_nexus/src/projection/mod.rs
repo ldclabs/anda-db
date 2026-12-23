@@ -418,6 +418,21 @@ impl Context<'_> {
         Ok(())
     }
 
+    /// What this read was allowed to see, as a digest: one per read, because
+    /// neither the authority nor the caller changes while it runs.
+    fn authorization_view(&self) -> &str {
+        self.authorization_view.get_or_init(|| {
+            let mut authority = self.authority.clone();
+            authority.space.seq = 0;
+            authority.space.schema_environment_version = 0;
+            if let Some(object) = authority.space.policies.as_object_mut() {
+                object.remove("_kip_identity_changes");
+            }
+            let view = Json::String(format!("{:?}:{:?}", authority, self.auth));
+            crate::schema::contracts::digest(&view).expect("validated projection basis")
+        })
+    }
+
     /// Conservative version identities invalidate on every relevant Space or
     /// authorization change. There is no mutable trust model in this engine.
     pub fn projection_basis(
@@ -428,24 +443,11 @@ impl Context<'_> {
     ) -> anda_kip::ProjectionBasis {
         let digest =
             |v: &Json| crate::schema::contracts::digest(v).expect("validated projection basis");
-        let mut authority = self.authority.clone();
-        authority.space.seq = 0;
-        authority.space.schema_environment_version = 0;
-        if let Some(object) = authority.space.policies.as_object_mut() {
-            object.remove("_kip_identity_changes");
-        }
         anda_kip::ProjectionBasis {
             space_id: self.space.clone(),
             snapshot_seq: self.pinned_seq,
             schema_environment_version: self.env.version,
-            identity_version: self.authority.space.policies["_kip_identity_changes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Json::as_u64)
-                .filter(|v| *v <= self.pinned_seq)
-                .max()
-                .unwrap_or(0),
+            identity_version: self.authority.space.identity_version(self.pinned_seq),
             policy: anda_kip::ProjectionPolicyVersion {
                 id: policy.id.clone(),
                 version: digest(&serde_json::json!([
@@ -458,7 +460,7 @@ impl Context<'_> {
                 ])),
             },
             trust_version: policy.trust_version.clone(),
-            authorization_view: digest(&Json::String(format!("{:?}:{:?}", authority, self.auth))),
+            authorization_view: self.authorization_view().to_string(),
             context_refs: policy.context_refs.clone(),
             purpose: if policy.purpose.is_empty() {
                 if self.auth.purpose.is_empty() {

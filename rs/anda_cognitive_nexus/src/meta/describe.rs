@@ -491,56 +491,14 @@ fn depth_bound(cx: &Context<'_>, scalar: &Scalar) -> Result<u64, KipError> {
 ///
 /// An index lookup on the provenance key column rather than a scan: the
 /// `input_keys` index exists precisely so the DAG can be walked in the derived
-/// direction (§62).
+/// direction (§62). It covers DependencyBasis pins too, which a write refuses
+/// unless `inputs` names them.
 async fn activities_consuming(
     cx: &mut Context<'_>,
     id: crate::id::ElementId,
 ) -> Result<Vec<crate::id::ElementId>, KipError> {
     let key = crate::term::Endpoint::Local(id).key();
-    let mut ids = cx.store.activities_with_input(&cx.space, &key).await?;
-    // Required contracts remain traversable even on legacy rows whose optional
-    // Activity.inputs index was incomplete. The pins are read once per read,
-    // not once per element the walk reaches; the query budget bounds it.
-    if cx.dependency_pins.is_none() {
-        let candidates = cx.candidates(anda_kip::ElementKind::Activity, None).await?;
-        cx.charge(candidates.len())?;
-        let mut pins: std::collections::BTreeMap<String, Vec<crate::id::ElementId>> =
-            Default::default();
-        for candidate in candidates {
-            let Some(loaded) = cx.load_unattached(candidate).await? else {
-                continue;
-            };
-            let crate::store::Element::Activity(row) = loaded.as_ref() else {
-                continue;
-            };
-            for (_, basis) in row
-                .facets
-                .iter()
-                .filter(|(name, _)| name.ends_with("/DependencyBasis"))
-            {
-                for pin in basis["groups"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|g| g["pins"].as_array().into_iter().flatten())
-                {
-                    if let Some(source) = pin["id"].as_str() {
-                        pins.entry(source.to_string()).or_default().push(candidate);
-                    }
-                }
-            }
-        }
-        cx.dependency_pins = Some(pins);
-    }
-    if let Some(pinned) = cx
-        .dependency_pins
-        .as_ref()
-        .and_then(|pins| pins.get(&id.to_string()))
-    {
-        ids.extend(pinned.iter().copied());
-    }
-    ids.sort_unstable();
-    ids.dedup();
+    let ids = cx.store.activities_with_input(&cx.space, &key).await?;
     cx.charge(ids.len())?;
     Ok(ids)
 }
