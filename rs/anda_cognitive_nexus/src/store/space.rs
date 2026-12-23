@@ -61,6 +61,13 @@ pub struct SpaceDraft {
     pub default_classification: String,
 }
 
+/// One answer for a Space that does not exist and one the caller may not see.
+pub(crate) fn unknown_space(space_id: &str) -> KipError {
+    KipError::not_found_or_not_visible(format!(
+        "MemorySpace {space_id:?} does not exist in this Nexus, or policy hides it"
+    ))
+}
+
 impl Store {
     /// Creates a MemorySpace, or returns the existing one unchanged.
     ///
@@ -240,11 +247,9 @@ impl Store {
 
     /// Looks a Space up, failing when it does not exist.
     pub async fn get_space(&self, space_id: &str) -> Result<SpaceRow, KipError> {
-        self.find_space(space_id).await?.ok_or_else(|| {
-            KipError::not_found_or_not_visible(format!(
-                "MemorySpace {space_id:?} does not exist in this Nexus, or policy hides it"
-            ))
-        })
+        self.find_space(space_id)
+            .await?
+            .ok_or_else(|| unknown_space(space_id))
     }
 
     /// Allocates the next Space sequence and opens a write context on it.

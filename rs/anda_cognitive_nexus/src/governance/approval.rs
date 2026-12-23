@@ -74,11 +74,22 @@ pub fn resolve(
             .granted_approvals(space_id, &digest)
             .await?;
 
-        let approvers = granted
-            .iter()
-            .flat_map(|row| row.approver_ids.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .len();
+        // The Principal acting is not independent of its own request, whoever
+        // filed it, so its approval counts only where the approval says it may.
+        let mut approvers = BTreeSet::new();
+        let mut used = Vec::new();
+        for row in &granted {
+            let mut independent = row
+                .approver_ids
+                .iter()
+                .filter(|id| row.allow_self_approval || **id != auth.principal_id)
+                .peekable();
+            if independent.peek().is_some() {
+                used.push(super::store::approval_id(row._id));
+                approvers.extend(independent);
+            }
+        }
+        let approvers = approvers.len();
         if (approvers as u64) < decision.obligations.approvals_required {
             return Ok(Authorization {
                 reason: format!(
@@ -89,11 +100,6 @@ pub fn resolve(
             });
         }
 
-        let used: Vec<String> = granted
-            .iter()
-            .map(|row| super::store::approval_id(row._id))
-            .collect();
-        let _ = auth;
         Ok(Authorization {
             decision: Decision::AllowWithConstraints,
             reason: format!(

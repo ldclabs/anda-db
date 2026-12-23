@@ -4703,3 +4703,139 @@ async fn search_enforces_its_own_field_mask_and_result_limit() {
     );
     assert!(repeated.results[0].next_cursor.is_some());
 }
+
+#[tokio::test]
+async fn a_space_is_listed_and_described_only_to_those_who_may_discover_it() {
+    let nexus = stocked("space_visibility").await;
+    nexus
+        .store
+        .open_or_create_space(anda_cognitive_nexus::store::space::SpaceDraft {
+            space_id: "kip:space:private".into(),
+            name: "Private".into(),
+            description: "nobody else's business".into(),
+            owner_principal: SYSTEM_PRINCIPAL.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let reader = agent(nexus.governance(), "kip:principal:reader").await;
+    grant(
+        &nexus,
+        &reader,
+        &["discover", "read"],
+        AuthorityScope::default(),
+    )
+    .await;
+    let listed = async |session: &Session| -> Vec<String> {
+        run_as(session, "LIST SPACES")
+            .await
+            .first_result()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|space| space["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let session = nexus.session(AuthContext::principal(&reader));
+    assert_eq!(listed(&session).await, [DEFAULT_SPACE]);
+    let hidden = run_as(&session, r#"DESCRIBE SPACE "kip:space:private""#).await;
+    let absent = run_as(&session, r#"DESCRIBE SPACE "kip:space:absent""#).await;
+    assert_eq!(error_code(&hidden), "NotFoundOrNotVisible");
+    assert_eq!(error_code(&absent), "NotFoundOrNotVisible");
+    let own = run_as(&session, &format!("DESCRIBE SPACE {DEFAULT_SPACE:?}")).await;
+    assert_eq!(own.first_result().unwrap()["id"], DEFAULT_SPACE);
+
+    // A Grant in the other Space is what opens it.
+    nexus
+        .governance()
+        .create_grant(
+            GrantDraft {
+                space_id: "kip:space:private".into(),
+                grantee_principal: reader.clone(),
+                actions: vec!["discover".into()],
+                ..Default::default()
+            },
+            SYSTEM_PRINCIPAL,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed(&session).await, [DEFAULT_SPACE, "kip:space:private"]);
+    assert_eq!(listed(&nexus.system_session()).await.len(), 2);
+}
+
+#[tokio::test]
+async fn the_principal_acting_is_not_its_own_independent_approver() {
+    let nexus = stocked("approval_executor").await;
+    let gov = nexus.governance();
+    let asker = agent(gov, "kip:principal:asker").await;
+    let boss = agent(gov, "kip:principal:boss").await;
+    for who in [&asker, &boss] {
+        grant(
+            &nexus,
+            who,
+            &["read", "manage_policy"],
+            AuthorityScope::default(),
+        )
+        .await;
+    }
+    gov.publish_policy(
+        PolicyDraft {
+            policy_id: "kip:policy:one-eye".into(),
+            space_id: DEFAULT_SPACE.into(),
+            description: "Control-plane changes take an approval".into(),
+            statements: vec![PolicyStatement {
+                effect: "allow".into(),
+                actions: vec!["manage_policy".into()],
+                obligations: anda_cognitive_nexus::governance::rows::PolicyObligations {
+                    approvals_required: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+        },
+        SYSTEM_PRINCIPAL,
+    )
+    .await
+    .unwrap();
+    let mut space = nexus.store.get_space(DEFAULT_SPACE).await.unwrap();
+    space.default_policy_id = "kip:policy:one-eye".into();
+    nexus.store.put_space(&space).await.unwrap();
+    let request = async |allow_self_approval: bool| {
+        let approval = gov
+            .request_approval(
+                ApprovalDraft {
+                    space_id: DEFAULT_SPACE.into(),
+                    operation: "manage_policy".into(),
+                    subject_digest: anda_cognitive_nexus::governance::approval::subject_digest(
+                        DEFAULT_SPACE,
+                        Permission::ManagePolicy,
+                        &anda_cognitive_nexus::governance::ResourceContext::default(),
+                    ),
+                    required: 1,
+                    allow_self_approval,
+                    ..Default::default()
+                },
+                &asker,
+            )
+            .await
+            .unwrap();
+        gov.approve(approval._id, &boss, "").await.unwrap();
+    };
+    let act = async |who: &str| {
+        nexus
+            .session(AuthContext::principal(who))
+            .designate_self(DEFAULT_SPACE, None)
+            .await
+    };
+
+    // One approval by the boss lets the asker act, not the boss.
+    request(false).await;
+    assert_eq!(act(&boss).await.unwrap_err().name(), "RequiresApproval");
+    act(&asker).await.unwrap();
+    assert_eq!(act(&asker).await.unwrap_err().name(), "RequiresApproval");
+
+    // Unless the approval was filed as one its approver may use.
+    request(true).await;
+    act(&boss).await.unwrap();
+}
