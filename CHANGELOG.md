@@ -288,6 +288,48 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   `Store`, and so are their uploaders. Removed:
   `EncryptedStoreBuilder::with_meta_cache` (use `with_meta_cache_bytes` and
   `with_meta_cache_ttl`) and the deprecated `with_conditional_put`.
+- `anda_cognitive_nexus`: a commit no longer flushes every collection. `anda_db`
+  stores each row before a write returns, so the redo plan and the rows are
+  enough; the host's periodic flush is a checkpoint that keeps the next open
+  short. Creating a Concept in a Space of 4,000 elements took 59 writes and
+  2.6 ms and now takes 6 writes and 0.13 ms (in memory; every write saved is a
+  round trip on object storage). Opening a store takes about 25 ms more for
+  every 1,000 commits made since the last flush, so a host that never flushed
+  should start to, for example with `AndaDB::auto_flush`.
+- `anda_cognitive_nexus`: a statement writes nothing before it commits. Element
+  ids are reserved in memory instead of by inserting placeholder rows, so a
+  rejected or previewed statement has nothing to clean up and `PREVIEW KML` no
+  longer waits for, or stops, other Spaces. Placeholders an older release left
+  are still removed when a store is opened. It needs the `anda_db` release that
+  adds `Collection::reserve_id`.
+- `anda_db`: `Collection::reserve_id` sets the next document id aside without
+  writing anything, and `Collection::add_with_id` stores a document under it, for
+  callers whose documents refer to each other. Recovery finds such a document
+  whatever was checkpointed in between.
+- `anda_cognitive_nexus`: a query with a `LIMIT` stops as soon as it has its rows,
+  if its block starts from an element pattern, every later clause follows from
+  what is already bound, and it has no `ORDER BY` or aggregate. A join over a
+  Space of 4,000 elements went from 47 to 0.2 ms, with `BELIEF` from 95 to 0.5 ms;
+  at 32,000 elements they take 0.4 and 1.1 ms. Pages contain the same rows in
+  the same order.
+- `anda_cognitive_nexus`: decoded elements are shared by all queries, in a cache
+  that uses up to half of the object cache budget on top of it. A full scan of a
+  Space that fits is about five times as fast (`ORDER BY`: 8.5 to 1.8 ms for
+  4,000 elements).
+- `anda_cognitive_nexus`: `PURGE` finds what refers to an element through indexes.
+  It read the whole Space, which took 240 ms for 16,000 elements and failed with
+  `ResourceExhausted` above 100,000; it now takes 2 to 3 ms.
+- `anda_cognitive_nexus`: `LIST SPACES` and `DESCRIBE SPACE` answer only about
+  Spaces the caller may discover. They named every Space, with its description and
+  owner, to anyone who could discover one.
+- `anda_cognitive_nexus`: a Principal's own approval no longer counts towards the
+  approvals its operation needs, unless the approval says `allow_self_approval`.
+- `anda_cognitive_nexus`: removed functions nothing called: `Transaction::abort`
+  (drop the transaction instead), `Transaction::authorize_new`,
+  `Solutions::{join, left_join, anti_join}`, `Context::{active_concepts,
+  match_element}`, `Store::elements_at`, `EffectiveAuthority::attribution_assurance`,
+  `Permission::grantable_by_cognitive_content`, `Belief::policy_identity`,
+  `contracts::validate_record` and `governance::store::audit_id`.
 
 ## [anda_db 0.14.6 / anda_db_schema 0.14.4 / anda_object_store 0.14.4 / anda_db_btree 0.14.4 / anda_db_tfs 0.14.4 / anda_db_hnsw 0.14.3] — 2026-12-14
 

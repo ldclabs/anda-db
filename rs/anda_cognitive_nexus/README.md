@@ -352,6 +352,9 @@ observations. Ordinary sessions still reject future cutoffs.
 - **Stack use.** Heavy APIs return boxed futures, so opening a Nexus or running
   a KIP command fits a spawned thread's stack even in debug builds (about
   170–270 KiB); `tests/stack_budget.rs` holds the line.
+- **Flush periodically**, for example with `AndaDB::auto_flush`. A commit is
+  durable without it, but the next open has to read again what was written since
+  the last flush: about 25 ms per 1,000 commits in memory, more on remote storage.
 - **Close** with `nexus.close().await` to flush the underlying database.
 
 ## Upgrading
