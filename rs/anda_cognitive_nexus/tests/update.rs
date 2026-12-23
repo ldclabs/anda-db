@@ -1079,4 +1079,13 @@ async fn referrers_are_complete_for_every_reference_path() {
         assert_eq!(found, expected, "referrers of {}", target.id());
     }
     assert!(paths >= 14, "the fixture must exercise the paths: {paths}");
+
+    // A stub has lost its own correction links. The other end still cites it.
+    ok(
+        &nexus,
+        &format!(r#"PURGE "{cited}" REFERENCE POLICY "tombstone_reference" CONFIRM "PURGE""#),
+    )
+    .await;
+    let referring = nexus.store.referrers(DEFAULT_SPACE, cited).await.unwrap();
+    assert!(referring.contains(&handle(&made, "fixed")));
 }

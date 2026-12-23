@@ -181,7 +181,11 @@ This includes compound B-Tree and multi-field BM25 indexes.
 
 ### Document Identity
 
-Document ids are unsigned 64-bit integers. The collection manages document-id assignment internally when using `add` and `add_from`. `reserve_id` sets the next id aside without writing anything; dropping the reservation gives the id up, and no id is reused.
+Document ids are unsigned 64-bit integers. `add` and `add_from` allocate ids automatically.
+`reserve_id` sets the next id aside in memory. Keep the reservation until
+`add_with_id` completes. Dropping an unused reservation leaves a gap on the live
+handle. After a restart, an id that was never persisted can be allocated again.
+Replay journaled ids before accepting new writes.
 
 Each collection also maintains:
 

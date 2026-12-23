@@ -488,7 +488,7 @@ async fn optional_element_indexes_stay_sparse_through_crud_and_recovery() {
                 .await
                 .unwrap(),
             &["expires_at", "client_key", "content_digest"],
-            &["seq", "generated_by", "corrected_by", "observed_at"],
+            &["seq", "generated_by", "observed_at"],
         ),
         (
             store

@@ -75,31 +75,29 @@ impl Collection {
 
     async fn add_with_id_impl(&self, id: DocumentId, doc: Document) -> Result<(), DBError> {
         let doc = self.admit_new(doc)?;
-        if id == 0 {
-            return Err(DBError::AlreadyExists {
-                name: self.name.clone(),
-                path: Self::doc_path(id),
-                source: format!("document id {id} is taken or invalid").into(),
-                _id: id,
-            });
-        }
         // Serialize concurrent adds/mutations on the same id so a losing add
         // cannot roll back the winning document's index entries, and so
         // `record_mutation` holds the document lock as required.
         let _doc_guard = self.doc_lock(id).lock().await;
         self.ensure_mutable()?;
-        if self.contains(id) {
-            return Err(DBError::AlreadyExists {
-                name: self.name.clone(),
-                path: Self::doc_path(id),
-                source: format!("document id {id} is taken or invalid").into(),
-                _id: id,
-            });
-        }
-        {
+        let restoring = {
             let mut adding = self.adding.lock();
-            adding.insert(id);
-            self.max_document_id.fetch_max(id, Ordering::AcqRel);
+            // Automatic adds claim their id under this same lock.
+            if id == 0 || self.contains(id) || !adding.writing.insert(id) {
+                return Err(DBError::AlreadyExists {
+                    name: self.name.clone(),
+                    path: Self::doc_path(id),
+                    source: format!("document id {id} is taken or invalid").into(),
+                    _id: id,
+                });
+            }
+            let previous = self.max_document_id.fetch_max(id, Ordering::AcqRel);
+            id <= previous && !adding.reserved.contains(&id)
+        };
+        if restoring {
+            // New scans already see this write. Drain older scans before
+            // indexing, without holding the gate across any I/O.
+            drop(self.restore_gate.write());
         }
         // Recovery looks for unrecorded documents above the checkpoint only. A
         // checkpoint never passes a reserved id, but may have passed this one.
@@ -112,7 +110,11 @@ impl Collection {
             Ok(()) => self.commit_add(id, doc).await,
             Err(err) => Err(err),
         };
-        self.adding.lock().remove(&id);
+        let mut adding = self.adding.lock();
+        adding.writing.remove(&id);
+        if result.is_ok() {
+            adding.reserved.remove(&id);
+        }
         result
     }
 
@@ -144,9 +146,9 @@ impl Collection {
         // id forever; a cancelled add poisons the handle and the reopen
         // repair scan (bounded by the allocation watermark) recovers or
         // retires the id.
-        let id = self.begin_add()?;
+        let id = self.begin_add(false)?;
         let result = self.commit_add(id, doc).await;
-        self.adding.lock().remove(&id);
+        self.adding.lock().writing.remove(&id);
         result.map(|()| id)
     }
 

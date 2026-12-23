@@ -31,7 +31,12 @@ impl Collection {
         let mut metadata = self.metadata();
         // No add runs during a flush, so every id is settled but a reserved
         // one, whose document may still come and has to be looked for then.
-        metadata.stats.check_point = self.settled_below().saturating_sub(1);
+        // Reservations can be made and dropped even during this flush.
+        // Never certify an id beyond the allocator snapshot saved with it.
+        metadata.stats.check_point = metadata
+            .stats
+            .max_document_id
+            .min(self.settled_below().saturating_sub(1));
         metadata.stats.last_saved = now_ms.max(metadata.stats.last_saved);
         // `read_only` describes this handle, not the collection: `close`
         // flips it to `true` before its final flush, so persisting the live

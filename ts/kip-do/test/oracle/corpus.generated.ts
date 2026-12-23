@@ -1487,6 +1487,7 @@ const CORPUS: readonly string[] = [
   "PURGE \"E-1\" CONFIRM \"PURGE\"",
   "PURGE \"{alice}\" CONFIRM \"PURGE\"",
   "PURGE \"{alice}\" REFERENCE POLICY \"deny_if_referenced\" CONFIRM \"PURGE\"",
+  "PURGE \"{cited}\" REFERENCE POLICY \"tombstone_reference\" CONFIRM \"PURGE\"",
   "PURGE \"{third}\" CONFIRM \"PURGE\"",
   "PURGE :e",
   "PURGE :e CONFIRM",

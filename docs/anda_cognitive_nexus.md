@@ -592,6 +592,9 @@ differently. A Grant stands on its own; a Delegation is only ever as good as its
 delegator's authority *right now*, so revoking the parent disables the child
 even though the child's record still says `active`.
 
+A named delegation chain applies to one Space. With that chain, `LIST SPACES`
+lists only the request Space and `DESCRIBE SPACE` treats other Spaces as hidden.
+
 Policy versions append and never overwrite, so an audit can still answer *which
 version authorized this* after the policy has moved on. Revocation is a status
 change, never a delete, for the same reason.
@@ -688,6 +691,8 @@ currently allow ordinary use.
 `PURGE` is guarded four ways: the `purge` permission, a legal hold that stops it
 outright, a `REFERENCE POLICY` defaulting to `deny_if_referenced`, and an
 erasure that leaves an identity stub carrying a content digest.
+Nexus looks up Evidence corrections through indexes on `corrects` and
+`corrected_by` so it can still find references to a stub.
 
 Every recorded version is destroyed with the content — a purge that left the
 version log behind would leave the element fully readable through `AS OF`.

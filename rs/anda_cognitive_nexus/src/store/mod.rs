@@ -720,6 +720,9 @@ async fn init_evidence(c: &mut Collection) -> Result<(), DBError> {
     // Indexed for lookup, never for identity: two independent observations of
     // the same bytes are two observations (§73).
     c.create_btree_index_nx(&["content_digest"]).await?;
+    // A purged Evidence stub no longer carries its half of a correction.
+    c.create_btree_index_nx(&["corrects"]).await?;
+    c.create_btree_index_nx(&["corrected_by"]).await?;
     c.create_bm25_index_nx(&["payload_inline"]).await?;
     backfill_keys::<EvidenceRow>(c, "record_keys").await?;
     c.create_btree_index_nx(&["record_keys"]).await?;
@@ -908,9 +911,8 @@ impl Store {
     ///
     /// Complete, because a destructive operation relies on it: `query_keys`
     /// records each Profile structural field and each Core reference column,
-    /// the remaining Core edges have a key column of their own, and an Evidence
-    /// correction is recorded on both of its ends. Each candidate is read back
-    /// and checked, so a stale index entry cannot add one.
+    /// and the remaining Core edges have indexes of their own. Each candidate
+    /// is read back and checked, so a stale index entry cannot add one.
     pub async fn referrers(
         &self,
         space_id: &str,
@@ -944,14 +946,6 @@ impl Store {
             }
             let endpoint = crate::term::Endpoint::Local(target).key();
             let mut candidates: BTreeSet<ElementId> = BTreeSet::new();
-            if let Some(Element::Evidence(row)) = self.find_element(target).await? {
-                candidates.extend(
-                    row.corrects
-                        .iter()
-                        .chain(&row.corrected_by)
-                        .filter_map(|id| id.parse::<ElementId>().ok()),
-                );
-            }
             for kind in ElementKind::ALL {
                 let mut filters = vec![Box::new(key_filter("query_keys", &keys))];
                 let columns: &[(&str, &str)] = match kind {
@@ -960,6 +954,9 @@ impl Store {
                     }
                     ElementKind::Assertion => {
                         &[("proposition_id", &id), ("asserted_by_key", &endpoint)]
+                    }
+                    ElementKind::Evidence if target.kind == ElementKind::Evidence => {
+                        &[("corrects", &id), ("corrected_by", &id)]
                     }
                     _ => &[],
                 };

@@ -17,7 +17,7 @@ use anda_cognitive_nexus::{
         },
         store::{
             ActorBindingDraft, ApprovalDraft, DelegationDraft, GovernanceStore, GrantDraft,
-            GroupDraft, PolicyDraft, PrincipalDraft, grant_id,
+            GroupDraft, PolicyDraft, PrincipalDraft, delegation_id, grant_id,
         },
     },
     nexus::DEFAULT_SPACE,
@@ -4762,6 +4762,29 @@ async fn a_space_is_listed_and_described_only_to_those_who_may_discover_it() {
         .unwrap();
     assert_eq!(listed(&session).await, [DEFAULT_SPACE, "kip:space:private"]);
     assert_eq!(listed(&nexus.system_session()).await.len(), 2);
+
+    // The named chain only applies to the default Space, even with a direct
+    // grant in the other Space.
+    let link = nexus
+        .governance()
+        .create_delegation(
+            DelegationDraft {
+                space_id: DEFAULT_SPACE.into(),
+                delegator_principal: SYSTEM_PRINCIPAL.into(),
+                delegate_principal: reader.clone(),
+                actions: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            },
+            SYSTEM_PRINCIPAL,
+        )
+        .await
+        .unwrap();
+    let delegated = nexus.session(
+        AuthContext::principal(&reader).with_delegation_chain(vec![delegation_id(link._id)]),
+    );
+    let hidden = run_as(&delegated, r#"DESCRIBE SPACE "kip:space:private""#).await;
+    assert_eq!(error_code(&hidden), "NotFoundOrNotVisible");
+    assert_eq!(listed(&delegated).await, [DEFAULT_SPACE]);
 }
 
 #[tokio::test]

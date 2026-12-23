@@ -263,7 +263,6 @@ impl Collection {
                 "No HNSW index matches the query vector dimension; returning text-only results",
             );
         }
-        let settled = self.settled_below();
         let prefilter_limit = options.prefilter_limit.min(4096);
         let selected = if let Some(filter) = &query.filter
             && prefilter_limit > 0
@@ -274,6 +273,8 @@ impl Collection {
         } else {
             None
         };
+        // The optional prefilter above takes its own scan guard.
+        let (_guard, settled) = self.scan_bound();
         let max_candidates = options.max_candidates.clamp(limit, 4096);
         let mut breadth = limit
             .saturating_mul(options.oversample.max(1))
@@ -721,7 +722,7 @@ impl Collection {
             return Ok(page);
         }
         if let Filter::Field((name, query)) = filter {
-            let settled = self.settled_below();
+            let (_guard, settled) = self.scan_bound();
             let index = self.filter_index(name)?;
             // A page holds no other ids of a sorted posting than these.
             let mut ids = Self::scan_field(index, query, stats, |posting| match posting.last() {
@@ -763,7 +764,7 @@ impl Collection {
         filter: &Filter,
         stats: &mut QueryStats,
     ) -> Result<Treemap, DBError> {
-        let settled = self.settled_below();
+        let (_guard, settled) = self.scan_bound();
         let mut ids = self.matching(filter, None, stats)?;
         if ids.maximum().is_some_and(|last| last >= settled) {
             ids.and_inplace(self.doc_ids.read().bitmap());
@@ -967,7 +968,7 @@ impl Collection {
         order: ScanOrder,
         stats: &mut QueryStats,
     ) -> Result<Vec<DocumentId>, DBError> {
-        let settled = self.settled_below();
+        let (_guard, settled) = self.scan_bound();
         let mut postings = Vec::with_capacity(equalities.len());
         for (name, value) in equalities {
             let index = self.filter_index(name)?;

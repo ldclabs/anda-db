@@ -5498,8 +5498,9 @@ async fn a_reserved_id_is_recovered_whatever_was_checkpointed_meanwhile() -> Res
     assert_eq!(later, 3, "a given up id is not reused");
     assert_eq!(collection.ids(), vec![3]);
 
-    // The checkpoint covers the later document but not the reserved id.
+    // The bitmap includes the later document, but recovery must still probe id 2.
     collection.flush(unix_ms()).await?;
+    assert_eq!(collection.metadata().stats.check_point, 1);
     collection
         .add_with_id(reserved.id(), doc(&collection, "reserved"))
         .await?;
@@ -5543,37 +5544,33 @@ async fn a_reserved_id_is_recovered_whatever_was_checkpointed_meanwhile() -> Res
 #[tokio::test]
 async fn a_reserved_id_is_never_returned_before_its_document_exists() -> Result<(), DBError> {
     let (object_store, faults) = fault_store();
-    let gate = FaultGate::new();
-    pause_puts(&faults, "data/1.cbor", FaultKind::PauseBefore(gate.clone()));
-    let db = AndaDB::connect(
-        object_store,
-        DBConfig {
-            name: "test_db".to_string(),
-            storage: StorageConfig {
-                compress_level: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await?;
+    let db = connect_test_db(object_store).await?;
     let collection = create_test_collection(&db, async |collection| {
         collection.create_btree_index_nx(&["name"]).await
     })
     .await?;
     let reserved = collection.reserve_id()?;
     let filter = Filter::Field(("name".into(), RangeQuery::Eq(Fv::Text("one".into()))));
-    // The bound a query takes first must not pass an id that is still to come.
-    assert_eq!(collection.settled_below(), 1);
+    let id = reserved.id();
+    // A failed attempt leaves the reservation in place for a retry.
+    faults.push_rule(FaultRule::fail_once(FaultOp::Put, "data/1.cbor"));
+    let doc = Document::try_from(collection.schema(), &create_test_doc(0, "one", 1, vec![]))?;
+    assert!(collection.add_with_id(id, doc).await.is_err());
+    assert_eq!(collection.settled_below(), id);
+
+    let gate = FaultGate::new();
+    pause_puts(&faults, "data/1.cbor", FaultKind::PauseBefore(gate.clone()));
     let adding = {
         let collection = collection.clone();
         tokio::spawn(async move {
             let doc = create_test_doc(0, "one", 1, vec![]);
             let doc = Document::try_from(collection.schema(), &doc)?;
-            collection.add_with_id(reserved.id(), doc).await
+            collection.add_with_id(id, doc).await
         })
     };
     gate.wait_entered().await;
+    // The write now owns the id even if the caller releases its reservation.
+    drop(reserved);
     assert!(collection.query_all_ids(filter.clone()).await?.is_empty());
     gate.release();
     adding.await.expect("add task panicked")?;
@@ -5584,34 +5581,38 @@ async fn a_reserved_id_is_never_returned_before_its_document_exists() -> Result<
 
 #[tokio::test]
 async fn concurrent_add_with_id_on_the_same_id_keeps_indexes_intact() -> Result<(), DBError> {
+    check_concurrent_add(true).await?;
+    check_concurrent_add(false).await
+}
+
+async fn check_concurrent_add(reserve: bool) -> Result<(), DBError> {
     let (object_store, faults) = fault_store();
     let gate = FaultGate::new();
-    pause_puts(&faults, "data/1.cbor", FaultKind::PauseBefore(gate.clone()));
-    let db = AndaDB::connect(
-        object_store,
-        DBConfig {
-            name: "test_db".to_string(),
-            storage: StorageConfig {
-                compress_level: 0,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await?;
+    faults.push_rule(FaultRule {
+        op: FaultOp::Put,
+        path_contains: Some("data/1.cbor".into()),
+        skip: 0,
+        times: 1,
+        kind: FaultKind::PauseBefore(gate.clone()),
+    });
+    let db = connect_test_db(object_store).await?;
     let collection = create_test_collection(&db, async |collection| {
         collection.create_btree_index_nx(&["name"]).await?;
         collection.create_bm25_index_nx(&["name"]).await
     })
     .await?;
-    let reserved = collection.reserve_id()?;
-    let id = reserved.id();
+    let reserved = reserve.then(|| collection.reserve_id()).transpose()?;
+    let id = 1;
     let first = {
         let collection = collection.clone();
         tokio::spawn(async move {
             let doc =
                 Document::try_from(collection.schema(), &create_test_doc(0, "same", 1, vec![]))?;
-            collection.add_with_id(id, doc).await
+            if let Some(reserved) = reserved {
+                collection.add_with_id(reserved.id(), doc).await
+            } else {
+                collection.add(doc).await.map(|_| ())
+            }
         })
     };
     gate.wait_entered().await;
@@ -5635,8 +5636,6 @@ async fn concurrent_add_with_id_on_the_same_id_keeps_indexes_intact() -> Result<
             .count(),
         1
     );
-    drop(reserved);
-
     let filter = Filter::Field(("name".into(), RangeQuery::Eq(Fv::Text("same".into()))));
     assert_eq!(collection.query_all_ids(filter).await?, vec![id]);
     assert_eq!(

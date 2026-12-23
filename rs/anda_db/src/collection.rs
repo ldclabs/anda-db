@@ -50,11 +50,11 @@ pub struct Collection {
     metadata: RwLock<CollectionMetadata>,
     /// Highest document ID assigned so far
     max_document_id: AtomicU64,
-    /// Ids allocated by adds that have not finished, and reserved ones no add
-    /// has used yet. An add indexes its document before writing it, so these
-    /// are the only ids an index can return for a document that does not exist
-    /// yet; see [`Collection::settled_below`]. A cancelled add stays in here.
-    adding: parking_lot::Mutex<BTreeSet<DocumentId>>,
+    /// An add indexes its document before writing it. Track the ids a query
+    /// must check against the live bitmap until the write finishes.
+    adding: parking_lot::Mutex<PendingAdds>,
+    /// Restoring an old id must wait for index scans that took a higher bound.
+    restore_gate: RwLock<()>,
     /// Counter for search operations
     search_count: AtomicU64,
     /// Counter for get operations
@@ -385,7 +385,14 @@ impl Debug for Collection {
     }
 }
 
-/// A document id set aside by [`Collection::reserve_id`] until this drops.
+#[derive(Default)]
+struct PendingAdds {
+    reserved: BTreeSet<DocumentId>,
+    /// Independent of the reservation's lifetime. A cancelled add stays here.
+    writing: BTreeSet<DocumentId>,
+}
+
+/// A document id set aside by [`Collection::reserve_id`] until stored or dropped.
 #[derive(Debug)]
 pub struct ReservedId {
     id: DocumentId,
@@ -400,11 +407,7 @@ impl ReservedId {
 
 impl Drop for ReservedId {
     fn drop(&mut self) {
-        // A poisoned handle keeps the id: an add that used it may have been
-        // cancelled halfway, and reads still go through this handle.
-        if !self.collection.is_poisoned() {
-            self.collection.adding.lock().remove(&self.id);
-        }
+        self.collection.adding.lock().reserved.remove(&self.id);
     }
 }
 
@@ -474,7 +477,7 @@ impl Collection {
     /// Allocates the next document id and records its add as unfinished. Both
     /// happen under one lock, so [`Self::settled_below`] can never miss an id
     /// that is allocated but not recorded yet.
-    fn begin_add(&self) -> Result<DocumentId, DBError> {
+    fn begin_add(&self, reserve: bool) -> Result<DocumentId, DBError> {
         let mut adding = self.adding.lock();
         let id = self
             .max_document_id
@@ -485,36 +488,44 @@ impl Collection {
                 source: "document id counter exhausted (u64::MAX)".into(),
             })?;
         self.max_document_id.store(id, Ordering::Release);
-        adding.insert(id);
+        if reserve {
+            adding.reserved.insert(id);
+        } else {
+            adding.writing.insert(id);
+        }
         Ok(id)
     }
 
     /// Sets the next document id aside for [`Self::add_with_id`], writing
-    /// nothing. Dropping the reservation gives the id up; it is not reused.
+    /// nothing. Dropping an unused reservation skips that id on this handle.
     ///
     /// For a caller that has to name a document before it can write it. While
-    /// a reservation is held, checkpoints do not advance past its id, so hold
+    /// an unused reservation is held, checkpoints do not advance past its id, so hold
     /// it no longer than the operation that needs it.
     pub fn reserve_id(self: &Arc<Self>) -> Result<ReservedId, DBError> {
         self.ensure_mutable()?;
         Ok(ReservedId {
-            id: self.begin_add()?,
+            id: self.begin_add(true)?,
             collection: self.clone(),
         })
     }
 
-    /// A bound below which no add is unfinished or yet to come. Queries read
-    /// it **before** any index and then only have to check returned ids at or
-    /// above it against the id set, which usually is none of them.
+    /// The first id an unfinished add or a new allocation could publish.
     fn settled_below(&self) -> DocumentId {
         let adding = self.adding.lock();
-        match adding.first() {
-            Some(id) => *id,
-            None => self
-                .max_document_id
-                .load(Ordering::Acquire)
-                .saturating_add(1),
-        }
+        adding
+            .reserved
+            .first()
+            .into_iter()
+            .chain(adding.writing.first())
+            .min()
+            .copied()
+            .unwrap_or_else(|| self.max_document_id().saturating_add(1))
+    }
+
+    /// Keep a journal restore from publishing below an index scan's bound.
+    fn scan_bound(&self) -> (parking_lot::RwLockReadGuard<'_, ()>, DocumentId) {
+        (self.restore_gate.read(), self.settled_below())
     }
 
     /// Whether this handle or its database is in read-only mode.

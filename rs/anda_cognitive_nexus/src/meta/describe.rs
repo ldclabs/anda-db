@@ -723,6 +723,11 @@ async fn may_discover_space(cx: &Context<'_>, id: &str) -> Result<bool, KipError
     if id == cx.space {
         return Ok(true);
     }
+    // Every link of a named chain was validated for the request Space.
+    // It cannot apply elsewhere, even if the Principal also has direct grants.
+    if !cx.auth.delegation_chain.is_empty() {
+        return Ok(false);
+    }
     let authority = crate::governance::EffectiveAuthority::resolve(cx.store, id, cx.auth).await?;
     Ok(authority
         .authorize(Permission::Discover, &ResourceContext::default(), cx.auth)
