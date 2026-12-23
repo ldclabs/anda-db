@@ -28,6 +28,7 @@ use anda_kip::{
 
 use super::Context;
 use super::binding::{Binding, Solutions};
+use super::validation::{Scope, bind_clause};
 use crate::id::ElementId;
 use crate::schema::{Intent, SymbolKind};
 use crate::store::{eq_field, key_filter};
@@ -188,7 +189,7 @@ impl Context<'_> {
                 subject, predicate, ..
             } => {
                 self.endpoint_slot(subject)?;
-                self.predicate_atom(predicate)?;
+                self.exact_predicate(predicate)?;
             }
             WhereClause::Structural {
                 subject,
@@ -388,21 +389,6 @@ impl Context<'_> {
         }
     }
 
-    pub(super) fn can_page_element(&self, clause: &anda_kip::WhereClause) -> bool {
-        use anda_kip::WhereClause as W;
-        let (kind, matcher) = match clause {
-            W::Concept { matcher, .. } => (ElementKind::Concept, matcher),
-            W::Assertion { matcher, .. } => (ElementKind::Assertion, matcher),
-            W::Evidence { matcher, .. } => (ElementKind::Evidence, matcher),
-            W::Activity { matcher, .. } => (ElementKind::Activity, matcher),
-            _ => return false,
-        };
-        matcher.iter().all(|(key, value)| {
-            column_of(kind, key).is_some()
-                && matches!(value, MatchValue::Literal(_) | MatchValue::Param(_))
-        })
-    }
-
     /// Exact covering filter for a single indexed element pattern. This is
     /// used only under whole-Space unmasked authority and without field binds.
     pub(super) fn covering_element(
@@ -410,9 +396,6 @@ impl Context<'_> {
         clause: &anda_kip::WhereClause,
     ) -> Result<Option<(ElementKind, String, Filter)>, KipError> {
         use anda_kip::WhereClause as W;
-        if !self.can_page_element(clause) {
-            return Ok(None);
-        }
         let (kind, variable, matcher) = match clause {
             W::Concept { variable, matcher } => (ElementKind::Concept, variable, matcher),
             W::Assertion { variable, matcher } => (ElementKind::Assertion, variable, matcher),
@@ -420,6 +403,12 @@ impl Context<'_> {
             W::Activity { variable, matcher } => (ElementKind::Activity, variable, matcher),
             _ => return Ok(None),
         };
+        if !matcher.iter().all(|(key, value)| {
+            column_of(kind, key).is_some()
+                && matches!(value, MatchValue::Literal(_) | MatchValue::Param(_))
+        }) {
+            return Ok(None);
+        }
         let mut filters = vec![eq_field("space", Fv::Text(self.space.clone()))];
         if !matcher.contains_key("state") {
             filters.push(eq_field("state", Fv::Text("active".into())));
@@ -544,32 +533,11 @@ impl Context<'_> {
                 None => match bound {
                     Some(ids) => ids.into_iter().filter(|id| id.kind == kind).collect(),
                     None => {
-                        if let Some(page) = self.element_page {
-                            if let Some(after) = page.seek {
-                                filters.push(Filter::Field((
-                                    "_id".into(),
-                                    RangeQuery::Gt(Fv::U64(after)),
-                                )));
-                            }
-                            self.store
-                                .elements(kind)
-                                .query_candidate_ids_on_worker(
-                                    Filter::And(filters.into_iter().map(Box::new).collect()),
-                                    page.window
-                                        .min(self.remaining_candidates().saturating_add(1)),
-                                )
-                                .await
-                                .map_err(crate::error::db_error)?
-                                .into_iter()
-                                .map(|seq| ElementId::new(kind, seq))
-                                .collect()
-                        } else {
-                            self.candidates(
-                                kind,
-                                Some(Filter::And(filters.into_iter().map(Box::new).collect())),
-                            )
-                            .await?
-                        }
+                        self.candidates(
+                            kind,
+                            Some(Filter::And(filters.into_iter().map(Box::new).collect())),
+                        )
+                        .await?
                     }
                 },
             };
@@ -1878,6 +1846,16 @@ impl Context<'_> {
         }
     }
 
+    /// The one predicate a `BELIEF SLOT` names.
+    fn exact_predicate(&mut self, atom: &PredAtom) -> Result<String, KipError> {
+        match self.predicate_atom(atom)? {
+            PredicateSlot::Fixed(mut symbols) if symbols.len() == 1 => Ok(symbols.remove(0)),
+            _ => Err(KipError::projection_target_unbounded(
+                "BELIEF SLOT needs one exact predicate; projection never walks a raw path",
+            )),
+        }
+    }
+
     fn predicate_atom(&mut self, atom: &PredAtom) -> Result<PredicateSlot, KipError> {
         Ok(match atom {
             PredAtom::Variable(name) => PredicateSlot::Bind(name.clone()),
@@ -2010,6 +1988,91 @@ fn bound_elements(known: &Solutions, name: &str) -> Option<Vec<ElementId>> {
         ids.insert(row.get(index)?.element()?);
     }
     Some(ids.into_iter().collect())
+}
+
+/// Whether a block's rows can be solved a batch of leading elements at a time.
+///
+/// The block has to start from a pattern that enumerates one kind of element,
+/// so its rows are ordered by that element's id first, and every later clause
+/// has to be one an index answers from what those elements bind: a clause that
+/// reads anything else would be read again for each batch.
+pub(super) fn solves_by_element(clauses: &[anda_kip::WhereClause]) -> bool {
+    use anda_kip::WhereClause as W;
+    let Some((first, rest)) = clauses.split_first() else {
+        return false;
+    };
+    let leads = match first {
+        W::Concept { .. } | W::Assertion { .. } | W::Evidence { .. } | W::Activity { .. } => true,
+        W::Proposition {
+            variable: Some(_),
+            matcher: PropositionMatcher::Tuple(triple),
+        } => {
+            matches!(triple.predicate, PredTerm::Atom(_))
+                && !is_inline_pattern(&triple.subject)
+                && !is_inline_pattern(&triple.object)
+        }
+        _ => false,
+    };
+    let mut bound = Scope::default();
+    bind_clause(first, &mut bound);
+    leads && follows(rest, &mut bound)
+}
+
+/// Whether each clause is narrowed by a variable in `bound`, which gains what
+/// the clause binds for the clauses after it.
+fn follows(clauses: &[anda_kip::WhereClause], bound: &mut Scope) -> bool {
+    use anda_kip::WhereClause as W;
+    fn ends(subject: &Term, object: &Term, bound: &Scope) -> bool {
+        !is_inline_pattern(subject)
+            && !is_inline_pattern(object)
+            && [subject, object]
+                .into_iter()
+                .any(|end| matches!(end, Term::Variable(name) if bound.contains(name)))
+    }
+    clauses.iter().all(|clause| {
+        let narrowed = match clause {
+            W::Concept { variable, .. }
+            | W::Evidence { variable, .. }
+            | W::Activity { variable, .. } => bound.contains(variable),
+            W::Assertion { variable, matcher } => {
+                bound.contains(variable)
+                    || matches!(matcher.get("proposition"),
+                        Some(MatchValue::Variable(name)) if bound.contains(name))
+            }
+            W::Proposition {
+                matcher: PropositionMatcher::Tuple(triple),
+                ..
+            }
+            | W::Belief {
+                target: anda_kip::BeliefTarget::Tuple(triple),
+                ..
+            } => ends(&triple.subject, &triple.object, bound),
+            W::Structural {
+                subject, object, ..
+            } => ends(subject, object, bound),
+            W::Not(inner) | W::Optional(inner) => {
+                // What an OPTIONAL binds may be missing from a row, so it
+                // narrows nothing after the block.
+                return follows(inner, &mut bound.clone());
+            }
+            // A variable an OPTIONAL left unbound in one row takes the
+            // projections of the others, so it has to be bound in every row.
+            W::Belief {
+                target: anda_kip::BeliefTarget::Proposition(name),
+                ..
+            }
+            | W::BeliefSlot {
+                subject: Term::Variable(name),
+                ..
+            } => bound.contains(name),
+            W::Proposition { .. } | W::Filter { .. } | W::Belief { .. } | W::BeliefSlot { .. } => {
+                true
+            }
+            W::Search(_) | W::Union(_) => false,
+        };
+        bind_clause(clause, bound);
+        narrowed
+    })
 }
 
 /// The endpoints a variable is already bound to by the solutions so far.
@@ -2189,12 +2252,6 @@ impl Context<'_> {
                     vec![self.scalar_element(scalar, ElementKind::Proposition)?],
                 ),
                 anda_kip::BeliefTarget::Proposition(name) => {
-                    if !solutions.binds(name) {
-                        return Err(KipError::projection_target_unbound(format!(
-                            "?{name} is not bound to a Proposition; BELIEF projects about a \
-                             Proposition, so one has to be identified before it can be projected"
-                        )));
-                    }
                     let ids: Vec<ElementId> = solutions
                         .elements_of(name)
                         .into_iter()
@@ -2336,14 +2393,7 @@ impl Context<'_> {
             let policy = self.ensure_policy().await?.clone();
             let at = self.at.clone();
 
-            let predicate_ref = match self.predicate_atom(predicate)? {
-                PredicateSlot::Fixed(mut symbols) if symbols.len() == 1 => symbols.remove(0),
-                _ => {
-                    return Err(KipError::projection_target_unbounded(
-                        "BELIEF SLOT needs one exact predicate; projection never walks a raw path",
-                    ));
-                }
-            };
+            let predicate_ref = self.exact_predicate(predicate)?;
 
             // §46.3 asks the subject to be *groundable or bound*, and §47.1 writes
             // it as `?subject` — so a variable an earlier pattern pinned is a
@@ -2356,29 +2406,22 @@ impl Context<'_> {
             // object, which is not what the incoming row holds — so re-deriving it
             // would make the caller's join drop exactly the rows this branch exists
             // to answer.
-            let (carried, subjects): (Option<String>, Vec<(Endpoint, Option<Binding>)>) = match self
-                .endpoint_slot(subject)?
-            {
-                EndpointSlot::Fixed(endpoint) => (None, vec![(endpoint, None)]),
-                EndpointSlot::Bind(name) => {
-                    if !solutions.binds(&name) {
-                        return Err(KipError::projection_target_unbounded(format!(
-                            "?{name} is unbound, so this would project every slot in the Space; \
-                                 bind the subject with a pattern first"
-                        )));
+            let (carried, subjects): (Option<String>, Vec<(Endpoint, Option<Binding>)>) =
+                match self.endpoint_slot(subject)? {
+                    EndpointSlot::Fixed(endpoint) => (None, vec![(endpoint, None)]),
+                    EndpointSlot::Bind(name) => {
+                        let mut subjects = Vec::new();
+                        for binding in solutions.values_of(&name) {
+                            // A Literal keys to a slot no Proposition can have —
+                            // a subject is never a Literal (§8.4) — and that slot
+                            // projects `insufficient`, which is the honest answer
+                            // rather than a dropped row.
+                            let endpoint = endpoint_of(&binding.to_json())?;
+                            subjects.push((endpoint, Some(binding)));
+                        }
+                        (Some(name), subjects)
                     }
-                    let mut subjects = Vec::new();
-                    for binding in solutions.values_of(&name) {
-                        // A Literal keys to a slot no Proposition can have —
-                        // a subject is never a Literal (§8.4) — and that slot
-                        // projects `insufficient`, which is the honest answer
-                        // rather than a dropped row.
-                        let endpoint = endpoint_of(&binding.to_json())?;
-                        subjects.push((endpoint, Some(binding)));
-                    }
-                    (Some(name), subjects)
-                }
-            };
+                };
 
             // One projection per distinct subject, carrying the subject variable so
             // the caller's join re-attaches each slot to the row it came from.

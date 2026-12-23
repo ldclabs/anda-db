@@ -59,6 +59,11 @@ pub(crate) fn effective(state: &Map<String, Json>, now: &str) -> Option<f64> {
     Some(base * (-elapsed / policy.half_life_ms).exp2())
 }
 
+/// Whether [`compute`] has a member to add to an element carrying these Facets.
+pub(crate) fn decays(facets: &Map<String, Json>) -> bool {
+    facets.keys().any(|key| is_mnemonic_state(key))
+}
+
 /// Adds the computed `effective_strength` to every `MnemonicState` Facet of a
 /// rendered view, evaluated at `now` — the read's own instant, never its
 /// `FOR TIME` (Profile §6.1).

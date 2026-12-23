@@ -4,9 +4,21 @@ use anda_kip::{
     BeliefTarget, FilterExpression, FilterOperand, FindExpression, KipError, KqlQuery, MatchValue,
     ObjectMatcher, PredAtom, PredTerm, PropositionMatcher, Term, WhereClause,
 };
-use std::collections::BTreeSet;
 
-type Scope = BTreeSet<String>;
+/// The variables a block binds, in the column order its solutions carry them.
+#[derive(Clone, Default)]
+pub(super) struct Scope(pub(super) Vec<String>);
+
+impl Scope {
+    pub(super) fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|known| known == name)
+    }
+    fn insert(&mut self, name: &str) {
+        if !self.contains(name) {
+            self.0.push(name.to_string());
+        }
+    }
+}
 
 fn visible(name: &str, scope: &Scope) -> Result<(), KipError> {
     if scope.contains(name) {
@@ -51,7 +63,7 @@ fn matcher(matcher: &ObjectMatcher, scope: &mut Scope) {
     fn value(item: &MatchValue, scope: &mut Scope) {
         match item {
             MatchValue::Variable(name) => {
-                scope.insert(name.clone());
+                scope.insert(name);
             }
             MatchValue::Match(inner) => self::matcher(inner, scope),
             MatchValue::Proposition(inner) => proposition(inner, scope),
@@ -71,7 +83,7 @@ fn matcher(matcher: &ObjectMatcher, scope: &mut Scope) {
 fn term(term: &Term, scope: &mut Scope) {
     match term {
         Term::Variable(name) => {
-            scope.insert(name.clone());
+            scope.insert(name);
         }
         Term::Match(inner) => matcher(inner, scope),
         Term::Proposition(inner) => proposition(inner, scope),
@@ -79,12 +91,89 @@ fn term(term: &Term, scope: &mut Scope) {
     }
 }
 
+/// Two endpoints: plain variables take their columns before anything an inline
+/// pattern binds, because an inline pattern is joined on afterwards.
+fn endpoints(ends: [&Term; 2], predicate: Option<&str>, scope: &mut Scope) {
+    for end in ends {
+        if let Term::Variable(name) = end {
+            scope.insert(name);
+        }
+    }
+    if let Some(name) = predicate {
+        scope.insert(name);
+    }
+    for end in ends {
+        term(end, scope);
+    }
+}
+
 fn proposition(prop: &PropositionMatcher, scope: &mut Scope) {
     if let PropositionMatcher::Tuple(triple) = prop {
-        term(&triple.subject, scope);
-        term(&triple.object, scope);
-        if let PredTerm::Atom(PredAtom::Variable(name)) = &triple.predicate {
-            scope.insert(name.clone());
+        let predicate = match &triple.predicate {
+            PredTerm::Atom(PredAtom::Variable(name)) => Some(name.as_str()),
+            _ => None,
+        };
+        endpoints([&triple.subject, &triple.object], predicate, scope);
+    }
+}
+
+/// Adds the variables one clause binds, whether or not any row reaches it.
+pub(super) fn bind_clause(clause: &WhereClause, scope: &mut Scope) {
+    match clause {
+        WhereClause::Concept {
+            variable,
+            matcher: fields,
+        }
+        | WhereClause::Assertion {
+            variable,
+            matcher: fields,
+        }
+        | WhereClause::Evidence {
+            variable,
+            matcher: fields,
+        }
+        | WhereClause::Activity {
+            variable,
+            matcher: fields,
+        } => {
+            scope.insert(variable);
+            matcher(fields, scope);
+        }
+        WhereClause::Proposition { variable, matcher } => {
+            if let Some(variable) = variable {
+                scope.insert(variable);
+            }
+            proposition(matcher, scope);
+        }
+        WhereClause::Structural {
+            variable,
+            subject,
+            object,
+            ..
+        } => {
+            if let Some(variable) = variable {
+                scope.insert(variable);
+            }
+            endpoints([subject, object], None, scope);
+        }
+        WhereClause::Belief { variable, target } => {
+            scope.insert(variable);
+            if let BeliefTarget::Tuple(triple) = target {
+                proposition(&PropositionMatcher::Tuple(triple.clone()), scope);
+            }
+        }
+        WhereClause::BeliefSlot {
+            variable, subject, ..
+        } => {
+            scope.insert(variable);
+            term(subject, scope);
+        }
+        WhereClause::Search(pattern) => scope.insert(&pattern.variable),
+        WhereClause::Filter { .. } | WhereClause::Not(_) => {}
+        WhereClause::Optional(inner) | WhereClause::Union(inner) => {
+            for clause in inner {
+                bind_clause(clause, scope);
+            }
         }
     }
 }
@@ -98,74 +187,40 @@ pub(super) fn validate_block(
     for clause in clauses {
         cx.validate_pattern(clause)?;
         match clause {
-            WhereClause::Concept {
-                variable,
-                matcher: fields,
-            }
-            | WhereClause::Assertion {
-                variable,
-                matcher: fields,
-            }
-            | WhereClause::Evidence {
-                variable,
-                matcher: fields,
-            }
-            | WhereClause::Activity {
-                variable,
-                matcher: fields,
-            } => {
-                scope.insert(variable.clone());
-                matcher(fields, &mut scope);
-            }
-            WhereClause::Proposition { variable, matcher } => {
-                scope.extend(variable.iter().cloned());
-                proposition(matcher, &mut scope);
-            }
-            WhereClause::Structural {
-                variable,
-                subject,
-                object,
-                ..
-            } => {
-                scope.extend(variable.iter().cloned());
-                term(subject, &mut scope);
-                term(object, &mut scope);
-            }
-            WhereClause::Belief { variable, target } => {
-                if let BeliefTarget::Tuple(triple) = target {
-                    proposition(&PropositionMatcher::Tuple(triple.clone()), &mut scope);
-                }
-                scope.insert(variable.clone());
-            }
-            WhereClause::BeliefSlot {
-                variable,
-                subject,
-                predicate,
-            } => {
-                term(subject, &mut scope);
-                if let PredAtom::Variable(name) = predicate {
-                    scope.insert(name.clone());
-                }
-                scope.insert(variable.clone());
-            }
-            WhereClause::Search(pattern) => {
-                scope.insert(pattern.variable.clone());
-            }
             WhereClause::Filter { expression: expr } => {
                 expression(cx, expr, &scope)?;
                 super::filter::validate_expression(cx, expr)?;
             }
-            WhereClause::Not(inner) => {
+            // A projection is about something an earlier pattern identified:
+            // one over an unbound variable would range over the whole Space.
+            WhereClause::Belief {
+                target: BeliefTarget::Proposition(name),
+                ..
+            } if !scope.contains(name) => {
+                return Err(KipError::projection_target_unbound(format!(
+                    "?{name} is not bound to a Proposition; BELIEF projects about a \
+                     Proposition, so one has to be identified before it can be projected"
+                )));
+            }
+            WhereClause::BeliefSlot {
+                subject: Term::Variable(name),
+                ..
+            } if !scope.contains(name) => {
+                return Err(KipError::projection_target_unbounded(format!(
+                    "?{name} is unbound, so this would project every slot in the Space; \
+                     bind the subject with a pattern first"
+                )));
+            }
+            WhereClause::Not(inner) | WhereClause::Optional(inner) => {
                 validate_block(cx, inner, &scope)?;
             }
-            WhereClause::Optional(inner) => {
-                scope.extend(validate_block(cx, inner, &scope)?);
-            }
             WhereClause::Union(inner) => {
-                let ambient = cx.ambient.vars.iter().cloned().collect();
-                scope.extend(validate_block(cx, inner, &ambient)?);
+                let ambient = Scope(cx.ambient.vars.clone());
+                validate_block(cx, inner, &ambient)?;
             }
+            _ => {}
         }
+        bind_clause(clause, &mut scope);
     }
     Ok(scope)
 }

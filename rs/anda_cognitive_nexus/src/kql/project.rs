@@ -18,6 +18,7 @@ use std::{cmp::Ordering, collections::HashMap};
 
 use super::Context;
 use super::binding::{Binding, Solutions};
+use crate::store::history::Seek;
 
 /// The result of a projection: rows plus the cursor for the next page.
 pub struct Projected {
@@ -35,7 +36,7 @@ impl Context<'_> {
         find: &FindClause,
         order_by: Option<&Vec<OrderByItem>>,
         limit: Option<usize>,
-        offset: Option<usize>,
+        offset: usize,
         pinned_seq: u64,
     ) -> Result<Projected, KipError> {
         solutions.deduplicate();
@@ -63,7 +64,6 @@ impl Context<'_> {
         }
 
         let total = solutions.rows.len();
-        let offset = offset.unwrap_or(0);
         self.sort(
             &mut solutions,
             order_by,
@@ -82,16 +82,23 @@ impl Context<'_> {
         // whatever the Space holds by then (§44.8). An indexed page also
         // remembers the row it ended at, so the continuation seeks past it.
         let next_cursor = (limit.is_some() && consumed < total).then(|| {
-            let page = self.element_page;
-            let seek = page
-                .and_then(|_| window.last()?.first()?.element())
-                .map(|id| id.seq);
+            let leading = |row: &Vec<Binding>| row.first()?.element();
+            let seek = self.page_base.and_then(|_| {
+                let element = leading(window.last()?)?;
+                let returned = solutions.rows[..consumed]
+                    .iter()
+                    .rev()
+                    .take_while(|row| leading(row) == Some(element))
+                    .count();
+                Some(Seek {
+                    element: element.seq,
+                    returned,
+                })
+            });
             crate::store::history::PageCursor {
                 family: crate::store::history::CursorFamily::Query,
                 snapshot_seq: pinned_seq,
-                offset: page
-                    .map_or(0, |page| page.offset_base)
-                    .saturating_add(consumed),
+                offset: self.page_base.unwrap_or(0).saturating_add(consumed),
                 traversal: self.traversal.clone(),
             }
             .issue(self.store, &self.space, &self.auth.principal_id, seek)
@@ -239,7 +246,7 @@ impl Context<'_> {
         find: &FindClause,
         order_by: Option<&Vec<OrderByItem>>,
         limit: Option<usize>,
-        offset: Option<usize>,
+        offset: usize,
         pinned_seq: u64,
     ) -> Result<Projected, KipError> {
         let keys: Vec<&anda_kip::DotPathVar> = find
@@ -322,7 +329,6 @@ impl Context<'_> {
 
         self.sort_groups(&mut resolved, &plan, &keys, order_by)?;
 
-        let offset = offset.unwrap_or(0);
         let total = resolved.len();
         let window: Vec<(Vec<Json>, Vec<Json>)> = resolved
             .into_iter()

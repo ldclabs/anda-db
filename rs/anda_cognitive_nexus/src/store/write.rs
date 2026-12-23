@@ -347,6 +347,7 @@ impl Store {
         let id = *row.envelope_mut().id;
         let collection = self.elements(R::KIND);
         let fields = super::full_row_fields(collection.schema(), row)?;
+        let _forget = self.rows.forget_after(ElementId::new(R::KIND, id));
         collection.update(id, fields).await.map_err(db_error)?;
         Ok(*row.envelope_mut().version)
     }
@@ -361,6 +362,7 @@ impl Store {
             let collection = self.elements(R::KIND);
             let id = row.id();
             let fields = super::full_row_fields(collection.schema(), row)?;
+            let _forget = self.rows.forget_after(ElementId::new(R::KIND, id));
             collection.update(id, fields).await.map_err(db_error)?;
             Ok(())
         })

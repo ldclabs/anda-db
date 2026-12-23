@@ -1355,3 +1355,119 @@ async fn belief_frame_cache_does_not_share_a_different_archived_target_frame() {
         .to_json();
     assert_eq!(actual, expected);
 }
+
+/// Every page of a query, in order, following its cursors.
+async fn pages(nexus: &CognitiveNexus, query: &str, limit: usize, disturb: bool) -> Vec<Json> {
+    let mut rows = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = run(nexus, &format!("{query} LIMIT {limit}{cursor}")).await;
+        assert_eq!(page.status, TopLevelStatus::Succeeded, "{query}\n{page:#?}");
+        let found = page.first_result().unwrap().as_array().unwrap().clone();
+        assert!(found.len() <= limit);
+        rows.extend(found);
+        let Some(token) = page.next_cursor else {
+            return rows;
+        };
+        if disturb && cursor.is_empty() {
+            // The Space moves on, so the traversal continues from its history.
+            ok(
+                nexus,
+                r#"MUTATE {
+                    CREATE CONCEPT ?c { TYPE "Person" NAME "Late" }
+                    CREATE CONCEPT ?o { TYPE "Option" NAME "Later" }
+                    ENSURE PROPOSITION ?p (?c, "prefers", ?o)
+                }"#,
+            )
+            .await;
+        }
+        cursor = format!(" CURSOR {token:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_limited_query_pages_through_exactly_what_the_whole_query_returns() {
+    let nexus = nexus("limit_pushdown").await;
+    for i in 0..6 {
+        ok(
+            &nexus,
+            &format!(r#"CREATE CONCEPT ?o {{ TYPE "Option" NAME "Option {i}" }}"#),
+        )
+        .await;
+    }
+    for i in 0..18 {
+        // Everybody prefers one option, every third person two; every fifth
+        // claim is a doubt; every fourth person knows the one before.
+        let mut clauses = format!(
+            r#"CREATE CONCEPT ?c {{ TYPE "Person" NAME "Person {i}" SET ATTRIBUTES {{description: "group {}"}} }}
+            ENSURE PROPOSITION ?p (?c, "prefers", {{id: "C-{}"}})
+            CREATE EVIDENCE ?e {{ SET FIELDS {{evidence_class: "observation", payload: "note {i}"}} }}
+            CREATE ASSERTION ?a {{
+                SET FIELDS {{proposition: ?p, asserted_by: ?c, mode: "stated", stance: "{}"{}}}
+                SET STRUCTURAL {{ ("evidence", ?e) {{role: "support"}} }}
+            }}"#,
+            i % 2,
+            i % 6 + 1,
+            if i % 5 == 0 { "reject" } else { "support" },
+            if i % 7 == 0 {
+                r#", valid_time: {from: "2030-01-01T00:00:00.000Z"}"#
+            } else {
+                ""
+            },
+        );
+        if i % 3 == 0 {
+            clauses.push_str(&format!(
+                r#" ENSURE PROPOSITION ?q (?c, "prefers", {{id: "C-{}"}})"#,
+                (i + 1) % 6 + 1
+            ));
+        }
+        if i % 4 == 1 {
+            clauses.push_str(&format!(
+                r#" ENSURE PROPOSITION ?k (?c, "same_as", {{id: "C-{}"}})"#,
+                6 + i
+            ));
+        }
+        ok(&nexus, &format!("MUTATE {{ {clauses} }}")).await;
+    }
+
+    for (at, query) in [
+        // One pattern, and one with a filter the index cannot answer.
+        r#"FIND(?c.name) WHERE { ?c CONCEPT {type: "Person"} }"#,
+        r#"FIND(?c.name) WHERE { ?c CONCEPT {type: "Person"} FILTER(CONTAINS(?c.name, "2")) }"#,
+        r#"FIND(?c.name, ?d) WHERE { ?c CONCEPT {type: "Person", attributes: {description: ?d}} }"#,
+        // Several rows for one leading element, from either end.
+        r#"FIND(?c.name, ?o.name) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", ?o) }"#,
+        r#"FIND(?o.name, ?c.name) WHERE { ?o CONCEPT {type: "Option"} (?c, "prefers", ?o) ?c CONCEPT {type: "Person"} }"#,
+        r#"FIND(?p, ?o.name) WHERE { ?p (?c, "prefers", ?o) ?o CONCEPT {name: "Option 3"} }"#,
+        r#"FIND(?a.id, ?c.name, ?s) WHERE { ?a ASSERTION {proposition: ?p, stance: ?s} ?p (?c, "prefers", ?o) }"#,
+        r#"FIND(?e.payload, ?a.stance) WHERE { ?e EVIDENCE {} STRUCTURAL (?a, "evidence", ?e) }"#,
+        r#"FIND(?c.name, ?x.name) WHERE { ?c CONCEPT {type: "Person"} (?c, "same_as"{1,3}, ?x) }"#,
+        // Blocks that keep, drop or pad rows.
+        r#"FIND(?c.name, ?x.name, ?o.name) WHERE { ?c CONCEPT {type: "Person"} OPTIONAL { (?c, "same_as", ?x) ?x CONCEPT {name: ?n} } (?c, "prefers", ?o) }"#,
+        r#"FIND(?c.name) WHERE { ?c CONCEPT {type: "Person"} NOT { (?c, "same_as", ?x) } }"#,
+        r#"FIND(?c.name, ?b.status) WHERE { ?c CONCEPT {type: "Person"} ?p (?c, "prefers", ?o) ?b BELIEF (?p) }"#,
+        r#"FIND(?c.name, ?b.status) WHERE { ?c CONCEPT {type: "Person"} OPTIONAL { ?p (?c, "same_as", ?x) } ?b BELIEF (?p) }"#,
+        r#"FIND(?c.name, ?a.stance) WHERE { ?c CONCEPT {type: "Person"} ?p (?c, "prefers", ?o) ?a ASSERTION {proposition: ?p} } FOR TIME "2026-01-01T00:00:00.000Z""#,
+        // Nothing found, and nothing found first.
+        r#"FIND(?c.name, ?x.name) WHERE { ?c CONCEPT {type: "Person"} (?x, "same_as", ?c) (?x, "prefers", ?o) ?o CONCEPT {name: "None"} }"#,
+        r#"FIND(?c.name, ?x.name) WHERE { ?c CONCEPT {type: "Person", name: "Nobody"} OPTIONAL { (?c, "same_as", ?x) } ?b BELIEF SLOT (?x, "prefers") }"#,
+        // Shapes that are solved whole.
+        r#"FIND(?c.name) WHERE { ?c CONCEPT {type: "Person"} UNION { ?c CONCEPT {type: "Option"} } }"#,
+        r#"FIND(?c.name, ?o.name) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", {type: "Option", name: "Option 2"}) ?o CONCEPT {name: "Option 1"} }"#,
+        r#"FIND(?c.name, ?o.name) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", ?o) } ORDER BY ?o.name DESC"#,
+        r#"FIND(?o.name, COUNT(?c)) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", ?o) }"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let whole = ok(&nexus, query).await;
+        let whole = whole.as_array().unwrap();
+        assert_eq!(whole.is_empty(), (14..=15).contains(&at), "{query}");
+        for limit in [2, 11, 100] {
+            let paged = pages(&nexus, query, limit, false).await;
+            assert_eq!(&paged, whole, "{query} LIMIT {limit}");
+        }
+        let continued = pages(&nexus, query, 5, true).await;
+        assert_eq!(&continued, whole, "{query} across a write");
+    }
+}

@@ -24,6 +24,7 @@ pub mod matching;
 pub mod project;
 mod validation;
 
+use anda_db::query::Filter;
 use anda_db_schema::Fv;
 use anda_kip::{
     ElementKind, Json, KipError, KqlQuery, Map, Operation, Request, Response, ResponseContext,
@@ -35,9 +36,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::error::db_error;
+use crate::governance::decision::Visibility;
+use crate::governance::redact;
 use crate::governance::{AuthContext, EffectiveAuthority, Permission, ResourceContext};
 use crate::id::ElementId;
 use crate::schema::SchemaEnvironment;
+use crate::store::history::Seek;
+use crate::store::row_cache::CachedRow;
 use crate::store::{Element, Store, eq_field};
 use binding::Solutions;
 use project::Projected;
@@ -76,7 +81,7 @@ pub struct Context<'a> {
     loaded: FxHashMap<ElementId, Option<Arc<Element>>>,
     views: FxHashMap<ElementId, Arc<Json>>,
     /// The read decision each admitted element was let in under, decided once.
-    visibility: FxHashMap<ElementId, crate::governance::decision::Visibility>,
+    visibility: FxHashMap<ElementId, Visibility>,
     /// Elements whose read-time attachments [`Context::load`] has made.
     ///
     /// Tracked apart from `views`: an element first reached through
@@ -141,8 +146,13 @@ pub struct Context<'a> {
     /// variables introduced by a WHERE branch. Standalone KQL has none.
     ambient: Solutions,
     next_internal_variable: u64,
-    /// Set when the query's only pattern is read as an indexed page.
-    element_page: Option<ElementPage>,
+    /// The batch the leading pattern reads next, until it has read it.
+    batch: Option<Batch>,
+    /// Where the batch after that one starts, when there may be one.
+    next_batch: Option<u64>,
+    /// Set when the answer is a page over leading elements: how many rows
+    /// before `offset` this page never solved.
+    page_base: Option<usize>,
     element_hints: Vec<anda_db::query::Filter>,
     existential: bool,
     pub(crate) belief_cache: FxHashMap<(String, ElementId), crate::projection::Belief>,
@@ -150,17 +160,13 @@ pub struct Context<'a> {
         BTreeMap<(String, crate::projection::Frame), Arc<Vec<crate::projection::Belief>>>,
 }
 
-/// An indexed page over a query's single element pattern: the candidates it
-/// reads and, on a continuation this engine remembers, where the previous
-/// page ended (§44.8).
+/// The leading elements the next pattern reads instead of every candidate.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ElementPage {
-    /// Candidates to read: `offset + limit + 1`, or `limit + 1` after a seek.
-    pub(super) window: usize,
-    /// The row id the previous page ended at.
-    pub(super) seek: Option<u64>,
-    /// Rows the seek skipped, so the next cursor still reports the total.
-    pub(super) offset_base: usize,
+struct Batch {
+    /// The first row id to read.
+    from: u64,
+    /// How many candidates to read.
+    window: usize,
 }
 
 impl<'a> Context<'a> {
@@ -237,7 +243,9 @@ impl<'a> Context<'a> {
                 dependency_cache: FxHashMap::default(),
                 ambient: Solutions::unit(),
                 next_internal_variable: 0,
-                element_page: None,
+                batch: None,
+                next_batch: None,
+                page_base: None,
                 element_hints: Vec::new(),
                 existential: false,
                 belief_cache: FxHashMap::default(),
@@ -358,14 +366,10 @@ impl<'a> Context<'a> {
         // The attachments are new members, so the read decision is applied
         // again over them.
         if let Some(visibility) = &visibility
-            && let Some(view) = self.views.get_mut(&id)
+            && let Some(mut view) = self.views.remove(&id)
         {
-            let view = Arc::make_mut(view);
-            if visibility.content {
-                crate::governance::redact::apply(view, &visibility.constraints, self.read_origin);
-            } else {
-                crate::governance::redact::to_identity_only(view);
-            }
+            self.withhold(&mut view, visibility);
+            self.views.insert(id, view);
         }
         self.filter_reference_audit(id).await?;
         Ok(element)
@@ -463,17 +467,34 @@ impl<'a> Context<'a> {
         if let Some(cached) = self.loaded.get(&id) {
             return Ok(cached.clone());
         }
-        let element = match self.as_of {
-            Some(seq) => self.store.element_at(&self.space, id, seq).await?,
-            None => self.store.find_element(id).await?,
-        };
-        if element
+        let row = self.read_row(id).await?;
+        self.admit_loaded(id, row).await
+    }
+
+    /// One element as stored at this read's coordinate, before any decision.
+    async fn read_row(&self, id: ElementId) -> Result<Option<Arc<CachedRow>>, KipError> {
+        match self.as_of {
+            Some(seq) => Ok(self
+                .store
+                .element_at(&self.space, id, seq)
+                .await?
+                .map(|element| Arc::new(CachedRow::new(element)))),
+            None => self.store.find_row(id).await,
+        }
+    }
+
+    async fn admit_loaded(
+        &mut self,
+        id: ElementId,
+        row: Option<Arc<CachedRow>>,
+    ) -> Result<Option<Arc<Element>>, KipError> {
+        if row
             .as_ref()
-            .is_some_and(crate::schema::contracts::is_derived)
+            .is_some_and(|row| crate::schema::contracts::is_derived(&row.element))
         {
             self.ensure_policy().await?;
         }
-        let element = self.admit(element).map(Arc::new);
+        let element = row.and_then(|row| self.admit(&row));
         self.loaded.insert(id, element.clone());
         Ok(element)
     }
@@ -485,7 +506,7 @@ impl<'a> Context<'a> {
         self.attached.remove(&id);
         self.belief_cache.clear();
         self.frame_cache.clear();
-        let admitted = self.admit(Some(element)).map(Arc::new);
+        let admitted = self.admit(&CachedRow::new(element));
         let visible = admitted.is_some();
         self.loaded.insert(id, admitted);
         visible
@@ -629,48 +650,54 @@ impl<'a> Context<'a> {
     /// An element the caller may discover but not read comes back with its
     /// identity and nothing else (§29.2). It still exists, is still counted and
     /// can still be cited; what it says stays closed.
-    pub(crate) fn admit(&mut self, element: Option<Element>) -> Option<Element> {
-        let element = element?;
+    fn admit(&mut self, row: &CachedRow) -> Option<Arc<Element>> {
+        let element = &row.element;
         if element.space() != self.space {
             return None;
         }
-        let visibility = self.authority.may_read(&element, self.auth)?;
-        let id = element.id();
-        if let Some(limit) = visibility
-            .constraints
-            .max_results
-            .map(|limit| limit as usize)
-        {
-            self.governed_limit = Some(
-                self.governed_limit
-                    .map_or(limit, |current| current.min(limit)),
-            );
-        }
-        let mut view = crate::view::render(&element);
-        // Cached/seeded views must never expose an unchecked repair Activity.
-        crate::repair::set_visible_reference(&mut view, None);
+        let visibility = self.authority.may_read(element, self.auth)?;
+        self.narrow_limit(
+            visibility
+                .constraints
+                .max_results
+                .map(|limit| limit as usize),
+        );
+        // The row's own view, copied only where this read differs from it.
+        let mut view = row.view.clone();
         // Computed members exist only on a read (§18.2): decay is evaluated
         // now and never written back (§59.1).
-        crate::projection::strength::compute(&mut view, &self.evaluated_at);
-        if crate::schema::contracts::is_derived(&element) {
-            view["_system"]["dependency_validity"] = serde_json::json!({
+        if crate::projection::strength::decays(element.facets()) {
+            crate::projection::strength::compute(Arc::make_mut(&mut view), &self.evaluated_at);
+        }
+        if crate::schema::contracts::is_derived(element) {
+            Arc::make_mut(&mut view)["_system"]["dependency_validity"] = serde_json::json!({
                 "status": "unverifiable", "action_eligible": false,
                 "reasons": ["recursive dependency validation is unavailable"],
                 "basis": self.projection_basis(&self.policy, &self.at, None),
             });
         }
-        if visibility.content {
-            crate::governance::redact::apply(&mut view, &visibility.constraints, self.read_origin);
-        } else {
+        self.withhold(&mut view, &visibility);
+        let id = element.id();
+        self.views.insert(id, view);
+        self.visibility.insert(id, visibility);
+        Some(element.clone())
+    }
+
+    /// Takes out of a view what this caller may not see of it.
+    fn withhold(&self, view: &mut Arc<Json>, visibility: &Visibility) {
+        if !visibility.content {
             // `discover` without `read` (§29.1, §29.2): the element is in the
             // query universe and its contents are not. Everything but identity
             // goes, and the view says so rather than looking like an element
             // that happens to have no fields.
-            crate::governance::redact::to_identity_only(&mut view);
+            redact::to_identity_only(Arc::make_mut(view));
+        } else if redact::withholds(&visibility.constraints, self.read_origin) {
+            redact::apply(
+                Arc::make_mut(view),
+                &visibility.constraints,
+                self.read_origin,
+            );
         }
-        self.views.insert(id, Arc::new(view));
-        self.visibility.insert(id, visibility);
-        Some(element)
     }
 
     pub(crate) fn readable_tuple(&self, id: ElementId) -> bool {
@@ -730,17 +757,9 @@ impl<'a> Context<'a> {
             .filter(|id| !self.loaded.contains_key(id))
             .collect();
         for chunk in pending.chunks(128) {
-            let store = self.store;
-            let space = &self.space;
-            let coordinate = self.as_of;
+            let this = &*self;
             let mut stream = futures::stream::iter(chunk.iter().copied())
-                .map(|id| async move {
-                    let row = match coordinate {
-                        Some(seq) => store.element_at(space, id, seq).await?,
-                        None => store.find_element(id).await?,
-                    };
-                    Ok::<_, KipError>((id, row))
-                })
+                .map(|id| async move { Ok::<_, KipError>((id, this.read_row(id).await?)) })
                 .buffered(8);
             let mut rows = Vec::with_capacity(chunk.len());
             while let Some(row) = stream.next().await {
@@ -748,14 +767,7 @@ impl<'a> Context<'a> {
             }
             drop(stream);
             for (id, row) in rows {
-                if row
-                    .as_ref()
-                    .is_some_and(crate::schema::contracts::is_derived)
-                {
-                    self.ensure_policy().await?;
-                }
-                let admitted = self.admit(row).map(Arc::new);
-                self.loaded.insert(id, admitted);
+                self.admit_loaded(id, row).await?;
             }
             tokio::task::yield_now().await;
         }
@@ -801,10 +813,6 @@ impl<'a> Context<'a> {
             loaded_elements: self.loaded.len(),
             cached_frames: self.frame_cache.len(),
         }
-    }
-
-    pub(super) fn remaining_candidates(&self) -> usize {
-        self.budget
     }
 
     /// Charges candidates against the query budget.
@@ -861,7 +869,7 @@ impl<'a> Context<'a> {
     pub async fn candidates(
         &mut self,
         kind: ElementKind,
-        filters: Option<anda_db::query::Filter>,
+        filters: Option<Filter>,
     ) -> Result<Vec<ElementId>, KipError> {
         if let Some(seq) = self.as_of {
             let key = (kind.to_string(), seq);
@@ -881,26 +889,37 @@ impl<'a> Context<'a> {
                 // It still goes through `admit`, because a past coordinate is
                 // not a way around the present's authorization — the read is
                 // happening now, by this caller.
-                if crate::schema::contracts::is_derived(&element) {
-                    self.ensure_policy().await?;
-                }
-                let admitted = self.admit(Some(element)).map(Arc::new);
-                let visible = admitted.is_some();
-                self.loaded.insert(id, admitted);
-                if visible {
+                let row = Arc::new(CachedRow::new(element));
+                if self.admit_loaded(id, Some(row)).await?.is_some() {
                     ids.push(id);
                 }
             }
             self.historical_ids.insert(key, ids.clone());
             return Ok(ids);
         }
-        let filter = filters.unwrap_or_else(|| eq_field("space", Fv::Text(self.space.clone())));
+        let mut filter = filters.unwrap_or_else(|| eq_field("space", Fv::Text(self.space.clone())));
+        let batch = self.batch.take();
+        let mut window = self.budget.saturating_add(1);
+        if let Some(batch) = batch {
+            window = window.min(batch.window);
+            if batch.from > 0 {
+                let from = anda_db::query::RangeQuery::Ge(Fv::U64(batch.from));
+                let from = Filter::Field(("_id".into(), from));
+                match &mut filter {
+                    Filter::And(filters) => filters.push(Box::new(from)),
+                    _ => filter = Filter::And(vec![Box::new(filter), Box::new(from)]),
+                }
+            }
+        }
         let ids = self
             .store
             .elements(kind)
-            .query_candidate_ids_on_worker(filter, self.budget.saturating_add(1))
+            .query_candidate_ids_on_worker(filter, window)
             .await
             .map_err(db_error)?;
+        if batch.is_some() && ids.len() == window {
+            self.next_batch = ids.last().map(|last| last + 1);
+        }
         Ok(ids
             .into_iter()
             .map(|seq| ElementId::new(kind, seq))
@@ -1059,20 +1078,84 @@ impl<'a> Context<'a> {
         Box::pin(async move {
             let previous = std::mem::replace(&mut self.ambient, incoming.clone());
             let result = async {
-                let scope = incoming.vars.iter().cloned().collect();
+                let scope = validation::Scope(incoming.vars.clone());
                 let vars = validation::validate_block(self, clauses, &scope)?;
-                let mut solutions = self.solve_with(clauses, incoming).await?;
-                // Keep sites even when an empty input skipped a nested block.
-                solutions = self.union(
-                    solutions,
-                    Solutions::table(vars.into_iter().collect(), vec![]),
-                )?;
+                let solutions = self.solve_with(clauses, incoming).await?;
+                // The columns the block declares, whatever its data skipped.
+                let mut solutions = Solutions::table(vars.0, vec![]).union(solutions);
                 solutions.deduplicate();
                 Ok(solutions)
             }
             .await;
             self.ambient = previous;
             result
+        })
+    }
+
+    /// A query's rows, restricted to its world time when it names one.
+    fn solve_at<'s>(
+        &'s mut self,
+        query: &'s KqlQuery,
+        valid_at: Option<&'s str>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Solutions, KipError>> + Send + 's>> {
+        Box::pin(async move {
+            let mut solutions = self.solve(&query.where_clauses).await?;
+            if let Some(at) = valid_at {
+                self.warm(&solutions).await?;
+                restrict_to_valid_time(self, &mut solutions, at);
+            }
+            Ok(solutions)
+        })
+    }
+
+    /// At least the first `needed` rows of a block [`matching::solves_by_element`]
+    /// accepts, from the leading element `from` on, or all it has.
+    ///
+    /// Rows come in the order of their leading element's id, so batches of
+    /// leading elements yield them in the order the whole block would. Later
+    /// batches grow, which bounds how often a query that matches little asks
+    /// the index again. `None` when the batches ran out of budget: solving the
+    /// block whole reads what batches share once.
+    fn solve_first<'s>(
+        &'s mut self,
+        query: &'s KqlQuery,
+        valid_at: Option<&'s str>,
+        needed: usize,
+        from: u64,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<Solutions>, KipError>> + Send + 's>>
+    {
+        Box::pin(async move {
+            let budgets = (self.budget, self.solution_budget);
+            let mut batch = Batch {
+                from,
+                window: needed,
+            };
+            let mut found: Option<Solutions> = None;
+            loop {
+                self.batch = Some(batch);
+                self.next_batch = None;
+                let solved = self.solve_at(query, valid_at).await;
+                self.batch = None;
+                let rows = match solved {
+                    Ok(solutions) => match found {
+                        Some(found) => found.union(solutions),
+                        None => solutions,
+                    },
+                    Err(err) if err.code == anda_kip::KipErrorCode::ResourceExhausted => {
+                        (self.budget, self.solution_budget) = budgets;
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                };
+                match self.next_batch {
+                    Some(next) if rows.rows.len() < needed => {
+                        batch.from = next;
+                        batch.window = batch.window.saturating_mul(4);
+                        found = Some(rows);
+                    }
+                    _ => return Ok(Some(rows)),
+                }
+            }
         })
     }
 
@@ -1107,6 +1190,22 @@ impl<'a> Context<'a> {
         clause: &'s WhereClause,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<Solutions, KipError>> + Send + 's>> {
         Box::pin(async move {
+            // Nothing extends an empty table, so no index is asked. A UNION
+            // branch starts over, and SEARCH reports what it cannot do.
+            if solutions.is_empty()
+                && !matches!(clause, WhereClause::Union(_) | WhereClause::Search(_))
+            {
+                if matches!(
+                    clause,
+                    WhereClause::Belief { .. } | WhereClause::BeliefSlot { .. }
+                ) {
+                    self.projected = true;
+                    self.ensure_policy().await?;
+                }
+                let mut scope = validation::Scope(solutions.vars);
+                validation::bind_clause(clause, &mut scope);
+                return Ok(Solutions::table(scope.0, vec![]));
+            }
             Ok(match clause {
                 WhereClause::Concept { variable, matcher } => {
                     let table = self
@@ -1191,7 +1290,10 @@ impl<'a> Context<'a> {
                     let retained: BTreeSet<_> =
                         columns.iter().map(|i| &solutions.vars[*i]).collect();
                     let mut memo = std::collections::HashMap::<Vec<String>, Solutions>::new();
-                    let mut out = solutions.header();
+                    // One header for every row, whatever each row's block bound.
+                    let mut scope = validation::Scope(solutions.vars.clone());
+                    validation::bind_clause(clause, &mut scope);
+                    let mut out = Solutions::table(scope.0, vec![]);
                     for row in &solutions.rows {
                         let key: Vec<_> = columns.iter().map(|i| row[*i].identity_key()).collect();
                         let incoming = solutions.with_rows(vec![row.clone()]);
@@ -1214,6 +1316,7 @@ impl<'a> Context<'a> {
                         };
                         let joined =
                             incoming.left_join_bounded(table, &mut self.solution_budget)?;
+                        let joined = out.header().union(joined);
                         out = self.union(out, joined)?;
                     }
                     out
@@ -1405,7 +1508,7 @@ fn page_cursor(
     cx: &Context<'_>,
     scalar: &Scalar,
     space: &str,
-) -> Result<(crate::store::history::PageCursor, Option<u64>), KipError> {
+) -> Result<(crate::store::history::PageCursor, Option<Seek>), KipError> {
     let token = match scalar {
         Scalar::Literal(literal) => Json::from(literal.clone()),
         Scalar::Param(name) => cx.param_ref(name)?,
@@ -1427,19 +1530,14 @@ fn page_cursor(
     Ok((cursor, seek))
 }
 
-/// One WHERE pattern that an index can answer on its own: a current read
-/// with no world time and no ORDER BY, by an authority that reaches the
-/// whole Space unnarrowed and without clock-dependent conditions.
-fn index_answerable<'q>(cx: &Context<'_>, query: &'q KqlQuery) -> Option<&'q WhereClause> {
-    let [clause] = query.where_clauses.as_slice() else {
-        return None;
-    };
-    (!cx.is_historical()
-        && query.for_time.is_none()
+/// Whether ids read straight from an index are this query's candidates, in the
+/// order its rows come in: a current read with no ORDER BY, by an authority that
+/// reaches the whole Space unnarrowed and without clock-dependent conditions.
+fn reads_whole_space_by_id(cx: &Context<'_>, query: &KqlQuery) -> bool {
+    !cx.is_historical()
         && query.order_by.as_ref().is_none_or(Vec::is_empty)
         && cx.authority.searches_whole_space(cx.auth)
-        && !cx.authority.has_time_conditions())
-    .then_some(clause)
+        && !cx.authority.has_time_conditions()
 }
 
 /// `FIND(COUNT(?x))` over one covering pattern: the index's match count is
@@ -1448,7 +1546,6 @@ fn index_answerable<'q>(cx: &Context<'_>, query: &'q KqlQuery) -> Option<&'q Whe
 async fn covering_count(
     cx: &mut Context<'_>,
     query: &KqlQuery,
-    clause: &WhereClause,
     limit: Option<usize>,
 ) -> Result<Option<Projected>, KipError> {
     use anda_kip::{AggregationFunction, FindExpression};
@@ -1461,6 +1558,12 @@ async fn covering_count(
             } if var.path.is_empty() => Some(var.var.as_str()),
             _ => None,
         }
+    }
+    let [clause] = query.where_clauses.as_slice() else {
+        return Ok(None);
+    };
+    if query.for_time.is_some() {
+        return Ok(None);
     }
     let expressions = &query.find_clause.expressions;
     let Some(variable) = expressions.first().and_then(counted) else {
@@ -1563,15 +1666,22 @@ fn run(
         }
         // `FOR TIME` names the world time a claim has to apply at, so a projection
         // in the same query answers about that instant rather than about now.
-        if let Some(for_time) = &query.for_time {
-            let at = match for_time {
-                Scalar::Literal(literal) => Json::from(literal.clone()),
-                Scalar::Param(name) => cx.param_ref(name)?,
-            };
-            if let Json::String(at) = at {
+        let valid_at = match &query.for_time {
+            Some(for_time) => {
+                let at = match for_time {
+                    Scalar::Literal(literal) => Json::from(literal.clone()),
+                    Scalar::Param(name) => cx.param_ref(name)?,
+                };
+                let Json::String(at) = at else {
+                    return Err(KipError::type_mismatch(
+                        "FOR TIME takes an RFC 3339 timestamp",
+                    ));
+                };
                 cx.at = crate::time::normalize(&at, "FOR TIME")?;
+                Some(cx.at.clone())
             }
-        }
+            None => None,
+        };
 
         let visible =
             validation::validate_block(&mut cx, &query.where_clauses, &Default::default())?;
@@ -1581,10 +1691,11 @@ fn run(
             .as_ref()
             .map(|value| scalar_usize(&cx, value, "LIMIT"))
             .transpose()?;
-        let mut page_offset = cursor.as_ref().map(|cursor| cursor.offset);
-        if let Some(clause) = index_answerable(&cx, query) {
+        let mut offset = cursor.as_ref().map_or(0, |cursor| cursor.offset);
+        let mut solutions = None;
+        if reads_whole_space_by_id(&cx, query) {
             if cursor.is_none()
-                && let Some(projected) = covering_count(&mut cx, query, clause, limit).await?
+                && let Some(projected) = covering_count(&mut cx, query, limit).await?
             {
                 return Ok(Answer {
                     projected,
@@ -1600,42 +1711,28 @@ fn run(
                     .expressions
                     .iter()
                     .all(|expr| matches!(expr, anda_kip::FindExpression::Variable(_)))
-                && cx.can_page_element(clause)
+                && matching::solves_by_element(&query.where_clauses)
             {
-                // After a remembered seek the window starts right after it, so
-                // this page's own offset is zero and the cursor reports the sum.
-                let offset_base = if seek.is_some() {
-                    page_offset.take().unwrap_or(0)
-                } else {
-                    0
-                };
-                cx.element_page = Some(ElementPage {
-                    window: page_offset
-                        .unwrap_or(0)
-                        .saturating_add(limit)
-                        .saturating_add(1),
-                    seek,
-                    offset_base,
+                // A remembered seek starts at the element the last page ended
+                // in, and skips the rows of it that page already returned.
+                let seek = seek.unwrap_or(Seek {
+                    element: 0,
+                    returned: offset,
                 });
+                let needed = seek.returned.saturating_add(limit).saturating_add(1);
+                solutions = cx
+                    .solve_first(query, valid_at.as_deref(), needed, seek.element)
+                    .await?;
+                if solutions.is_some() {
+                    cx.page_base = Some(offset.saturating_sub(seek.returned));
+                    offset = seek.returned;
+                }
             }
         }
-        let mut solutions = cx.solve(&query.where_clauses).await?;
-        let mut valid_at = None;
-        if let Some(for_time) = &query.for_time {
-            let at = match &for_time {
-                Scalar::Literal(literal) => Json::from(literal.clone()),
-                Scalar::Param(name) => cx.param_ref(name)?,
-            };
-            let Json::String(at) = at else {
-                return Err(KipError::type_mismatch(
-                    "FOR TIME takes an RFC 3339 timestamp",
-                ));
-            };
-            let at = crate::time::normalize(&at, "FOR TIME")?;
-            cx.warm(&solutions).await?;
-            restrict_to_valid_time(&mut cx, &mut solutions, &at);
-            valid_at = Some(at);
-        }
+        let solutions = match solutions {
+            Some(solutions) => solutions,
+            None => cx.solve_at(query, valid_at.as_deref()).await?,
+        };
 
         // ORDER BY and the projection both read fields off bound elements. The
         // governed cap is merged in by `project`, after this — every element that
@@ -1648,7 +1745,7 @@ fn run(
             &query.find_clause,
             query.order_by.as_ref(),
             limit,
-            page_offset,
+            offset,
             pinned_seq,
         )?;
         Ok(Answer {

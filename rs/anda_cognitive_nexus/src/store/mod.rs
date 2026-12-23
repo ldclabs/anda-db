@@ -49,6 +49,7 @@
 pub mod control;
 pub mod history;
 pub mod planes;
+pub(crate) mod row_cache;
 pub mod rows;
 pub mod schema;
 pub mod space;
@@ -223,9 +224,11 @@ macro_rules! collections {
             host_capabilities: Arc<parking_lot::RwLock<crate::meta::HostCapabilities>>,
             /// `(principal, token, seek)`: the cursors this engine issued and,
             /// for an indexed KQL page, the row id that page ended at.
-            issued_cursors: Arc<parking_lot::Mutex<std::collections::VecDeque<(String, String, Option<u64>)>>>,
+            issued_cursors: Arc<parking_lot::Mutex<std::collections::VecDeque<(String, String, Option<history::Seek>)>>>,
             pub(crate) search_scopes: Arc<parking_lot::Mutex<std::collections::VecDeque<(String, Arc<anda_db_tfs::PreparedScope>)>>>,
             pub(crate) search_corpora: Arc<parking_lot::Mutex<std::collections::VecDeque<(String, Arc<crate::meta::inspect::AuthorizedCorpus>)>>>,
+            /// Elements as last written, decoded and rendered.
+            pub(crate) rows: Arc<row_cache::RowCache>,
             $($field: Slot,)*
             /// Resolved Schema Environments, keyed by Space and version (bounded LRU).
             ///
@@ -263,6 +266,7 @@ macro_rules! collections {
                     // when a sibling fails. Let every started operation finish.
                     let ($($field,)* governance) = futures::join!($($field,)* governance_fut);
                     let opened = Self {
+                        rows: Arc::new(row_cache::RowCache::new(&db.metadata().config.storage)),
                         db,
                         governance: governance?,
                         evaluation_rules: crate::evaluation::EvaluationRules::default(),
@@ -301,6 +305,7 @@ macro_rules! collections {
                     governance?;
                     $(let $field = $field?;)*
                     $(self.$field.set($field);)*
+                    self.rows.clear();
                     Ok(())
                 })
             }
@@ -860,6 +865,23 @@ impl Store {
                 "{id} does not exist in this Nexus, or policy hides it"
             ))
         })
+    }
+
+    /// An element as last written, shared with every other read of it.
+    pub(crate) async fn find_row(
+        &self,
+        id: ElementId,
+    ) -> Result<Option<Arc<row_cache::CachedRow>>, KipError> {
+        let epoch = match self.rows.get(id) {
+            Ok(row) => return Ok(Some(row)),
+            Err(epoch) => epoch,
+        };
+        let Some(element) = self.find_element(id).await? else {
+            return Ok(None);
+        };
+        let row = Arc::new(row_cache::CachedRow::new(element));
+        self.rows.insert(epoch, id, row.clone());
+        Ok(Some(row))
     }
 
     pub(crate) async fn find_element(&self, id: ElementId) -> Result<Option<Element>, KipError> {

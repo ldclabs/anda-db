@@ -63,6 +63,12 @@ pub fn apply(view: &mut Json, constraints: &AuthorityConstraints, may_read_origi
     });
 }
 
+/// Whether [`apply`] would withhold anything, so a shared view that it would
+/// leave alone is not copied for it.
+pub fn withholds(constraints: &AuthorityConstraints, may_read_origin: bool) -> bool {
+    !may_read_origin || !constraints.fields.is_empty()
+}
+
 /// Replaces engine origin with the fact that there was one.
 ///
 /// Removing `origin` entirely would say "this element has no recorded origin",

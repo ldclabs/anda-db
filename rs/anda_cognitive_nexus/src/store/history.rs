@@ -607,6 +607,15 @@ impl Coordinate {
     }
 }
 
+/// Where a continuation picks up in a page ordered by its leading element.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seek {
+    /// The element the previous page ended in.
+    pub element: u64,
+    /// How many of that element's rows are already returned.
+    pub returned: usize,
+}
+
 /// One page of a paged answer: which traversal, pinned to which coordinate,
 /// and how far in.
 ///
@@ -735,7 +744,7 @@ impl PageCursor {
         store: &Store,
         space: &str,
         principal: &str,
-        seek: Option<u64>,
+        seek: Option<Seek>,
     ) -> String {
         let token = self.to_token(space);
         let mut issued = store.issued_cursors.lock();
@@ -755,7 +764,7 @@ impl PageCursor {
         store: &Store,
         token: &str,
         principal: &str,
-    ) -> Result<Option<u64>, KipError> {
+    ) -> Result<Option<Seek>, KipError> {
         store
             .issued_cursors
             .lock()
