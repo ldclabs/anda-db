@@ -307,8 +307,9 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   callers whose documents refer to each other. Recovery finds such a document
   whatever was checkpointed in between.
 - `anda_cognitive_nexus`: a query with a `LIMIT` stops as soon as it has its rows,
-  if its block starts from an element pattern, every later clause follows from
-  what is already bound, and it has no `ORDER BY` or aggregate. A join over a
+  if its block starts from an element pattern without a fixed `id`, every later
+  clause follows from what is already bound, and it has no `ORDER BY` or
+  aggregate. Other queries are solved whole, as before. A join over a
   Space of 4,000 elements went from 47 to 0.2 ms, with `BELIEF` from 95 to 0.5 ms;
   at 32,000 elements they take 0.4 and 1.1 ms. Pages contain the same rows in
   the same order.

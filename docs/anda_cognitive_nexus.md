@@ -25,9 +25,9 @@ allowing local creation. The new output index backfills old Activity reference
 keys on first open without changing cognitive content, versions or file formats.
 
 Queries also have a 100,000 intermediate-row/candidate-pair work budget. A LIMIT
-lets a query stop early only when its block starts from an element pattern, every
-later clause follows from what that binds, and it has no ORDER BY or aggregate;
-any other LIMIT does not bypass the budget. Historical reads choose a small version range or per-element predecessor
+lets a query stop early only when its block starts from an element pattern
+without a fixed `id`, every later clause follows from what that binds, and it has
+no ORDER BY or aggregate; any other LIMIT does not bypass the budget. Historical reads choose a small version range or per-element predecessor
 lookups, charge the visited versions/candidates, and reuse reconstruction per
 kind within one query. See the [paired benchmarks](benchmarks/anda_nexus_2026-09-23/README.md).
 
