@@ -38,7 +38,7 @@ inverted index built for the long-term textual memory of AI agents.
 
 ```toml
 [dependencies]
-anda_db_tfs = { version = "0.14", features = ["full"] }
+anda_db_tfs = { version = "0.15", features = ["full"] }
 ```
 
 ```rust

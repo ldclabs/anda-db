@@ -45,11 +45,11 @@ need no extra imports.
 
 ```toml
 [dependencies]
-anda_db_schema = "0.14"
+anda_db_schema = "0.15"
 serde = { version = "1", features = ["derive"] }
 ```
 
-`anda_db_schema` re-exports the macros; depend on `anda_db_derive = "0.14"`
+`anda_db_schema` re-exports the macros; depend on `anda_db_derive = "0.15"`
 directly only when you do not use `anda_db_schema`.
 
 ```rust

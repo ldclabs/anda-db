@@ -14,16 +14,7 @@ members = [
   "rs/anda_kip",
   "rs/anda_object_store",
   "rs/anda_db_shard_proxy",
-  # "py/anda_cognitive_nexus_py",
 ]
-# The Python binding (anda_cognitive_nexus_py) is excluded from default workspace
-# builds because it links against a Python interpreter. To build or test it,
-# temporarily uncomment the member above, then:
-#   cargo test -p anda_cognitive_nexus_py --lib
-# The binding is pinned to the pyo3 0.20 line (see its Cargo.toml),
-# which supports CPython 3.7-3.12. If the `python3` on PATH is newer, point the
-# build at a supported interpreter:
-#   PYO3_PYTHON=python3.12 cargo test -p anda_cognitive_nexus_py --lib
 
 [workspace.package]
 description = "Anda DB is a Rust library designed as a specialized database for AI Agents, focusing on knowledge & memory."
@@ -129,13 +120,6 @@ strip = true
 opt-level = 'z'
 codegen-units = 1
 panic = "abort"
-
-# Python extension wheels must unwind on panic so PyO3 can turn panics into
-# Python exceptions instead of aborting the host interpreter.
-# Build with: maturin build --profile release-py
-[profile.release-py]
-inherits = "release"
-panic = "unwind"
 
 # Optional throughput-oriented build; the default release profile still
 # prioritizes binary size. Compare using the core_workloads benchmark.

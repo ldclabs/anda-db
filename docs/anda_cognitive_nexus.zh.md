@@ -27,10 +27,10 @@ KQL/HISTORY 分页保留首个快照；cursor 按 Principal 记录在当前 Stor
 |                       |                                                                                                                                                      |
 | :-------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Crate                 | [`anda_cognitive_nexus`](../rs/anda_cognitive_nexus/)                                                                                                |
-| 版本                  | `0.13.x`                                                                                                                                             |
+| 版本                  | `0.17.x`                                                                                                                                             |
 | 实现协议              | KIP **2.0** [`Executor`](../rs/anda_kip/src/executor.rs)（[SPECIFICATION.md](../rs/anda_kip/SPECIFICATION.md)）                                       |
 | 存储后端              | [Anda DB](../rs/anda_db/) —— 内置 B-Tree + BM25 + HNSW 索引的嵌入式文档存储                                                                           |
-| 其他关联实现          | [`anda_cognitive_nexus_server`](../rs/anda_cognitive_nexus_server/) (HTTP/JSON-RPC)、[`anda_cognitive_nexus_py`](../py/anda_cognitive_nexus_py/) (Py) |
+| 其他关联实现          | [`anda_cognitive_nexus_server`](../rs/anda_cognitive_nexus_server/) (HTTP/JSON-RPC) |
 
 > 历史上曾存在于本 crate 中的 KIP 1.x 引擎已被**直接删除，而非迁移重构**。KIP 2.0 是一套完全不同的数据模型，保留一个重命名后的 1.x 引擎其危害远大于彻底移除。本文档绝不涉及 `DELETE PROPOSITIONS`、`_version` 元数据或 Domains 等历史概念；若你在寻找这些内容，说明你查阅的主版本有误。
 

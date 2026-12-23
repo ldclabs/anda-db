@@ -89,7 +89,7 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 
 [[package]]
 name = "anda_cognitive_nexus"
-version = "0.16.2"
+version = "0.17.0"
 dependencies = [
  "anda_db",
  "anda_db_schema",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "anda_cognitive_nexus_server"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "anda_cognitive_nexus",
  "anda_db",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db"
-version = "0.14.6"
+version = "0.15.0"
 dependencies = [
  "anda_db_btree",
  "anda_db_hnsw",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_btree"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "cbor2",
  "dashmap",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_derive"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anda_db_schema",
  "proc-macro-crate",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_hnsw"
-version = "0.14.3"
+version = "0.15.0"
 dependencies = [
  "anda_object_store",
  "cbor2",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_schema"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "anda_db_derive",
  "base64 0.23.1",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_server"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "anda_db",
  "anda_db_tfs",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "anda_db_tfs"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "cbor2",
  "criterion",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "anda_kip"
-version = "0.16.2"
+version = "0.16.3"
 dependencies = [
  "async-trait",
  "criterion",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "anda_object_store"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "aes-gcm",
  "async-stream",

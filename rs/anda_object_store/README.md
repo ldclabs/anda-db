@@ -29,7 +29,7 @@ backends.
 
 ```toml
 [dependencies]
-anda_object_store = "0.14"
+anda_object_store = "0.15"
 object_store = { version = "0.14", features = ["fs"] }
 tokio = { version = "1", features = ["full"] }
 ```

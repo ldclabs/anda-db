@@ -81,7 +81,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Collect coverage
         run: |
-          cargo llvm-cov --workspace --all-features --exclude anda_cognitive_nexus_py \
+          cargo llvm-cov --workspace --all-features \
             --lcov --output-path lcov.info
           cargo llvm-cov report --summary-only
       - name: Upload coverage report

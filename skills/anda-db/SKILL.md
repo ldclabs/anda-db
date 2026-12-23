@@ -37,15 +37,15 @@ edition = "2024"
 rust-version = "1.95"
 
 [dependencies]
-anda_db = { version = "0.14", features = ["full"] }
-anda_object_store = "0.14"
+anda_db = { version = "0.15", features = ["full"] }
+anda_object_store = "0.15"
 object_store = { version = "0.14", features = ["fs"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
 `anda_db/full` only enables `object_store/fs`. B-Tree, BM25, HNSW and Jieba
-are already available without it. Add `anda_db_hnsw = "0.14"` only for direct
+are already available without it. Add `anda_db_hnsw = "0.15"` only for direct
 low-level types such as `DistanceMetric`; add `cbor2 = "1"` for direct CBOR
 work and `tokio-util = "0.7"` for `CancellationToken` with `auto_flush`.
 

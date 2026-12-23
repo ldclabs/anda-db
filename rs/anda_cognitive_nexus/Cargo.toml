@@ -1,6 +1,6 @@
 [package]
 name = "anda_cognitive_nexus"
-version = "0.16.2"
+version = "0.17.0"
 description = "A Rust implementation of KIP (Knowledge Interaction Protocol) base on Anda DB."
 keywords = [
   "KIP",
@@ -23,12 +23,12 @@ default = []
 simulation = []
 
 [dependencies]
-anda_db_schema = { version = "0.14.3", path = "../anda_db_schema" }
+anda_db_schema = { version = "0.15", path = "../anda_db_schema" }
 anda_kip = { version = "0.16.2", path = "../anda_kip", features = [
   "schema-validation",
 ] }
-anda_db = { version = "0.14.5", path = "../anda_db", features = ["full"] }
-anda_db_tfs = { version = "0.14.3", path = "../anda_db_tfs", features = ["full"] }
+anda_db = { version = "0.15", path = "../anda_db", features = ["full"] }
+anda_db_tfs = { version = "0.15", path = "../anda_db_tfs", features = ["full"] }
 async-trait = { workspace = true }
 jiff = { workspace = true, features = ["std"] }
 futures = { workspace = true }
@@ -51,7 +51,7 @@ tokio = { workspace = true, features = ["sync"] }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
-anda_object_store = { path = "../anda_object_store", version = "0.14" }
+anda_object_store = { path = "../anda_object_store", version = "0.15" }
 tokio = { workspace = true, features = ["full"] }
 object_store = { workspace = true, features = ["fs"] }
 log = { workspace = true }

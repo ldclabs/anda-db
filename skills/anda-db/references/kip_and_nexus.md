@@ -17,7 +17,6 @@ rather than inferring support from a package version.
 | `anda_db_server` / `anda_db_shard_proxy` | Core database HTTP APIs / multi-tenant shard routing |
 | `ts/kip-do` | Independent SQLite-backed Cloudflare Durable Object KIP engine, not a Rust binding |
 | `rs/anda_kip_wasm` | Rust parser compiled to WASM for the TypeScript differential oracle |
-| `py/anda_cognitive_nexus_py` | Python binding; excluded from default workspace builds |
 
 Use [the protocol guide](../../../docs/anda_kip.md) and
 [SDK README](../../../rs/anda_kip/README.md) for parsing/envelopes. Protocol
@@ -140,5 +139,5 @@ the oracle, and TypeScript tests use the committed artifact. Rerun
 `make test-full` combines Rust tests (including format compatibility), KIP fuzzing,
 and TypeScript checks; it needs pnpm plus cargo-fuzz/nightly. Read
 [testing instructions](../../../docs/testing.md) and the [Makefile](../../../Makefile)
-for the chosen check. Do not assume a default workspace test includes Python,
-the separate WASM/tokenizer workspaces, or TypeScript.
+for the chosen check. Do not assume a default workspace test includes the
+separate WASM/tokenizer workspaces or TypeScript.

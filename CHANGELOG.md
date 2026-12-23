@@ -2,20 +2,192 @@
 
 All notable changes to this workspace are documented in this file.
 
-## [Unreleased]
+## [anda_db 0.15.0 / anda_kip 0.16.3 / anda_cognitive_nexus 0.17.0] — 2026-12-23
 
-**Storage-format change** for BM25 and HNSW indexes and for documents with a
-`Vector` field: this release reads everything older releases wrote, but older
-releases cannot read what this one writes. They fail to open a collection with
-a BM25 or HNSW index; without one, `get` fails and `search` skips documents
-with a `Vector` field. There is no way back after the first flush.
-The layout of `MetaStore` and `EncryptedStore` changes as well: a store that
-this release has written to does not open in an older one, which reports
-"invalid generation identifier".
-Release it as a new minor version with its own format fixture. `anda_db` calls
-`DocumentOwned::from_stored` and the new `load_all` of the BM25 and HNSW
-indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
-`anda_db_hnsw` releases that add them.
+A performance and simplification release of the whole storage stack, with
+**new storage formats**. It reads everything older releases wrote, but older
+releases cannot read what it writes. The KIP protocol version and the bundled
+Schema Packages are unchanged.
+
+| Package                                                                              | Version |
+| ------------------------------------------------------------------------------------ | ------- |
+| `anda_db`, `anda_db_schema`, `anda_db_derive`                                        | 0.15.0  |
+| `anda_db_btree`, `anda_db_tfs`, `anda_db_hnsw`, `anda_object_store`                  | 0.15.0  |
+| `anda_db_server`, `anda_cognitive_nexus_server`                                      | 0.15.0  |
+| `anda_cognitive_nexus`                                                               | 0.17.0  |
+| `anda_kip`                                                                           | 0.16.3  |
+| `anda_kip_wasm` (parser test oracle, rebuilt from the new parsers)                   | 0.14.3  |
+
+`@ldclabs/kip-do`, `anda_db_utils`, `anda_db_shard_proxy` and `cf-tokenizer` have
+no functional changes and keep their versions.
+**The Python binding `anda_cognitive_nexus_py` is removed**; 0.14.1 was its last
+version.
+
+### Upgrading
+
+1. Update the `anda_db*` crates and `anda_object_store` together to `0.15`, and
+   `anda_cognitive_nexus` to `0.17`. `anda_kip` stays compatible with 0.16.2.
+2. **Back up first; there is no way back after the first write.** Stop older
+   releases before opening a store with this one, and do not open it with them
+   again:
+   - Through `MetaStore` or `EncryptedStore`, an older release reports "invalid
+     generation identifier".
+   - Otherwise it fails to open a collection with a BM25 or HNSW index. Without
+     one, `get` fails and `search` skips documents with a `Vector` field.
+   - After an unclean shutdown it cannot use the records of unfinished updates
+     and removals either.
+3. No migration step is needed. BM25 and HNSW indexes are converted when a
+   collection is opened and replaced by its first flush; documents and other
+   objects change form when they are next written. The first open of a Nexus
+   store also builds indexes on the claims of an actor and on corrected Evidence.
+4. Adapt callers to the smaller APIs listed below. The most likely ones:
+   - `AndaDB::flush_metadata()` takes no argument.
+   - `Hnsw::search` is gone; use `try_search`.
+   - `get_btree_index`, `get_bm25_index` and `get_hnsw_index` return the index
+     types themselves instead of views.
+   - The `anda_db_tfs` features `tantivy` and `tantivy-jieba` are gone; use
+     `jieba` or `full`.
+5. Nexus hosts should flush periodically, for example with `AndaDB::auto_flush`,
+   because a commit no longer does. A Principal's own approval no longer counts
+   unless it says `allow_self_approval`.
+6. Python applications that embedded `anda_cognitive_nexus_py` can call
+   `anda_cognitive_nexus_server` over HTTP/JSON-RPC instead.
+7. Optional, once per store: `Collection::compact_btree_index` repacks a
+   fragmented B-tree index, and `find <root>/gen -type d -empty -delete`, run
+   while the store is closed, removes directories older versions left behind.
+
+The 0.8, 0.11, 0.13 and 0.14 format fixtures are still read, and `v0_15` is added
+beside them.
+
+### Removed
+
+- `anda_cognitive_nexus_py`, the Python binding, with its `py/` project, the
+  `make test-py` target and the `release-py` build profile.
+
+### `anda_db`
+
+- `anda_db`: `Hnsw::search`, which returned nothing on an error, is gone; use
+  `try_search`.
+- `anda_db`: a crash while a collection is created or deleted no longer blocks
+  its name. Most interruptions used to make every later open fail with
+  `AlreadyExists`, and one let the next collection of that name find deleted
+  documents again. Unfinished names are recorded in
+  `DBMetadata::pending_collections` and cleared by the next creation. Objects of
+  any other unregistered collection are still never deleted implicitly.
+- `anda_db`: queries and searches leave out documents whose `add` has not
+  finished. They used to return an id that `get` reported as missing.
+- `anda_db`: fewer requests and round trips. Measured with 20 ms per request,
+  1,000 documents, three B-tree indexes and one BM25 index:
+  - open after a clean shutdown: 54 to 14 reads, 287 to 136 ms
+  - flush after one add: 131 to 66 ms; after a change of an unindexed field:
+    43 to 22 ms
+  - read a document that was just written: 21 to 0 ms, because written documents
+    enter the cache
+  - update a document again: 44 to 22 ms for an unindexed field, 66 to 21 ms for
+    an indexed one
+  - the first `add` after a clean shutdown takes one more request, 24 to 44 ms,
+    because `close` gives back reserved document ids
+- `anda_db`: **an older release must not open a store this one was not shut down
+  cleanly on.** The record of an updated or removed document holds only its id,
+  is named after it, and is written once per document between two flushes. The
+  checkpoint moved into the collection metadata (`CollectionStats::check_point`).
+  Records of older releases are still understood.
+- `anda_db`: storage statistics are saved by `close` and no longer by every
+  flush. `AndaDB::flush_metadata` lost its argument.
+- `anda_db`: combined filters are evaluated on bitmaps. For 60,000 documents and
+  all matching ids: two equalities 500 to 265 µs, an equality and half of a range
+  1,409 to 800 µs, an equality and a `Not` 1,308 to 388 µs, an `Or` of two
+  equalities 1,367 to 296 µs. An equality with a range of 600 ids takes about
+  10 µs more, 33 to 42 µs. Pages of equality filters are unchanged.
+- `anda_db`: a smaller API. `Collection::get_btree_index`, `get_bm25_index` and
+  `get_hnsw_index` return `&BTree`, `&BM25` and `&Hnsw`, whose methods that change
+  an index are private now; `BTreeIndexView`, `BM25IndexView` and `HnswIndexView`
+  are gone. So are the unused streaming functions of `Storage` (`stream_reader`,
+  `stream_writer`, their `_with_limit` variants, `to_writer`, `SingleWriter`,
+  `DEFAULT_STREAM_LIMIT`) and the `async-compression` dependency. Use
+  `fetch_bytes` for legacy streams up to `max(256 MiB, 16 × max_small_object_size)`
+  in both stored and decompressed form.
+  `StorageConfig::object_chunk_size` has no effect any more.
+- `anda_db`, `anda_db_schema`: collection reads decode a field declared as
+  `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
+  a value per component first. With the packed form, decoding and validating
+  a 1536-dimension document measured 0.26 µs instead of 23 µs at
+  `opt-level = 3`, and 0.84 µs instead of 29 µs at `"z"`. Older documents take
+  4.8 µs and 13 µs.
+- `anda_db`: a page of an AND of indexed equalities and an `_id` list walks the
+  list and looks each id up in the posting when the list is the shorter of the
+  two, instead of scanning the posting between the smallest and largest listed
+  id. `QueryStats` counts these lookups as `membership_probes`.
+- `anda_db`: `Collection::reserve_id` sets the next document id aside without
+  writing anything, and `Collection::add_with_id` stores a document under it, for
+  callers whose documents refer to each other. Keep the returned `ReservedId`
+  until the document is written. Recovery finds such a document whatever was
+  checkpointed in between.
+
+### `anda_db_schema` and `anda_db_derive`
+
+- `anda_db_schema`: a `Vector` field of a `Document` is stored as a byte string
+  of little-endian bf16 values instead of an array of integers. Existing
+  documents need no migration and change form when they are next written. JSON
+  output and vectors nested in maps or arrays are unchanged.
+  A 1536-dimension document takes 3082 bytes instead of 4618, or 2470 instead
+  of 2934 after the default compression.
+- `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
+  a typed or `Json` field either stores what they stand for or fails, as the
+  CBOR route does. Some of these writes used to store the marker's internal
+  name as data.
+- `anda_db_schema`: an integer inside a stored `Json` value now deserializes
+  into an `f32` or `f64` target, like an integer in a float field does.
+- `anda_db_schema`: field names and map keys quoted in error messages are
+  truncated like values already were, and out-of-range integers are printed as
+  they are. The wording of several errors changed.
+- `anda_db_derive`: `char` fields and map keys are inferred as `Text`, which is
+  how serde writes them; `#[field_type = "char"]` is accepted as well.
+- `anda_db_schema`, `anda_db_derive`: typed, untyped and `Json` serialization
+  share one implementation, checked against the CBOR route by
+  `tests/serde_equivalence.rs`. Converting `Json`, untyped and small struct or
+  enum values measured up to about 20% slower (at most 2.6 µs per value in the
+  benchmark); typed writes are unchanged and vectors are faster at `"z"`.
+
+### `anda_db_btree`
+
+- `anda_db_btree`: a posting that outgrows its full bucket moves to the current
+  bucket while that has room, instead of always opening a new one. Indexes past
+  `bucket_overload_size` used to scatter into thousands of small objects: with
+  20,000 keys and 400,000 documents, 14,645 buckets for 2.5 MB are now 4. Run
+  `Collection::compact_btree_index` once to repack an index that is already
+  fragmented.
+- `anda_db_btree`: ids of a posting are kept in ascending order. After a
+  deletion, every write to a posting used to make the next `ordered_ids` (an
+  `Eq` filter) copy and sort it again: 11 ms for 1,000,000 ids, now O(1). Such
+  postings also take 8 bytes per id instead of 30 to 44. Removing an id costs
+  about 0.1 ms in the middle of 1,000,000. Postings of older releases are sorted
+  while loading. `ordered_ids` returns `Arc<Vec<_>>`; `cached_ordered_ids` is
+  gone from `BTreeIndex` and from `BTree` in `anda_db`, and so is
+  `QueryStats::bitmap_ids`, because opening a posting no longer has a cold path
+  to plan around.
+- `anda_db_btree`: the hash map, the ordered key set and the buckets share one
+  entry per key, so range scans no longer look every key up by hash, and keys
+  are hashed with Fx instead of SipHash. Measured on 1,000,000 keys, first for
+  `u64` and then for `String` keys at `opt-level = "z"`:
+  - full scan per key: 190 to 17 ns, 375 to 58 ns
+  - page of 100 keys: 27 to 6 µs, 39 to 8 µs
+  - point lookup: 197 to 158 ns, 523 to 261 ns
+  - insert: 640 to 350 ns, 1.9 to 1.5 µs
+  - load: 550 to 369 ms, 1.28 to 0.94 s
+  - memory per key: 166 to 123 bytes, 202 to 156 bytes
+- `anda_db_btree`: mutations run one at a time under a single writer lock;
+  queries never wait for it as a whole. Running them concurrently was already
+  slower than one thread, and needed rechecks for every interleaving.
+  `insert_array` now inserts all values or none, where a serialization failure
+  or a concurrent uniqueness conflict used to leave a prefix behind.
+  `batch_update` holds the lock across its insertion and removal, so a purge of
+  the same document can no longer run in between and drop both the old and the
+  new value.
+- `anda_db_btree`: added `BTreeIndex::purge_ids`, which removes documents with
+  unknown field values in one pass; `BTree::purge_ids` in `anda_db` uses it.
+
+### `anda_db_tfs`
 
 - `anda_db_tfs`: a bucket now holds the complete index of *some documents*
   instead of the complete postings of some tokens. Adding, updating or removing
@@ -68,12 +240,9 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   - Removed: `search_scoped_by` (use `prepare_scope` and
     `search_prepared_by`), `flat_full_text_search`, `detect_script`, `Script`,
     `JiebaMergeFilter` and `BM25Error::NotFound`, which was never returned.
-- `anda_db_schema`: a `Vector` field of a `Document` is stored as a byte string
-  of little-endian bf16 values instead of an array of integers. Existing
-  documents need no migration and change form when they are next written. JSON
-  output and vectors nested in maps or arrays are unchanged.
-  A 1536-dimension document takes 3082 bytes instead of 4618, or 2470 instead
-  of 2934 after the default compression.
+
+### `anda_db_hnsw`
+
 - `anda_db_hnsw`: rewritten, with a new storage format. Vectors are kept and
   stored in segments of up to 1,024 instead of one object each, so a flush
   writes the segments that changed instead of every node whose links did. The
@@ -115,140 +284,8 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
     `RecoveryReport`, `HnswNode`, `get_node_with`, `LayerGen`,
     `SearchWorkspace`, `HnswIndex::new` (use `try_new`) and
     `HnswError::NotFound`. `get_vector` replaces `get_vector_with`.
-- `anda_db`: `Hnsw::search`, which returned nothing on an error, is gone; use
-  `try_search`.
-- `anda_db`: a crash while a collection is created or deleted no longer blocks
-  its name. Most interruptions used to make every later open fail with
-  `AlreadyExists`, and one let the next collection of that name find deleted
-  documents again. Unfinished names are recorded in
-  `DBMetadata::pending_collections` and cleared by the next creation. Objects of
-  any other unregistered collection are still never deleted implicitly.
-- `anda_db`: queries and searches leave out documents whose `add` has not
-  finished. They used to return an id that `get` reported as missing.
-- `anda_db`: fewer requests and round trips. Measured with 20 ms per request,
-  1,000 documents, three B-tree indexes and one BM25 index:
-  - open after a clean shutdown: 54 to 14 reads, 287 to 136 ms
-  - flush after one add: 131 to 66 ms; after a change of an unindexed field:
-    43 to 22 ms
-  - read a document that was just written: 21 to 0 ms, because written documents
-    enter the cache
-  - update a document again: 44 to 22 ms for an unindexed field, 66 to 21 ms for
-    an indexed one
-  - the first `add` after a clean shutdown takes one more request, 24 to 44 ms,
-    because `close` gives back reserved document ids
-- `anda_db`: **an older release must not open a store this one was not shut down
-  cleanly on.** The record of an updated or removed document holds only its id,
-  is named after it, and is written once per document between two flushes. The
-  checkpoint moved into the collection metadata (`CollectionStats::check_point`).
-  Records of older releases are still understood.
-- `anda_db`: storage statistics are saved by `close` and no longer by every
-  flush. `AndaDB::flush_metadata` lost its argument.
-- `anda_db`: combined filters are evaluated on bitmaps. For 60,000 documents and
-  all matching ids: two equalities 500 to 265 µs, an equality and half of a range
-  1,409 to 800 µs, an equality and a `Not` 1,308 to 388 µs, an `Or` of two
-  equalities 1,367 to 296 µs. An equality with a range of 600 ids takes about
-  10 µs more, 33 to 42 µs. Pages of equality filters are unchanged.
-- `anda_db`: a smaller API. `Collection::get_btree_index`, `get_bm25_index` and
-  `get_hnsw_index` return `&BTree`, `&BM25` and `&Hnsw`, whose methods that change
-  an index are private now; `BTreeIndexView`, `BM25IndexView` and `HnswIndexView`
-  are gone. So are the unused streaming functions of `Storage` (`stream_reader`,
-  `stream_writer`, their `_with_limit` variants, `to_writer`, `SingleWriter`,
-  `DEFAULT_STREAM_LIMIT`) and the `async-compression` dependency. Use
-  `fetch_bytes` for legacy streams up to `max(256 MiB, 16 × max_small_object_size)`
-  in both stored and decompressed form.
-  `StorageConfig::object_chunk_size` has no effect any more.
-- `anda_db`, `anda_db_schema`: collection reads decode a field declared as
-  `Vector` straight into one (`DocumentOwned::from_stored`) instead of building
-  a value per component first. With the packed form, decoding and validating
-  a 1536-dimension document measured 0.26 µs instead of 23 µs at
-  `opt-level = 3`, and 0.84 µs instead of 29 µs at `"z"`. Older documents take
-  4.8 µs and 13 µs.
-- `anda_db_btree`: a posting that outgrows its full bucket moves to the current
-  bucket while that has room, instead of always opening a new one. Indexes past
-  `bucket_overload_size` used to scatter into thousands of small objects: with
-  20,000 keys and 400,000 documents, 14,645 buckets for 2.5 MB are now 4. Run
-  `Collection::compact_btree_index` once to repack an index that is already
-  fragmented.
-- `anda_db_btree`: ids of a posting are kept in ascending order. After a
-  deletion, every write to a posting used to make the next `ordered_ids` (an
-  `Eq` filter) copy and sort it again: 11 ms for 1,000,000 ids, now O(1). Such
-  postings also take 8 bytes per id instead of 30 to 44. Removing an id costs
-  about 0.1 ms in the middle of 1,000,000. Postings of older releases are sorted
-  while loading. `ordered_ids` returns `Arc<Vec<_>>`; `cached_ordered_ids` is
-  gone from `BTreeIndex` and from `BTree` in `anda_db`, and so is
-  `QueryStats::bitmap_ids`, because opening a posting no longer has a cold path
-  to plan around.
-- `anda_db_btree`: the hash map, the ordered key set and the buckets share one
-  entry per key, so range scans no longer look every key up by hash, and keys
-  are hashed with Fx instead of SipHash. Measured on 1,000,000 keys, first for
-  `u64` and then for `String` keys at `opt-level = "z"`:
-  - full scan per key: 190 to 17 ns, 375 to 58 ns
-  - page of 100 keys: 27 to 6 µs, 39 to 8 µs
-  - point lookup: 197 to 158 ns, 523 to 261 ns
-  - insert: 640 to 350 ns, 1.9 to 1.5 µs
-  - load: 550 to 369 ms, 1.28 to 0.94 s
-  - memory per key: 166 to 123 bytes, 202 to 156 bytes
-- `anda_db_btree`: mutations run one at a time under a single writer lock;
-  queries never wait for it as a whole. Running them concurrently was already
-  slower than one thread, and needed rechecks for every interleaving.
-  `insert_array` now inserts all values or none, where a serialization failure
-  or a concurrent uniqueness conflict used to leave a prefix behind.
-  `batch_update` holds the lock across its insertion and removal, so a purge of
-  the same document can no longer run in between and drop both the old and the
-  new value.
-- `anda_db_btree`: added `BTreeIndex::purge_ids`, which removes documents with
-  unknown field values in one pass; `BTree::purge_ids` in `anda_db` uses it.
-- `anda_db`: a page of an AND of indexed equalities and an `_id` list walks the
-  list and looks each id up in the posting when the list is the shorter of the
-  two, instead of scanning the posting between the smallest and largest listed
-  id. `QueryStats` counts these lookups as `membership_probes`.
-- `anda_db_schema`: writing cbor2 `Tag`, `Simple` or `RawValue` markers through
-  a typed or `Json` field either stores what they stand for or fails, as the
-  CBOR route does. Some of these writes used to store the marker's internal
-  name as data.
-- `anda_db_schema`: an integer inside a stored `Json` value now deserializes
-  into an `f32` or `f64` target, like an integer in a float field does.
-- `anda_db_schema`: field names and map keys quoted in error messages are
-  truncated like values already were, and out-of-range integers are printed as
-  they are. The wording of several errors changed.
-- `anda_db_derive`: `char` fields and map keys are inferred as `Text`, which is
-  how serde writes them; `#[field_type = "char"]` is accepted as well.
-- `anda_db_schema`, `anda_db_derive`: typed, untyped and `Json` serialization
-  share one implementation, checked against the CBOR route by
-  `tests/serde_equivalence.rs`. Converting `Json`, untyped and small struct or
-  enum values measured up to about 20% slower (at most 2.6 µs per value in the
-  benchmark); typed writes are unchanged and vectors are faster at `"z"`.
-- `anda_kip`: rewritten parsers, without `nom`. The next keyword or character
-  decides the rule, so nothing is tried and undone. Measured on an Apple M1 Pro
-  at `opt-level = 3`, as old to new:
-  - a 59-byte and a 306-byte `FIND`: 3.0 to 0.9 µs, 11.9 to 3.3 µs
-  - a 475-byte `MUTATE`: 22.6 to 6.2 µs; one of 2,000 mutations: 4.3 to 0.9 ms
-  - a 1,536-number array: 765 to 115 µs
-- `anda_kip`: a syntax error is one line that says where the text went wrong,
-  what the grammar expected there and what it found. Mistakes inside a `FILTER`,
-  such as an unknown function, used to be reported at its opening parenthesis,
-  and a missing keyword as `Tag`.
-- `anda_kip`: commands nested up to the documented 64 levels parse on a 2 MiB
-  thread stack in debug builds; 44 nested `WHERE` blocks used to overflow it.
-- `anda_kip`: rejects two spellings the grammar and the TypeScript parser never
-  had: a list or object that holds only a comma (`{,}`, `[,]`), and a space
-  other than ASCII between `CREATE` and `EVIDENCE`, `ASSERTION` or `ACTIVITY`.
-- `anda_kip`: `PreparedRequest::execute_readonly`, so that a host which inspects
-  a request before running it on a read-only path parses it once.
-- `anda_kip`: `execute_request` and its variants report the top-level response
-  `context` when every operation that ran reported the same one. It was always
-  missing.
-- `anda_kip`: `memory::binding::Request::intent` applies the limits of
-  `kip-memory.schema.json` to `request_id`, `space`, `budget` and repeated
-  `requires`, which it used to accept unchecked.
-- `anda_kip`: checking 20,000 `ingest.evidence` entries takes 1.7 ms instead of
-  253 ms, and `canonical_json` of 1,000 records (164 KB) 0.44 ms instead of
-  1.5 ms.
-- `anda_kip`: a query may list more than 65,000 values, and `(…)` tuples nest as
-  deep as any other bracket. A second set of limits, checked after parsing,
-  used to refuse both. The parser still bounds input length, bracket nesting
-  and the depth of `FILTER` operators across groups. A transported `ast` has
-  a JSON nesting limit of 128.
+
+### `anda_object_store` and the servers
 
 - `anda_object_store`: an object of at most 16 KiB is stored inside its metadata
   document, so a put is one backend write instead of a payload write, a metadata
@@ -288,6 +325,43 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   `Store`, and so are their uploaders. Removed:
   `EncryptedStoreBuilder::with_meta_cache` (use `with_meta_cache_bytes` and
   `with_meta_cache_ttl`) and the deprecated `with_conditional_put`.
+
+### `anda_kip`
+
+- `anda_kip`: rewritten parsers, without `nom`. The next keyword or character
+  decides the rule, so nothing is tried and undone. Measured on an Apple M1 Pro
+  at `opt-level = 3`, as old to new:
+  - a 59-byte and a 306-byte `FIND`: 3.0 to 0.9 µs, 11.9 to 3.3 µs
+  - a 475-byte `MUTATE`: 22.6 to 6.2 µs; one of 2,000 mutations: 4.3 to 0.9 ms
+  - a 1,536-number array: 765 to 115 µs
+- `anda_kip`: a syntax error is one line that says where the text went wrong,
+  what the grammar expected there and what it found. Mistakes inside a `FILTER`,
+  such as an unknown function, used to be reported at its opening parenthesis,
+  and a missing keyword as `Tag`.
+- `anda_kip`: commands nested up to the documented 64 levels parse on a 2 MiB
+  thread stack in debug builds; 44 nested `WHERE` blocks used to overflow it.
+- `anda_kip`: rejects two spellings the grammar and the TypeScript parser never
+  had: a list or object that holds only a comma (`{,}`, `[,]`), and a space
+  other than ASCII between `CREATE` and `EVIDENCE`, `ASSERTION` or `ACTIVITY`.
+- `anda_kip`: `PreparedRequest::execute_readonly`, so that a host which inspects
+  a request before running it on a read-only path parses it once.
+- `anda_kip`: `execute_request` and its variants report the top-level response
+  `context` when every operation that ran reported the same one. It was always
+  missing.
+- `anda_kip`: `memory::binding::Request::intent` applies the limits of
+  `kip-memory.schema.json` to `request_id`, `space`, `budget` and repeated
+  `requires`, which it used to accept unchecked.
+- `anda_kip`: checking 20,000 `ingest.evidence` entries takes 1.7 ms instead of
+  253 ms, and `canonical_json` of 1,000 records (164 KB) 0.44 ms instead of
+  1.5 ms.
+- `anda_kip`: a query may list more than 65,000 values, and `(…)` tuples nest as
+  deep as any other bracket. A second set of limits, checked after parsing,
+  used to refuse both. The parser still bounds input length, bracket nesting
+  and the depth of `FILTER` operators across groups. A transported `ast` has
+  a JSON nesting limit of 128.
+
+### `anda_cognitive_nexus`
+
 - `anda_cognitive_nexus`: a commit no longer flushes every collection. `anda_db`
   stores each row before a write returns, so the redo plan and the rows are
   enough; the host's periodic flush is a checkpoint that keeps the next open
@@ -300,12 +374,8 @@ indexes, so it must require the `anda_db_schema`, `anda_db_tfs` and
   ids are reserved in memory instead of by inserting placeholder rows, so a
   rejected or previewed statement has nothing to clean up and `PREVIEW KML` no
   longer waits for, or stops, other Spaces. Placeholders an older release left
-  are still removed when a store is opened. It needs the `anda_db` release that
-  adds `Collection::reserve_id`.
-- `anda_db`: `Collection::reserve_id` sets the next document id aside without
-  writing anything, and `Collection::add_with_id` stores a document under it, for
-  callers whose documents refer to each other. Recovery finds such a document
-  whatever was checkpointed in between.
+  are still removed when a store is opened. It needs `anda_db` 0.15,
+  which adds `Collection::reserve_id`.
 - `anda_cognitive_nexus`: a query with a `LIMIT` stops as soon as it has its rows,
   if its block starts from an element pattern without a fixed `id`, every later
   clause follows from what is already bound, and it has no `ORDER BY` or

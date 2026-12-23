@@ -1,6 +1,6 @@
 [package]
 name = "anda_kip_wasm"
-version = "0.14.2"
+version = "0.14.3"
 description = "WebAssembly bindings for the anda_kip parser, consumed by the @ldclabs/kip-do npm package."
 repository = "https://github.com/ldclabs/anda-db/tree/main/rs/anda_kip_wasm"
 publish = false
@@ -11,8 +11,6 @@ license = "MIT"
 # Detached from the root workspace on purpose: this crate builds a `cdylib` for
 # `wasm32-unknown-unknown` via wasm-pack, and a cdylib target makes
 # `cargo test --workspace` on the host link a dynamic library for no reason.
-# The Python binding is excluded from the workspace for the same class of
-# reason; see the root Cargo.toml.
 [workspace]
 
 [lib]

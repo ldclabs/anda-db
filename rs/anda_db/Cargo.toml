@@ -1,6 +1,6 @@
 [package]
 name = "anda_db"
-version = "0.14.6"
+version = "0.15.0"
 description.workspace = true
 keywords = ["database", "vector", "search", "embedding", "ai"]
 categories = ["database", "data-structures", "text-processing"]
@@ -11,10 +11,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-anda_db_schema = { path = "../anda_db_schema", version = "0.14.4" }
-anda_db_hnsw = { path = "../anda_db_hnsw", version = "0.14.3" }
-anda_db_btree = { path = "../anda_db_btree", version = "0.14.4" }
-anda_db_tfs = { path = "../anda_db_tfs", version = "0.14.4", features = ["full"] }
+anda_db_schema = { path = "../anda_db_schema", version = "0.15" }
+anda_db_hnsw = { path = "../anda_db_hnsw", version = "0.15" }
+anda_db_btree = { path = "../anda_db_btree", version = "0.15" }
+anda_db_tfs = { path = "../anda_db_tfs", version = "0.15", features = ["full"] }
 bytes = { workspace = true }
 cbor2 = { workspace = true }
 croaring = { workspace = true }
@@ -41,7 +41,7 @@ rustc-hash = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 structured-logger = { workspace = true }
-anda_object_store = { path = "../anda_object_store", version = "0.14" }
+anda_object_store = { path = "../anda_object_store", version = "0.15" }
 serde_json = { workspace = true }
 
 [features]

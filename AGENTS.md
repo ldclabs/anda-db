@@ -60,14 +60,13 @@ rs/
 └── cf-tokenizer/                 # Stateless Jieba HTTP service; separate workspace
 
 ts/kip-do/                       # Independent TypeScript KIP engine
-py/anda_cognitive_nexus_py/      # Python binding pending retirement; optional build
 fixtures/kip-conformance-2.0/    # Shared cross-engine conformance fixtures
 skills/anda-db/                 # Agent-facing API usage guidance
 docs/                          # Technical and maintenance guides
 ```
 
 Root `cargo --workspace` commands do not include the separate WASM/tokenizer
-workspaces, TypeScript, or the Python binding.
+workspaces or TypeScript.
 
 ## Dependencies and implementation constraints
 
@@ -182,8 +181,7 @@ Do not regenerate old fixtures merely to make an incompatible change pass.
 The runnable core example is
 `cargo run -p anda_db --example db_demo --features full`; it creates data under
 `./debug/metastore`. Keep documentation-example test data in a temporary
-directory. For Python tests, follow the root `Cargo.toml` / `make test-py`
-instructions to enable the binding member and select its supported interpreter.
+directory.
 
 ## Generated files and protocol changes
 

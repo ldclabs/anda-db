@@ -64,9 +64,9 @@ by the last writer — and to get the reference KIP engine rather than write an
 
 ```toml
 [dependencies]
-anda_cognitive_nexus = "0.16"
+anda_cognitive_nexus = "0.17"
 anda_kip = "0.16"
-anda_db = "0.14"
+anda_db = "0.15"
 object_store = "0.14"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
@@ -310,7 +310,7 @@ trust suggestions. The Brain host owns those decisions and must keep them opt-in
 The non-default `simulation` feature exposes a Rust host-only session builder:
 
 ```toml
-anda_cognitive_nexus = { version = "0.16", features = ["simulation"] }
+anda_cognitive_nexus = { version = "0.17", features = ["simulation"] }
 ```
 
 ```rust
@@ -370,6 +370,12 @@ observations. Ordinary sessions still reject future cutoffs.
   `cognitive-memory@2.0.0` and `general@1.0.0` revisions earlier releases
   bundled with the current ones (the draft revised them in place). Do not
   reopen the store with 0.14.4 or earlier.
+- **To 0.17.** Upgrade `anda_db` and `anda_object_store` to 0.15 with it.
+  Back up first: the first write uses storage formats older releases cannot
+  read, so do not reopen the store with 0.16 or earlier. The first open builds
+  indexes on `asserted_by_key`, `corrects` and `corrected_by`. A commit no
+  longer flushes, so flush periodically, and a Principal's own approval counts
+  only if it says `allow_self_approval`.
 - **To 0.16.** Upgrade `anda_cognitive_nexus` and `anda_kip` together.
   On first open, Nexus upgrades the bundled schema packages and indexes
   existing Proposition string objects. Reopen the store with 0.16 or later.
@@ -420,7 +426,6 @@ and the [million-row report (中文)](../../docs/query-performance-million.zh.md
 - [`anda_kip`](../anda_kip): the protocol SDK
 - [`anda_cognitive_nexus_server`](../anda_cognitive_nexus_server): this engine
   over HTTP/JSON-RPC
-- [`anda_cognitive_nexus_py`](../../py/anda_cognitive_nexus_py): Python binding
 - [`@ldclabs/kip-do`](../../ts/kip-do): the independent TypeScript engine
 
 ## License

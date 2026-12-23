@@ -31,7 +31,7 @@ memory systems.
 
 ```toml
 [dependencies]
-anda_db_btree = "0.14"
+anda_db_btree = "0.15"
 ```
 
 ```rust

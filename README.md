@@ -26,21 +26,24 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
 
 | Package                                                                     | Version |
 | --------------------------------------------------------------------------- | ------- |
-| `anda_cognitive_nexus`, `anda_kip`                                          | 0.16.2  |
+| `anda_cognitive_nexus`                                                      | 0.17.0  |
+| `anda_kip`                                                                  | 0.16.3  |
 | `@ldclabs/kip-do` (npm)                                                     | 0.15.1  |
-| `anda_db`                                                                   | 0.14.6  |
-| `anda_cognitive_nexus_server`, `anda_db_schema`, `anda_db_server`           | 0.14.4  |
-| `anda_db_btree`, `anda_db_tfs`, `anda_object_store`                         | 0.14.4  |
-| `anda_db_hnsw`                                                              | 0.14.3  |
-| `anda_db_shard_proxy`, `anda_kip_wasm`                                      | 0.14.2  |
-| `anda_cognitive_nexus_py`                                                   | 0.14.1  |
-| `anda_db_derive`, `anda_db_utils`                                           | 0.14.0  |
+| `anda_db`, `anda_db_schema`, `anda_db_derive`                               | 0.15.0  |
+| `anda_db_btree`, `anda_db_tfs`, `anda_db_hnsw`, `anda_object_store`         | 0.15.0  |
+| `anda_db_server`, `anda_cognitive_nexus_server`                             | 0.15.0  |
+| `anda_kip_wasm`                                                             | 0.14.3  |
+| `anda_db_shard_proxy`                                                       | 0.14.2  |
+| `anda_db_utils`                                                             | 0.14.0  |
 | `cf-tokenizer` (standalone service, own versioning)                         | 1.0.1   |
 
 - Rust 1.95 or newer is required (edition 2024).
 - The workspace tracks KIP `70ba8f8` for protocol version `2.0`, with the
   bundled `kip://profiles/cognitive-memory@2.0.0` draft Schema Package. KIP
   protocol versions are independent of package versions.
+- `anda_db` 0.15 and Nexus 0.17 read the stores of every older release and
+  write new formats that older releases cannot read. Back up first, and do not
+  reopen an upgraded store with an older release.
 - Upgrading from 0.13 is breaking for KIP clients and for Spaces activated
   under the earlier CognitiveMemory draft. The first open of a Nexus store by
   0.14.1 or newer upgrades its collection schemas; do not reopen it with
@@ -94,7 +97,6 @@ The same data model supports several deployment shapes:
 | KIP memory service       | [`anda-cognitive-nexus-server`](rs/anda_cognitive_nexus_server): HTTP/JSON-RPC |
 | Sharded service          | [`anda-db-shard-proxy`](rs/anda_db_shard_proxy) in front of database servers |
 | Cloudflare edge          | [`@ldclabs/kip-do`](ts/kip-do): one Nexus per Durable Object                |
-| Python                   | [`anda_cognitive_nexus_py`](py/anda_cognitive_nexus_py): in-process Nexus   |
 
 ## Key capabilities
 
@@ -153,7 +155,6 @@ abstraction, [`anda_object_store`](rs/anda_object_store) adds:
 | [`rs/anda_kip_wasm`](rs/anda_kip_wasm)                           | WASM build of the Rust parser, the test oracle for `kip-do`; own workspace | not published |
 | [`rs/cf-tokenizer`](rs/cf-tokenizer)                             | Stateless Jieba tokenizer service for Cloudflare Containers; own workspace | Docker     |
 | [`ts/kip-do`](ts/kip-do)                                         | Independent TypeScript KIP engine on Cloudflare Durable Objects         | npm          |
-| [`py/anda_cognitive_nexus_py`](py/anda_cognitive_nexus_py)       | Python binding for the Rust Nexus (planned retirement)                 | source       |
 | [`fixtures/kip-conformance-2.0`](fixtures/kip-conformance-2.0)   | Vendored KIP engine suite that both engines run                         | —            |
 | [`skills/anda-db`](skills/anda-db)                               | Agent-facing usage guide and API references                             | —            |
 | [`docs`](docs)                                                   | Technical, maintenance and benchmark documents                          | —            |
@@ -187,8 +188,8 @@ The service crates wrap these libraries: `anda_db_server` exposes `anda_db`,
 
 ```toml
 [dependencies]
-anda_db = { version = "0.14", features = ["full"] }
-anda_object_store = "0.14"
+anda_db = { version = "0.15", features = ["full"] }
+anda_object_store = "0.15"
 object_store = { version = "0.14", features = ["fs"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -372,8 +373,8 @@ documentation hub ([中文](docs/README.zh.md)). Most documents have a Chinese
 ## Development
 
 Run commands from the repository root. Root `cargo --workspace` commands do
-not include `rs/anda_kip_wasm`, `rs/cf-tokenizer` (separate workspaces),
-`ts/kip-do` or the Python binding.
+not include `rs/anda_kip_wasm`, `rs/cf-tokenizer` (separate workspaces) or
+`ts/kip-do`.
 
 | Scope                                        | Command                                                            |
 | -------------------------------------------- | ------------------------------------------------------------------ |
@@ -389,8 +390,7 @@ not include `rs/anda_kip_wasm`, `rs/cf-tokenizer` (separate workspaces),
 
 The workspace tests include the format-compatibility fixtures. `make test-all`
 adds KIP fuzzing (nightly and `cargo-fuzz`). `make test-full` also runs the
-TypeScript checks. To run `make test-py`, enable the optional Python workspace
-member as described in its [README](py/anda_cognitive_nexus_py/README.md).
+TypeScript checks.
 
 Changes to KIP command strings in Rust sources or tests, to the error
 registry or to the conformance fixtures feed generated TypeScript files: run

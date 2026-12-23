@@ -32,7 +32,7 @@ re-exports it as `anda_db::schema`.
 
 ```toml
 [dependencies]
-anda_db_schema = "0.14"
+anda_db_schema = "0.15"
 serde = { version = "1", features = ["derive"] }
 ```
 

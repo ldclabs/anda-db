@@ -30,7 +30,7 @@ exactly and searches larger ones through a Hierarchical Navigable Small World
 
 ```toml
 [dependencies]
-anda_db_hnsw = "0.14"
+anda_db_hnsw = "0.15"
 ```
 
 ```rust

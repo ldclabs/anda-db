@@ -2,7 +2,7 @@ KIP_FUZZ_RUNS ?= 1000
 KIP_FUZZ_ARGS ?= -runs=$(KIP_FUZZ_RUNS)
 KIP_FUZZ_TARGETS ?= fuzz-kip fuzz-kql fuzz-kml fuzz-meta
 
-.PHONY: lint fix test test-all test-full test-ts test-anda-db-snapshots test-anda-db-format-compat test-kip-fuzz test-py coverage coverage-html sync-kip-conformance check-kip-conformance
+.PHONY: lint fix test test-all test-full test-ts test-anda-db-snapshots test-anda-db-format-compat test-kip-fuzz coverage coverage-html sync-kip-conformance check-kip-conformance
 
 # The shared engine suite is KIP's `conformance/engine-suite/`, copied here
 # byte for byte. KIP_REPO points at a checkout of github.com/ldclabs/KIP.
@@ -36,7 +36,7 @@ fix:
 	@cargo clippy --fix --workspace --tests
 
 test:
-	@cargo test --workspace --all-features --exclude anda_cognitive_nexus_py -- --nocapture
+	@cargo test --workspace --all-features -- --nocapture
 
 # The Rust half, which is what the `test` CI job runs. `ts/kip-do` has its own
 # job because it needs a Node toolchain and no Rust one.
@@ -62,19 +62,10 @@ test-kip-fuzz:
 		(cd rs/anda_kip && cargo +nightly fuzz run $$target -- $(KIP_FUZZ_ARGS)); \
 	done
 
-# The Python binding is not a default workspace member: uncomment
-# `py/anda_cognitive_nexus_py` in the root Cargo.toml `members` first.
-# It is pinned to pyo3 0.20 (CPython 3.7-3.12); override PYO3_PYTHON when the
-# `python3` on PATH is newer, e.g. `make test-py PYO3_PYTHON=python3.12`.
-test-py:
-	@grep -q '^  "py/anda_cognitive_nexus_py",' Cargo.toml || \
-		(echo 'uncomment "py/anda_cognitive_nexus_py" in the root Cargo.toml [workspace] members first' >&2; exit 1)
-	@$(if $(PYO3_PYTHON),PYO3_PYTHON=$(PYO3_PYTHON) ,)cargo test -p anda_cognitive_nexus_py --lib
-
 # Coverage is a dashboard, not a gate: use it to find untested branches in
 # core code paths. Requires `cargo install cargo-llvm-cov`.
 coverage:
-	@cargo llvm-cov --workspace --all-features --exclude anda_cognitive_nexus_py
+	@cargo llvm-cov --workspace --all-features
 
 coverage-html:
-	@cargo llvm-cov --workspace --all-features --exclude anda_cognitive_nexus_py --html --open
+	@cargo llvm-cov --workspace --all-features --html --open

@@ -43,7 +43,7 @@ full-text search, and HNSW for vector similarity search.
 
 ```toml
 [dependencies]
-anda_db = "0.14"
+anda_db = "0.15"
 object_store = "0.14"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
