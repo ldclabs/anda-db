@@ -773,17 +773,14 @@ impl Session {
                             .authorize(permission, &ResourceContext::default(), &self.auth)
                             .into_result()?;
                     }
-                    if let Err(error) = crate::kml::plan(
+                    crate::kml::plan(
                         store,
                         &mut tx,
                         &statement,
                         Some(parameters),
                         &anda_kip::Operation::new(command),
                     )
-                    .await
-                    {
-                        return Err(error);
-                    }
+                    .await?;
                     outputs.extend(tx.handles().values().map(ToString::to_string));
                 }
                 let mut keys = std::collections::BTreeSet::new();

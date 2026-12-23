@@ -716,17 +716,14 @@ impl Session {
                     ("key".into(), json!(fire_key)),
                     ("watch".into(), json!(watch_ref)),
                 ]);
-                if let Err(e) = crate::kml::plan(
+                crate::kml::plan(
                     store,
                     &mut tx,
                     &statement,
                     Some(&parameters),
                     &anda_kip::Operation::new(WATCH_FIRE),
                 )
-                .await
-                {
-                    return Err(e);
-                }
+                .await?;
                 let activity_id = tx.handles()["watch_fire"];
                 if !tx.is_new_element(activity_id) {
                     return Err(conflict("fire_identity_already_exists"));
