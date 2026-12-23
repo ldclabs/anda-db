@@ -171,7 +171,6 @@ impl Session {
             for row in &rows {
                 table.add_from(row).await.map_err(db_error)?;
             }
-            table.flush(crate::tx::now_ms()).await.map_err(db_error)?;
             Ok(json!({"recorded": rows.len()}))
         })
         .await

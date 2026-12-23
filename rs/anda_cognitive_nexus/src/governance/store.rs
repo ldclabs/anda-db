@@ -1425,14 +1425,7 @@ impl GovernanceStore {
                     .await
                     .map_err(db_error)?;
                 transactions.get().add_from(&row).await.map_err(db_error)?;
-                // Checkpoint only after the control change and all its data are durable.
-                self.flush(crate::tx::now_ms()).await?;
-                table.flush(crate::tx::now_ms()).await.map_err(db_error)?;
-                transactions
-                    .get()
-                    .flush(crate::tx::now_ms())
-                    .await
-                    .map_err(db_error)?;
+                // Checkpoint only after the control change and all its data are stored.
                 let rows = self.control_rows().await?;
                 self.checkpoint_control(
                     &controls.get(),
@@ -1536,7 +1529,6 @@ impl GovernanceStore {
             } else {
                 table.add_from(&row).await.map_err(db_error)?;
             }
-            table.flush(crate::tx::now_ms()).await.map_err(db_error)?;
             Ok(())
         })
     }

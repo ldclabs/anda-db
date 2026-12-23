@@ -841,7 +841,7 @@ impl Store {
         })
     }
 
-    /// Flushes every collection, making the transaction's writes durable.
+    /// Checkpoints every collection, so the next open has less to rebuild.
     pub async fn flush(&self, now_ms: u64) -> Result<(), KipError> {
         for collection in self.all() {
             collection.flush(now_ms).await.map_err(db_error)?;

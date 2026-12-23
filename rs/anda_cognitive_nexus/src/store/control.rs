@@ -1,5 +1,9 @@
-//! Protected state and crash recovery. The redo log is flushed before any
+//! Protected state and crash recovery. The redo intent is stored before any
 //! after-image is applied. Recovery is idempotent and runs under the Nexus lock.
+//!
+//! No write here is followed by a flush: `anda_db` stores a document before the
+//! call that writes it returns, and rebuilds the index entries of unflushed ones
+//! on open. A flush is the host's checkpoint, which bounds that rebuild.
 use super::{Element, Store, eq_fields, rows::*, space::JournalEntry, write::WriteContext};
 use crate::error::db_error;
 use anda_db_schema::Fv;
@@ -169,8 +173,6 @@ impl Store {
     ) -> impl Future<Output = Result<TransactionRow, KipError>> + Send {
         Box::pin(async move {
             self.preflight(&plan)?;
-            // Reserved element ids must survive before a redo intent can name them.
-            self.flush(crate::tx::now_ms()).await?;
             // Stored as JSON text: one value, however many rows the plan carries,
             // so the field's structural budget never bounds a transaction.
             let text = serde_json::to_string(&plan)
@@ -187,21 +189,10 @@ impl Store {
                 .await
                 .map_err(db_error)?;
             *owned = true;
-            self.commit_log()
-                .flush(crate::tx::now_ms())
-                .await
-                .map_err(db_error)?;
-            self.apply_commit(&plan, false).await?;
-            self.flush(crate::tx::now_ms()).await?;
+            let journalled = self.apply_commit(&plan, false).await?;
             self.commit_log().remove(id).await.map_err(db_error)?;
-            self.commit_log()
-                .flush(crate::tx::now_ms())
-                .await
-                .map_err(db_error)?;
             commit_guard.complete();
-            self.find_transaction(&plan.cx.tx_id)
-                .await?
-                .ok_or_else(|| KipError::internal_error("committed journal missing"))
+            Ok(journalled)
         })
     }
 
@@ -272,9 +263,7 @@ impl Store {
                 }
                 .map_err(|e| KipError::internal_error(format!("invalid commit log: {e}")))?;
                 self.apply_commit(&plan, true).await?;
-                self.flush(crate::tx::now_ms()).await?;
                 table.remove(id).await.map_err(db_error)?;
-                table.flush(crate::tx::now_ms()).await.map_err(db_error)?;
             }
             self.clear_commit_recovery();
             Ok(())
@@ -287,7 +276,7 @@ impl Store {
         &self,
         plan: &CommitPlan,
         replay: bool,
-    ) -> impl Future<Output = Result<(), KipError>> + Send {
+    ) -> impl Future<Output = Result<TransactionRow, KipError>> + Send {
         Box::pin(async move {
             self.remove_versions(&plan.purge_versions).await?;
             self.scrub_payload_versions(&plan.scrub_versions).await?;
@@ -378,8 +367,7 @@ impl Store {
             for id in &plan.approvals {
                 self.governance.consume_approval(*id).await?;
             }
-            self.journal(&plan.cx, plan.journal.clone()).await?;
-            Ok(())
+            self.journal(&plan.cx, plan.journal.clone()).await
         })
     }
 }
