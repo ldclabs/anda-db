@@ -5458,3 +5458,126 @@ async fn queries_leave_out_documents_that_are_still_being_written() -> Result<()
     db.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_reserved_id_is_recovered_whatever_was_checkpointed_meanwhile() -> Result<(), DBError> {
+    let object_store = Arc::new(InMemory::new());
+    let config = DBConfig {
+        name: "test_db".to_string(),
+        ..Default::default()
+    };
+    let open = async || {
+        let db = AndaDB::connect(object_store.clone(), config.clone()).await?;
+        let collection = create_test_collection(&db, async |collection| {
+            collection.create_btree_index_nx(&["name"]).await?;
+            collection.create_bm25_index_nx(&["name"]).await
+        })
+        .await?;
+        Ok::<_, DBError>((db, collection))
+    };
+    let doc = |collection: &Collection, name: &str| {
+        Document::try_from(collection.schema(), &create_test_doc(0, name, 1, vec![])).unwrap()
+    };
+    let named = async |collection: &Collection, name: &str| {
+        collection
+            .query_all_ids(Filter::Field((
+                "name".into(),
+                RangeQuery::Eq(Fv::Text(name.into())),
+            )))
+            .await
+    };
+
+    let (_db, collection) = open().await?;
+    let given_up = collection.reserve_id()?;
+    let reserved = collection.reserve_id()?;
+    assert_eq!((given_up.id(), reserved.id()), (1, 2));
+    drop(given_up);
+    let later = collection
+        .add_from(&create_test_doc(0, "later", 1, vec![]))
+        .await?;
+    assert_eq!(later, 3, "a given up id is not reused");
+    assert_eq!(collection.ids(), vec![3]);
+
+    // The checkpoint covers the later document but not the reserved id.
+    collection.flush(unix_ms()).await?;
+    collection
+        .add_with_id(reserved.id(), doc(&collection, "reserved"))
+        .await?;
+    assert_eq!(collection.ids(), vec![2, 3]);
+    assert_eq!(named(&collection, "reserved").await?, vec![2]);
+    let taken = collection.add_with_id(2, doc(&collection, "again")).await;
+    assert!(matches!(taken, Err(DBError::AlreadyExists { .. })));
+    assert!(
+        collection
+            .add_with_id(0, doc(&collection, "zero"))
+            .await
+            .is_err()
+    );
+
+    // Neither handle is closed: each reopening is what a crash leaves.
+    let (_db, collection) = open().await?;
+    assert_eq!(collection.ids(), vec![2, 3]);
+    assert_eq!(named(&collection, "reserved").await?, vec![2]);
+
+    // A journal restores an id the checkpoint has already passed.
+    collection.flush(unix_ms()).await?;
+    assert!(collection.metadata().stats.check_point >= 3);
+    collection
+        .add_with_id(1, doc(&collection, "restored"))
+        .await?;
+    let (_db, collection) = open().await?;
+    assert_eq!(collection.ids(), vec![1, 2, 3]);
+    assert_eq!(named(&collection, "restored").await?, vec![1]);
+
+    // And one the crash forgot was ever reserved.
+    collection.add_with_id(9, doc(&collection, "ahead")).await?;
+    assert_eq!(
+        collection
+            .add_from(&create_test_doc(0, "next", 1, vec![]))
+            .await?,
+        10
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reserved_id_is_never_returned_before_its_document_exists() -> Result<(), DBError> {
+    let (object_store, faults) = fault_store();
+    let gate = FaultGate::new();
+    pause_puts(&faults, "data/1.cbor", FaultKind::PauseBefore(gate.clone()));
+    let db = AndaDB::connect(
+        object_store,
+        DBConfig {
+            name: "test_db".to_string(),
+            storage: StorageConfig {
+                compress_level: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await?;
+    let collection = create_test_collection(&db, async |collection| {
+        collection.create_btree_index_nx(&["name"]).await
+    })
+    .await?;
+    let reserved = collection.reserve_id()?;
+    let filter = Filter::Field(("name".into(), RangeQuery::Eq(Fv::Text("one".into()))));
+    // The bound a query takes first must not pass an id that is still to come.
+    assert_eq!(collection.settled_below(), 1);
+    let adding = {
+        let collection = collection.clone();
+        tokio::spawn(async move {
+            let doc = create_test_doc(0, "one", 1, vec![]);
+            let doc = Document::try_from(collection.schema(), &doc)?;
+            collection.add_with_id(reserved.id(), doc).await
+        })
+    };
+    gate.wait_entered().await;
+    assert!(collection.query_all_ids(filter.clone()).await?.is_empty());
+    gate.release();
+    adding.await.expect("add task panicked")?;
+    assert_eq!(collection.query_all_ids(filter).await?, vec![1]);
+    assert_eq!(collection.settled_below(), 2);
+    Ok(())
+}

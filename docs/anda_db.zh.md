@@ -116,6 +116,7 @@ Supporting crates:
 关键方法：
 
 - `add` 与 `add_from`
+- `reserve_id` 与 `add_with_id`（用于写入前就要引用文档 ID，或按调用方自己的日志恢复文档）
 - `get` 与 `get_as`
 - `update`（拒绝修改 `_id`：ID 是文档的存储路径，也是每个索引中的 Key）
 - `remove`（已失效 ID——仍记录在位图但其底层对象已丢失——与其他 ID 一样正常移除，通过 ID 清理其索引倒排项）
@@ -159,7 +160,7 @@ Schema 升级删除顶层字段前，必须先移除所有引用它的索引，�
 
 ### Document Identity（文档标识）
 
-文档 ID 为无符号 64 位整数（`u64`）。使用 `add` 与 `add_from` 时，集合在内部管理文档 ID 的分配。
+文档 ID 为无符号 64 位整数（`u64`）。使用 `add` 与 `add_from` 时，集合在内部管理文档 ID 的分配。`reserve_id` 预留下一个 ID 而不写入任何内容；丢弃预留即放弃该 ID，ID 不会复用。
 
 每个集合维护：
 

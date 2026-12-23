@@ -29,8 +29,9 @@ impl Collection {
         // saving. Complete flushes are serialized by `operation_gate`, so the
         // snapshot cannot change while the PUT is in flight.
         let mut metadata = self.metadata();
-        // No add runs during a flush, so every id up to here is settled.
-        metadata.stats.check_point = metadata.stats.max_document_id;
+        // No add runs during a flush, so every id is settled but a reserved
+        // one, whose document may still come and has to be looked for then.
+        metadata.stats.check_point = self.settled_below().saturating_sub(1);
         metadata.stats.last_saved = now_ms.max(metadata.stats.last_saved);
         // `read_only` describes this handle, not the collection: `close`
         // flips it to `true` before its final flush, so persisting the live

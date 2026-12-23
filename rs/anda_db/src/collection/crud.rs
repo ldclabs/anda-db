@@ -58,7 +58,53 @@ impl Collection {
         Ok(())
     }
 
-    pub(super) async fn add_impl(&self, mut doc: Document) -> Result<DocumentId, DBError> {
+    /// Adds a new document under an id the caller names: one it holds from
+    /// [`Self::reserve_id`], or one a journal of its own recorded, for a
+    /// document that journal has to restore. Fails when the id is taken.
+    pub fn add_with_id(
+        &self,
+        id: DocumentId,
+        doc: Document,
+    ) -> impl Future<Output = Result<(), DBError>> + Send {
+        Box::pin(async move {
+            let _operation_lease = self.mutation_lease().await?;
+            self.guarded("Collection::add_with_id", self.add_with_id_impl(id, doc))
+                .await
+        })
+    }
+
+    async fn add_with_id_impl(&self, id: DocumentId, doc: Document) -> Result<(), DBError> {
+        let doc = self.admit_new(doc)?;
+        if id == 0 || self.contains(id) {
+            return Err(DBError::AlreadyExists {
+                name: self.name.clone(),
+                path: Self::doc_path(id),
+                source: format!("document id {id} is taken or invalid").into(),
+                _id: id,
+            });
+        }
+        {
+            let mut adding = self.adding.lock();
+            adding.insert(id);
+            self.max_document_id.fetch_max(id, Ordering::AcqRel);
+        }
+        // Recovery looks for unrecorded documents above the checkpoint only. A
+        // checkpoint never passes a reserved id, but may have passed this one.
+        let recorded = if id <= self.metadata.read().stats.check_point {
+            self.record_mutation(id).await
+        } else {
+            Ok(())
+        };
+        let result = match recorded {
+            Ok(()) => self.commit_add(id, doc).await,
+            Err(err) => Err(err),
+        };
+        self.adding.lock().remove(&id);
+        result
+    }
+
+    /// Rebinds a document to this collection's schema and validates it.
+    fn admit_new(&self, mut doc: Document) -> Result<Document, DBError> {
         if !Arc::ptr_eq(&self.schema, doc.schema()) {
             if !self.schema.accepts_documents_from(doc.schema()) {
                 return Err(DBError::Schema {
@@ -74,6 +120,11 @@ impl Collection {
             doc = Document::try_from_doc(self.schema(), doc.into())?;
         }
         self.schema.validate(doc.fields())?;
+        Ok(doc)
+    }
+
+    pub(super) async fn add_impl(&self, doc: Document) -> Result<DocumentId, DBError> {
+        let doc = self.admit_new(doc)?;
         // Flush holds the exclusive `operation_gate` while this add holds a
         // shared lease, so a checkpoint can never observe this id before the
         // bitmap registration below completes. A failed add simply skips the

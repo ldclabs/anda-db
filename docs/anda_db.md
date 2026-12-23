@@ -116,6 +116,8 @@ A collection owns:
 Important methods:
 
 - `add` and `add_from`
+- `reserve_id` and `add_with_id` (for a caller that must name a document before
+  it writes it, or restore one its own journal recorded)
 - `get` and `get_as`
 - `update` (rejects `_id`: the id is the document's storage path and its key
   in every index)
@@ -179,7 +181,7 @@ This includes compound B-Tree and multi-field BM25 indexes.
 
 ### Document Identity
 
-Document ids are unsigned 64-bit integers. The collection manages document-id assignment internally when using `add` and `add_from`.
+Document ids are unsigned 64-bit integers. The collection manages document-id assignment internally when using `add` and `add_from`. `reserve_id` sets the next id aside without writing anything; dropping the reservation gives the id up, and no id is reused.
 
 Each collection also maintains:
 

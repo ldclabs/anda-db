@@ -82,7 +82,9 @@ let removed: Option<Document> = collection.remove(id).await?;
 
 - `_id: 0` is a placeholder on insertion. `add`/`add_from` always allocate a
   new id, return it, and leave the original Rust struct unchanged. IDs can
-  have gaps; inserts are not upserts.
+  have gaps; inserts are not upserts. When records must reference each other
+  before they are written, take ids with `collection.reserve_id()?` (nothing is
+  stored; dropping it gives the id up) and store each with `add_with_id`.
 - `update` is a partial update by field **name**. An empty update or an `_id`
   update is an error. `Fv::Null` clears an optional value; it is not a
   general field-deletion operation. Missing documents produce `NotFound`.

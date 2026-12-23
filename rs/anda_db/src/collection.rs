@@ -50,10 +50,10 @@ pub struct Collection {
     metadata: RwLock<CollectionMetadata>,
     /// Highest document ID assigned so far
     max_document_id: AtomicU64,
-    /// Ids allocated by adds that have not finished. An add indexes its
-    /// document before writing it, so these are the only ids an index can
-    /// return for a document that does not exist yet; see
-    /// [`Collection::settled_below`]. A cancelled add stays in here.
+    /// Ids allocated by adds that have not finished, and reserved ones no add
+    /// has used yet. An add indexes its document before writing it, so these
+    /// are the only ids an index can return for a document that does not exist
+    /// yet; see [`Collection::settled_below`]. A cancelled add stays in here.
     adding: parking_lot::Mutex<BTreeSet<DocumentId>>,
     /// Counter for search operations
     search_count: AtomicU64,
@@ -385,6 +385,29 @@ impl Debug for Collection {
     }
 }
 
+/// A document id set aside by [`Collection::reserve_id`] until this drops.
+#[derive(Debug)]
+pub struct ReservedId {
+    id: DocumentId,
+    collection: Arc<Collection>,
+}
+
+impl ReservedId {
+    pub fn id(&self) -> DocumentId {
+        self.id
+    }
+}
+
+impl Drop for ReservedId {
+    fn drop(&mut self) {
+        // A poisoned handle keeps the id: an add that used it may have been
+        // cancelled halfway, and reads still go through this handle.
+        if !self.collection.is_poisoned() {
+            self.collection.adding.lock().remove(&self.id);
+        }
+    }
+}
+
 impl Collection {
     /// Path to the collection metadata file
     const METADATA_PATH: &'static str = "meta.cbor";
@@ -464,6 +487,20 @@ impl Collection {
         self.max_document_id.store(id, Ordering::Release);
         adding.insert(id);
         Ok(id)
+    }
+
+    /// Sets the next document id aside for [`Self::add_with_id`], writing
+    /// nothing. Dropping the reservation gives the id up; it is not reused.
+    ///
+    /// For a caller that has to name a document before it can write it. While
+    /// a reservation is held, checkpoints do not advance past its id, so hold
+    /// it no longer than the operation that needs it.
+    pub fn reserve_id(self: &Arc<Self>) -> Result<ReservedId, DBError> {
+        self.ensure_mutable()?;
+        Ok(ReservedId {
+            id: self.begin_add()?,
+            collection: self.clone(),
+        })
     }
 
     /// A bound below which no add is unfinished or yet to come. Queries read
