@@ -52,18 +52,45 @@ impl Store {
                 ]))
                 .await
                 .map_err(db_error)?;
-            let mut found: Option<ControlRecordRow> = None;
-            for id in ids {
+            // A key's versions are appended in commit order, so the newest one
+            // at or before `seq` is the first met from the end.
+            for id in ids.into_iter().rev() {
                 let row: ControlRecordRow = table.get_as(id).await.map_err(db_error)?;
-                if row.seq <= seq
-                    && found
-                        .as_ref()
-                        .is_none_or(|old| (row.seq, row.version) > (old.seq, old.version))
-                {
-                    found = Some(row);
+                if row.seq <= seq {
+                    return Ok(Some(row));
                 }
             }
-            Ok(found)
+            Ok(None)
+        })
+    }
+
+    /// Every control record of one kind in a Space.
+    pub(crate) fn control_records_of_kind(
+        &self,
+        space: &str,
+        kind: &str,
+    ) -> impl Future<Output = Result<Vec<ControlRecordRow>, KipError>> + Send {
+        Box::pin(async move {
+            use futures::StreamExt;
+            let table = self.control_records();
+            let ids = table
+                .query_all_ids(eq_fields(&[
+                    ("space", Fv::Text(space.into())),
+                    ("kind", Fv::Text(kind.into())),
+                ]))
+                .await
+                .map_err(db_error)?;
+            let mut stream = futures::stream::iter(ids)
+                .map(|id| {
+                    let table = table.clone();
+                    async move { table.get_as(id).await.map_err(db_error) }
+                })
+                .buffered(8);
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next().await {
+                rows.push(row?);
+            }
+            Ok(rows)
         })
     }
 

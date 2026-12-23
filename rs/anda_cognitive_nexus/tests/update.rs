@@ -1009,3 +1009,74 @@ async fn a_failed_multi_purge_erases_nothing() {
     .await;
     assert_eq!(rows(&still_there), &vec![json!("First")]);
 }
+
+/// `PURGE` refuses, cascades and records provenance by what this returns, so
+/// it is compared with a read of every element rather than a list of cases.
+#[tokio::test]
+async fn referrers_are_complete_for_every_reference_path() {
+    let (nexus, created) = seeded("referrers").await;
+    let alice = handle(&created, "alice");
+    let cited = handle(&created, "ev");
+    let made = ok(
+        &nexus,
+        &format!(
+            r#"MUTATE {{
+                CREATE ACTIVITY ?made {{
+                    SET FIELDS {{activity_class: "extraction", status: "completed"}}
+                    SET STRUCTURAL {{ ("inputs", "{cited}") ("associated_actors", "{alice}") }}
+                }}
+                CREATE EVIDENCE ?fixed {{
+                    SET FIELDS {{evidence_class: "user_statement", payload: "I like dark mode."}}
+                    SET STRUCTURAL {{ ("generated_by", ?made) ("source", "{alice}") }}
+                }}
+                CREATE CONCEPT ?met {{
+                    TYPE "Experience" NAME "Met"
+                    SET ATTRIBUTES {{goal: "meet", outcome_status: "success"}}
+                    SET STRUCTURAL {{
+                        ("experienced_by", "{alice}") ("involves", "{alice}") ("mentions", "{context}")
+                    }}
+                }}
+                CREATE ASSERTION ?scoped {{
+                    SET FIELDS {{proposition: "{p}", asserted_by: {{id: "{alice}"}}, stance: "support", mode: "stated"}}
+                    SET STRUCTURAL {{ ("evidence", ?fixed) {{role: "support"}} ("context", "{context}") }}
+                }}
+            }}"#,
+            p = handle(&created, "p"),
+            context = handle(&created, "e3"),
+        ),
+    )
+    .await;
+    ok(
+        &nexus,
+        &format!(
+            r#"TRANSITION "{cited}" TO "corrected" BY "{}""#,
+            handle(&made, "fixed")
+        ),
+    )
+    .await;
+
+    let mut elements = Vec::new();
+    for kind in anda_kip::ElementKind::ALL {
+        for seq in nexus.store.elements(*kind).ids() {
+            let id = ElementId::new(*kind, seq);
+            elements.push(nexus.store.get_element(id).await.unwrap());
+        }
+    }
+    let mut paths = 0;
+    for target in &elements {
+        let mut expected: Vec<ElementId> = elements
+            .iter()
+            .filter(|element| element.references().contains(&target.id()))
+            .map(Element::id)
+            .collect();
+        expected.sort_unstable();
+        paths += expected.len();
+        let found = nexus
+            .store
+            .referrers(DEFAULT_SPACE, target.id())
+            .await
+            .unwrap();
+        assert_eq!(found, expected, "referrers of {}", target.id());
+    }
+    assert!(paths >= 14, "the fixture must exercise the paths: {paths}");
+}

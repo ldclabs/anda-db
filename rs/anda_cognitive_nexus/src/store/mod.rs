@@ -66,7 +66,7 @@ use anda_db_tfs::jieba_tokenizer;
 use anda_kip::{ElementKind, KipError, KipErrorCode};
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -541,6 +541,18 @@ pub(crate) fn text_query_key(field: &str, text: &str) -> String {
         .expect("strings serialize")
 }
 
+/// The Core reference fields `query_keys` records, each with its column. The
+/// Profile structural fields are recorded beside them, under their symbols.
+const CORE_REFERENCES: [(&str, &str); 7] = [
+    ("evidence", "evidence_ids"),
+    ("context", "context_refs"),
+    ("source", "source_refs"),
+    ("generated_by", "generated_by"),
+    ("inputs", "inputs"),
+    ("outputs", "outputs"),
+    ("associated_actors", "associated_actors"),
+];
+
 fn query_index_keys(doc: &Document) -> Vec<String> {
     fn value(input: &Fv) -> anda_kip::Json {
         match input {
@@ -583,15 +595,7 @@ fn query_index_keys(doc: &Document) -> Vec<String> {
             }
         }
     }
-    for (field, column) in [
-        ("evidence", "evidence_ids"),
-        ("context", "context_refs"),
-        ("source", "source_refs"),
-        ("generated_by", "generated_by"),
-        ("inputs", "inputs"),
-        ("outputs", "outputs"),
-        ("associated_actors", "associated_actors"),
-    ] {
+    for (field, column) in CORE_REFERENCES {
         if let Some(refs) = doc.get_field(column) {
             add(&mut keys, false, field, &value(refs));
         }
@@ -691,6 +695,8 @@ async fn init_assertions(c: &mut Collection) -> Result<(), DBError> {
     // Projection's first move is always "every Assertion about this
     // Proposition", so this index is the one that has to be fast.
     c.create_btree_index_nx(&["proposition_id"]).await?;
+    // `Store::referrers` looks up the claims an actor made.
+    c.create_btree_index_nx(&["asserted_by_key"]).await?;
     c.create_btree_index_nx(&["client_key"]).await?;
     c.create_btree_index_nx(&["status"]).await?;
     c.create_btree_index_nx(&["mode"]).await?;
@@ -876,46 +882,89 @@ impl Store {
         })
     }
 
-    /// Every element in a Space that points at one element.
+    /// Every element in a Space that points at this one.
     ///
-    /// A full scan of the Space rather than an index intersection, because the
-    /// reference paths are not all indexed — Profile structural fields and an
-    /// Assertion's context have no key column — and an incomplete answer here
-    /// would let a destructive operation leave a dangling reference behind.
-    /// Purge is documented as exceptional; paying a scan for it is the right
-    /// trade against getting it wrong.
+    /// Complete, because a destructive operation relies on it: `query_keys`
+    /// records each Profile structural field and each Core reference column,
+    /// the remaining Core edges have a key column of their own, and an Evidence
+    /// correction is recorded on both of its ends. Each candidate is read back
+    /// and checked, so a stale index entry cannot add one.
     pub async fn referrers(
         &self,
         space_id: &str,
         target: ElementId,
     ) -> Result<Vec<ElementId>, KipError> {
-        let mut found = Vec::new();
-        for kind in [
-            ElementKind::Concept,
-            ElementKind::Proposition,
-            ElementKind::Assertion,
-            ElementKind::Evidence,
-            ElementKind::Activity,
-        ] {
-            let collection = self.elements(kind);
-            let ids = collection
-                .query_all_ids(eq_field("space", Fv::Text(space_id.to_string())))
-                .await
-                .map_err(db_error)?;
-            for row_id in ids {
-                let id = ElementId::new(kind, row_id);
-                if id == target {
-                    continue;
-                }
-                let Ok(element) = self.get_element(id).await else {
-                    continue;
-                };
-                if element.references().contains(&target) {
-                    found.push(id);
+        let elements = self.referring_elements(space_id, target).await?;
+        Ok(elements.iter().map(Element::id).collect())
+    }
+
+    pub(crate) fn referring_elements(
+        &self,
+        space_id: &str,
+        target: ElementId,
+    ) -> impl Future<Output = Result<Vec<Element>, KipError>> + Send {
+        Box::pin(async move {
+            let id = target.to_string();
+            let mut keys: Vec<String> = CORE_REFERENCES
+                .iter()
+                .map(|(field, _)| topology_key(false, field, Some(&id)))
+                .collect();
+            // Every structural field was written under a symbol of an installed
+            // package, and an installed package is never removed.
+            for (package_ref, package) in self.installed_packages().await? {
+                for name in package.symbols(crate::schema::SymbolKind::StructuralField) {
+                    keys.push(topology_key(
+                        true,
+                        &format!("{package_ref}/{name}"),
+                        Some(&id),
+                    ));
                 }
             }
-        }
-        Ok(found)
+            let endpoint = crate::term::Endpoint::Local(target).key();
+            let mut candidates: BTreeSet<ElementId> = BTreeSet::new();
+            if let Some(Element::Evidence(row)) = self.find_element(target).await? {
+                candidates.extend(
+                    row.corrects
+                        .iter()
+                        .chain(&row.corrected_by)
+                        .filter_map(|id| id.parse::<ElementId>().ok()),
+                );
+            }
+            for kind in ElementKind::ALL {
+                let mut filters = vec![Box::new(key_filter("query_keys", &keys))];
+                let columns: &[(&str, &str)] = match kind {
+                    ElementKind::Proposition => {
+                        &[("subject_key", &endpoint), ("object_key", &endpoint)]
+                    }
+                    ElementKind::Assertion => {
+                        &[("proposition_id", &id), ("asserted_by_key", &endpoint)]
+                    }
+                    _ => &[],
+                };
+                filters.extend(
+                    columns
+                        .iter()
+                        .map(|(column, key)| Box::new(eq_field(column, Fv::Text(key.to_string())))),
+                );
+                let rows = self
+                    .elements(*kind)
+                    .query_all_ids(Filter::Or(filters))
+                    .await
+                    .map_err(db_error)?;
+                candidates.extend(rows.into_iter().map(|row| ElementId::new(*kind, row)));
+            }
+            candidates.remove(&target);
+            let mut found = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                if let Some(element) = self.find_element(candidate).await?
+                    && element.space() == space_id
+                    && element.references().contains(&target)
+                {
+                    found.push(element);
+                }
+            }
+            Ok(found)
+        })
     }
 
     /// Every Activity in a Space that names one endpoint key among its inputs.

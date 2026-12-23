@@ -2,77 +2,43 @@ use super::cognitive::facet;
 use super::*;
 
 impl Transaction {
-    fn erasure_edges(
+    /// The provenance edges touching one element, each `(source, dependent)`:
+    /// the ones it owns and the ones other elements own towards it, stored or
+    /// staged here.
+    fn erasure_edges_of(
         &self,
+        id: ElementId,
     ) -> impl Future<Output = Result<BTreeSet<(String, String)>, KipError>> + Send {
         Box::pin(async move {
-            let mut rows = vec![];
-            for kind in ElementKind::ALL {
-                let ids = self
-                    .store
-                    .elements(*kind)
-                    .query_all_ids(crate::store::eq_field(
-                        "space",
-                        anda_db_schema::Fv::Text(self.cx.space.clone()),
-                    ))
-                    .await
-                    .map_err(db_error)?;
-                if rows.len() + ids.len() > crate::kql::MAX_CANDIDATES {
-                    return Err(KipError::constraint_violation(
-                        "erasure closure exceeds scan budget; completion cannot be claimed",
-                    ));
-                }
-                for id in ids {
-                    rows.push(self.store.get_element(ElementId::new(*kind, id)).await?);
-                }
-            }
-            rows.extend(self.staged.values().map(|s| s.row.clone()));
+            let mut rows = self.store.referring_elements(&self.cx.space, id).await?;
+            rows.extend(self.store.find_element(id).await?);
             let mut edges = BTreeSet::new();
-            for row in rows {
-                if facet(&row, "ErasurePlan").is_some() {
-                    continue;
-                }
-                let id = row.id().to_string();
-                if let Element::Activity(activity) = &row {
-                    for input in activity.inputs.iter().filter_map(element_reference) {
-                        edges.insert((input.to_string(), id.clone()));
-                    }
-                    for output in activity.outputs.iter().filter_map(element_reference) {
-                        edges.insert((id.clone(), output.to_string()));
-                    }
-                    if let Some(basis) = facet(&row, "DependencyBasis") {
-                        for pin in basis["groups"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|g| g["pins"].as_array().into_iter().flatten())
-                        {
-                            if let Some(source) = pin["id"].as_str() {
-                                edges.insert((source.into(), id.clone()));
-                            }
-                        }
-                    }
-                } else {
-                    for source in row.references() {
-                        edges.insert((source.to_string(), id.clone()));
-                    }
-                }
+            for row in rows.iter().chain(self.staged.values().map(|s| &s.row)) {
+                collect_erasure_edges(row, &mut edges);
             }
-            let table = self.store.control_records();
-            for id in table
-                .query_all_ids(crate::store::eq_field(
-                    "space",
-                    anda_db_schema::Fv::Text(self.cx.space.clone()),
-                ))
-                .await
-                .map_err(db_error)?
+            let id = id.to_string();
+            edges.retain(|(source, dependent)| *source == id || *dependent == id);
+            Ok(edges)
+        })
+    }
+
+    /// The edges earlier purges kept, as source to dependents.
+    fn recorded_erasure_edges(
+        &self,
+    ) -> impl Future<Output = Result<BTreeMap<String, Vec<String>>, KipError>> + Send {
+        Box::pin(async move {
+            let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for row in self
+                .store
+                .control_records_of_kind(&self.cx.space, "erasure")
+                .await?
             {
-                let row: ControlRecordRow = table.get_as(id).await.map_err(db_error)?;
-                if row.key.starts_with("erasure_edges/") {
-                    for edge in row.value["edges"].as_array().into_iter().flatten() {
-                        if let (Some(a), Some(b)) = (edge[0].as_str(), edge[1].as_str()) {
-                            edges.insert((a.into(), b.into()));
-                        }
+                for edge in row.value["edges"].as_array().into_iter().flatten() {
+                    if let (Some(source), Some(dependent)) = (edge[0].as_str(), edge[1].as_str()) {
+                        edges
+                            .entry(source.to_string())
+                            .or_default()
+                            .push(dependent.to_string());
                     }
                 }
             }
@@ -86,21 +52,14 @@ impl Transaction {
         &mut self,
     ) -> impl Future<Output = Result<(), KipError>> + Send {
         Box::pin(async move {
-            let roots: BTreeSet<String> = self
-                .purges
-                .keys()
-                .chain(self.payload_purges.keys())
-                .map(ToString::to_string)
-                .collect();
+            let roots = self.erased();
             if roots.is_empty() {
                 return Ok(());
             }
-            let edges: Vec<_> = self
-                .erasure_edges()
-                .await?
-                .into_iter()
-                .filter(|(a, b)| roots.contains(a) || roots.contains(b))
-                .collect();
+            let mut edges = BTreeSet::new();
+            for root in roots {
+                edges.extend(self.erasure_edges_of(root).await?);
+            }
             let key = format!("erasure_edges/{}", self.cx.tx_id);
             self.control_effects.push(ControlRecordRow {
                 _id: 0,
@@ -117,39 +76,30 @@ impl Transaction {
         })
     }
 
+    /// The elements this transaction erases, whole or by payload.
+    fn erased(&self) -> BTreeSet<ElementId> {
+        self.purges
+            .keys()
+            .chain(self.payload_purges.keys())
+            .copied()
+            .collect()
+    }
+
     pub(crate) fn artifact_erasure_replacements(
         &self,
     ) -> impl Future<Output = Result<Vec<ControlRecordRow>, KipError>> + Send {
         Box::pin(async move {
-            let erased: BTreeSet<String> = self
-                .purges
-                .keys()
-                .chain(self.payload_purges.keys())
-                .map(ToString::to_string)
-                .collect();
+            let erased: BTreeSet<String> = self.erased().iter().map(ElementId::to_string).collect();
             if erased.is_empty() {
                 return Ok(vec![]);
             }
-            use futures::StreamExt;
-            let table = self.store.control_records();
-            let ids = table
-                .query_all_ids(crate::store::eq_field(
-                    "space",
-                    anda_db_schema::Fv::Text(self.cx.space.clone()),
-                ))
-                .await
-                .map_err(db_error)?;
-            let mut rows = futures::stream::iter(ids)
-                .map(|id| {
-                    let table = table.clone();
-                    async move { table.get_as::<ControlRecordRow>(id).await.map_err(db_error) }
-                })
-                .buffered(8);
             let mut replacements = vec![];
-            while let Some(row) = rows.next().await {
-                let mut row = row?;
-                if row.key.starts_with("artifact/")
-                    && row.value["state"] == "available"
+            for mut row in self
+                .store
+                .control_records_of_kind(&self.cx.space, "artifact")
+                .await?
+            {
+                if row.value["state"] == "available"
                     && row.value["source_refs"].as_array().is_some_and(|refs| {
                         refs.iter()
                             .any(|r| r.as_str().is_some_and(|r| erased.contains(r)))
@@ -197,24 +147,25 @@ impl Transaction {
                         "semantic erasure completion requires explicit source roots",
                     ));
                 }
-                let edges = self.erasure_edges().await?;
+                let recorded = self.recorded_erasure_edges().await?;
                 let mut seen = BTreeSet::new();
                 while let Some(id) = pending.pop() {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
-                    if self.final_element(id.parse()?).await?.state() != state::PURGED {
+                    let element: ElementId = id.parse()?;
+                    if self.final_element(element).await?.state() != state::PURGED {
                         return Err(KipError::constraint_violation(
                             "semantic erasure cannot complete while an owned dependent remains",
                         ));
                     }
-                    // Edges are ordered by source, so one element's dependents
-                    // are a contiguous run.
+                    pending.extend(recorded.get(&id).into_iter().flatten().cloned());
                     pending.extend(
-                        edges
-                            .range((id.clone(), String::new())..)
-                            .take_while(|(source, _)| source == &id)
-                            .map(|(_, target)| target.clone()),
+                        self.erasure_edges_of(element)
+                            .await?
+                            .into_iter()
+                            .filter(|(source, _)| *source == id)
+                            .map(|(_, dependent)| dependent),
                     );
                 }
             }
@@ -404,6 +355,28 @@ impl Transaction {
             }
         }
         Ok(())
+    }
+}
+
+/// The provenance edges one element owns. An erasure plan names the elements
+/// it covers without depending on them.
+fn collect_erasure_edges(row: &Element, edges: &mut BTreeSet<(String, String)>) {
+    if facet(row, "ErasurePlan").is_some() {
+        return;
+    }
+    let id = row.id().to_string();
+    if let Element::Activity(activity) = row {
+        // A `DependencyBasis` pin is always one of the inputs.
+        for input in activity.inputs.iter().filter_map(element_reference) {
+            edges.insert((input.to_string(), id.clone()));
+        }
+        for output in activity.outputs.iter().filter_map(element_reference) {
+            edges.insert((id.clone(), output.to_string()));
+        }
+    } else {
+        for source in row.references() {
+            edges.insert((source.to_string(), id.clone()));
+        }
     }
 }
 
