@@ -18,7 +18,7 @@
 //!   something different depending on where it sat in the `MUTATE` — which is
 //!   exactly the dependency §24 exists to deny.
 //!
-//! Ordinary candidate scans exclude transaction-local `pending` creations.
+//! Ordinary candidate scans see no transaction-local creations.
 //! Explicit block output handles are a separate read surface: their final
 //! creation views are frozen before mutation selection begins, made available
 //! under those names, and governed by the same read authority as stored rows.

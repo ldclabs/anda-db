@@ -782,7 +782,6 @@ impl Session {
                     )
                     .await
                     {
-                        tx.abort().await;
                         return Err(error);
                     }
                     outputs.extend(tx.handles().values().map(ToString::to_string));
@@ -794,7 +793,6 @@ impl Session {
                         || !keys.insert(&child.key)
                         || child.not_before_ms > anda_kip::MAX_SAFE_INTEGER
                     {
-                        tx.abort().await;
                         return Err(invalid("invalid/duplicate continuation key"));
                     }
                     let child_ref = runtime_ref(
@@ -822,7 +820,6 @@ impl Session {
                 }
             }
             if outputs.len() > 128 {
-                tx.abort().await;
                 return Err(invalid("wake completion exceeds output count"));
             }
             // Outputs cannot commit if the lease expired during bounded planning.

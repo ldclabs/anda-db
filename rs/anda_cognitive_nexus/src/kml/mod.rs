@@ -123,21 +123,13 @@ pub(crate) fn execute_as(
         // with everything else (§71.1).
         let ingested = match mint_ingested_evidence(store, &mut tx, request, operation).await {
             Ok(bound) => bound,
-            Err(err) => {
-                tx.abort().await;
-                return Response::from(err);
-            }
+            Err(err) => return Response::from(err),
         };
         let parameters = merge_parameters(request.parameters.as_ref(), ingested);
 
-        match plan(store, &mut tx, statement, parameters.as_ref(), operation).await {
-            Ok(()) => {}
-            Err(err) => {
-                // The only durable thing a failed statement wrote is its shells,
-                // and they were never visible to any reader.
-                tx.abort().await;
-                return Response::from(err);
-            }
+        // A failed statement has written nothing.
+        if let Err(err) = plan(store, &mut tx, statement, parameters.as_ref(), operation).await {
+            return Response::from(err);
         }
 
         let key = idempotency_key(request, operation);
@@ -411,7 +403,7 @@ fn mint_ingested_evidence(
                 continue;
             }
 
-            let id = tx.mint(ElementKind::Evidence).await?;
+            let id = tx.mint(ElementKind::Evidence)?;
             let row = crate::store::rows::EvidenceRow {
                 _id: id.seq,
                 evidence_class: entry.evidence_class.clone(),

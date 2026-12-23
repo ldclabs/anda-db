@@ -169,3 +169,50 @@ async fn a_commit_interrupted_before_any_write_lands_whole_or_not_at_all() {
     }
     assert!(rolled_back > 0 && landed > 0, "{rolled_back} / {landed}");
 }
+
+#[tokio::test]
+async fn a_statement_that_does_not_commit_writes_nothing() {
+    let (nexus, store, faults) = open(InMemory::new()).await;
+    let person = SchemaPackage::parse(COGNITIVE_MEMORY).unwrap();
+    nexus.install_package(&person, "test").await.unwrap();
+    let mut lock = SchemaLock::default();
+    lock.packages
+        .insert("kip://profiles/cognitive-memory".into(), "2.0.0".into());
+    lock.states.insert(
+        "kip://profiles/cognitive-memory".into(),
+        PackageState::Active,
+    );
+    nexus.activate_schema(DEFAULT_SPACE, lock).await.unwrap();
+
+    faults.reset();
+    let preview = r#"PREVIEW KML "CREATE CONCEPT ?c { TYPE \"Person\" NAME \"Ada\" }""#;
+    ok(&nexus, preview).await;
+    let refused = run(
+        &nexus,
+        r#"MUTATE {
+            CREATE CONCEPT ?c { TYPE "Person" NAME "Ada" }
+            CREATE CONCEPT ?d { TYPE "Nothing" NAME "Bob" }
+        }"#,
+    )
+    .await;
+    assert_eq!(refused.status, TopLevelStatus::Failed);
+    assert_eq!(faults.mutation_count(), 0, "{:?}", faults.mutation_log());
+    assert!(nexus.store.concepts().is_empty());
+
+    // An earlier engine kept a placeholder row instead, which a crash left.
+    let space = nexus.store.get_space(DEFAULT_SPACE).await.unwrap();
+    let cx = anda_cognitive_nexus::store::write::WriteContext::tentative(&space, Json::Null);
+    let mut left_over = anda_cognitive_nexus::store::rows::ConceptRow {
+        state: "pending".into(),
+        ..Default::default()
+    };
+    nexus
+        .store
+        .insert(&cx.unwrap(), &mut left_over)
+        .await
+        .unwrap();
+    assert_eq!(nexus.store.concepts().len(), 1);
+    drop(nexus);
+    let (nexus, ..) = open(store.inner().fork()).await;
+    assert!(nexus.store.concepts().is_empty());
+}

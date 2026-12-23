@@ -164,12 +164,10 @@ impl Store {
     ///
     /// Every row the plan will write is validated first, so a plan that cannot
     /// be stored fails before anything durable happens rather than as a redo
-    /// intent recovery could never finish. `owned` turns true once the intent
-    /// row exists: from then on recovery, not the caller, owns the shells.
+    /// intent recovery could never finish.
     pub fn commit_plan(
         &self,
         plan: CommitPlan,
-        owned: &mut bool,
     ) -> impl Future<Output = Result<TransactionRow, KipError>> + Send {
         Box::pin(async move {
             self.preflight(&plan)?;
@@ -188,7 +186,6 @@ impl Store {
                 })
                 .await
                 .map_err(db_error)?;
-            *owned = true;
             let journalled = self.apply_commit(&plan, false).await?;
             self.commit_log().remove(id).await.map_err(db_error)?;
             commit_guard.complete();
@@ -283,7 +280,7 @@ impl Store {
             for (element, op) in &plan.writes {
                 macro_rules! put {
                     ($row:expr) => {{
-                        self.put($row.as_ref()).await?;
+                        self.put_committed($row.as_ref()).await?;
                         self.record_version(
                             &plan.cx,
                             element.id(),

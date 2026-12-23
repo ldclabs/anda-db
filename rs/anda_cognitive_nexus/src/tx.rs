@@ -26,8 +26,8 @@
 //!
 //! The Nexus write lock keeps a commit atomically visible. A durable redo plan
 //! contains its final rows, control effects, erasure work, audit and approvals.
-//! Recovery reapplies the plan idempotently before reads resume. Pending shells
-//! without a committed plan are removed on open.
+//! Recovery reapplies the plan idempotently before reads resume. Until that plan
+//! is stored a transaction has written nothing, so abandoning one is dropping it.
 
 use anda_kip::{
     ChangeEntry, ChangeOp, ChangeRefs, ChangeState, ElementKind, Json, KipError, KipErrorCode, Map,
@@ -90,7 +90,8 @@ pub struct Transaction {
     handles: BTreeMap<String, ElementId>,
     pub(crate) declared_types: BTreeMap<ElementId, String>,
     staged: BTreeMap<ElementId, Staged>,
-    shells: Vec<ElementId>,
+    /// The ids of the elements it creates, set aside until it ends.
+    reserved: Vec<anda_db::collection::ReservedId>,
     warnings: Vec<String>,
     /// The version rows each staged purge will destroy at commit, read when the
     /// stub was staged so the receipt and the erasure cannot disagree.
@@ -115,10 +116,6 @@ pub struct Transaction {
     /// that disagree have no answer that is not the engine choosing one.
     assignments: BTreeMap<(ElementId, String), Option<Json>>,
     handle_views: BTreeMap<ElementId, Element>,
-    /// Keeps this run's pending tuple keys apart from any other run's: a
-    /// sequence is only reserved at commit, so two runs can open on the same
-    /// tentative coordinate.
-    shell_tag: String,
     /// The ActorBinding this transaction exercised, when an Assertion was
     /// written under one (§28.3); reported in the Receipt's `origin` (§33.2).
     exercised_binding: Option<String>,
@@ -206,7 +203,7 @@ impl Transaction {
             authorized_recording_repairs: BTreeSet::new(),
             guarded: BTreeMap::new(),
             staged: BTreeMap::new(),
-            shells: Vec::new(),
+            reserved: Vec::new(),
             warnings: Vec::new(),
             purges: BTreeMap::new(),
             payload_purges: BTreeMap::new(),
@@ -215,11 +212,6 @@ impl Transaction {
             structural_positions: BTreeMap::new(),
             assignments: BTreeMap::new(),
             handle_views: BTreeMap::new(),
-            shell_tag: format!(
-                "{}.{}",
-                now_ms(),
-                TX_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ),
             exercised_binding: None,
         }
     }
@@ -274,28 +266,20 @@ impl Transaction {
     /// Declares a handle and mints the element it will name.
     ///
     /// The id has to exist before any clause is interpreted, because a clause
-    /// may reference a handle a later clause declares. `anda_db` assigns ids at
-    /// insert time and offers no way to reserve one, so the element is inserted
-    /// now as a `pending` shell and filled in at commit.
+    /// may reference a handle a later clause declares.
     ///
     /// A handle may be declared exactly once (§53.2): two clauses binding `?x`
     /// leave every reference to it ambiguous, and picking either one would be
     /// a guess.
-    pub fn declare(
-        &mut self,
-        handle: &str,
-        kind: ElementKind,
-    ) -> impl Future<Output = Result<ElementId, KipError>> + Send {
-        Box::pin(async move {
-            if self.handles.contains_key(handle) {
-                return Err(KipError::duplicate_local_handle(format!(
-                    "?{handle} is declared more than once in this mutation block"
-                )));
-            }
-            let id = self.mint_shell(kind).await?;
-            self.handles.insert(handle.to_string(), id);
-            Ok(id)
-        })
+    pub fn declare(&mut self, handle: &str, kind: ElementKind) -> Result<ElementId, KipError> {
+        if self.handles.contains_key(handle) {
+            return Err(KipError::duplicate_local_handle(format!(
+                "?{handle} is declared more than once in this mutation block"
+            )));
+        }
+        let id = self.mint(kind)?;
+        self.handles.insert(handle.to_string(), id);
+        Ok(id)
     }
 
     /// Claims one explicit position in an ordered structural field.
@@ -371,7 +355,7 @@ impl Transaction {
                     if envelope.space.is_empty() {
                         *envelope.space = self.cx.space.clone();
                     }
-                    if envelope.state == state::PENDING {
+                    if envelope.state.is_empty() {
                         *envelope.state = state::ACTIVE.to_string();
                     }
                     (*id, row)
@@ -386,62 +370,19 @@ impl Transaction {
 
     /// Re-points a declared handle at an element that already exists.
     ///
-    /// The shell minted for the handle stays unstaged and is discarded at
-    /// commit, so a resolved retry writes nothing at all — which is the point:
-    /// §52.1 says a `client_key` proves a *retry*, and a retry that left a
-    /// spare row behind would still be a duplicate, just an invisible one.
+    /// The id minted for the handle is given up, so a resolved retry writes
+    /// nothing at all: §52.1 says a `client_key` proves a *retry*.
     pub fn rebind(&mut self, handle: &str, id: ElementId) {
         self.handles.insert(handle.to_string(), id);
     }
 
-    /// Mints an element with no handle — an anonymous `ENSURE PROPOSITION`.
-    pub fn mint(
-        &mut self,
-        kind: ElementKind,
-    ) -> impl Future<Output = Result<ElementId, KipError>> + Send {
-        self.mint_shell(kind)
-    }
-
-    fn mint_shell(
-        &mut self,
-        kind: ElementKind,
-    ) -> impl Future<Output = Result<ElementId, KipError>> + Send {
-        Box::pin(async move {
-            let ordinal = self.shells.len();
-            let id = match kind {
-                ElementKind::Concept => self.insert_shell(ConceptRow::default()).await?,
-                ElementKind::Proposition => {
-                    // `tuple_key` is unique-indexed, so two default shells would
-                    // collide on the empty string before either had a real tuple.
-                    self.insert_shell(PropositionRow {
-                        tuple_key: format!(
-                            "pending:{}:{}:{ordinal}",
-                            self.cx.tx_id, self.shell_tag
-                        ),
-                        ..Default::default()
-                    })
-                    .await?
-                }
-                ElementKind::Assertion => self.insert_shell(AssertionRow::default()).await?,
-                ElementKind::Evidence => self.insert_shell(EvidenceRow::default()).await?,
-                ElementKind::Activity => self.insert_shell(ActivityRow::default()).await?,
-            };
-            self.shells.push(id);
-            Ok(id)
-        })
-    }
-
-    fn insert_shell<R: Row>(
-        &self,
-        mut row: R,
-    ) -> impl Future<Output = Result<ElementId, KipError>> + Send {
-        Box::pin(async move {
-            // `pending` is the marker that makes crash recovery possible: nothing
-            // reads it, and anything still wearing it belongs to no committed
-            // transaction.
-            *row.envelope_mut().state = state::PENDING.to_string();
-            self.store.insert(&self.cx, &mut row).await
-        })
+    /// Mints the id of an element this transaction may create. Nothing is
+    /// written until commit, and an id it does not use is given up.
+    pub fn mint(&mut self, kind: ElementKind) -> Result<ElementId, KipError> {
+        let reserved = self.store.elements(kind).reserve_id().map_err(db_error)?;
+        let id = ElementId::new(kind, reserved.id());
+        self.reserved.push(reserved);
+        Ok(id)
     }
 
     /// Binds a handle to an element that already has an id.
@@ -1036,33 +977,13 @@ impl Transaction {
 
     /// Commits everything staged, or reports what a dry run would have done.
     ///
-    /// A dry run never establishes a durable cognitive commit (§69.3), so it
-    /// removes its own shells and journals nothing.
+    /// A dry run never establishes a durable cognitive commit (§69.3): it
+    /// writes and journals nothing.
     pub fn commit(
-        self,
-        entry: JournalEntry,
-    ) -> impl Future<Output = Result<Outcome, KipError>> + Send {
-        Box::pin(async move {
-            let store = self.store.clone();
-            let shells = self.shells.clone();
-            let mut redo_owned = false;
-            let result = self.commit_inner(entry, &mut redo_owned).await;
-            if result.is_err() && !redo_owned {
-                for id in shells {
-                    let _ = store.elements(id.kind).remove(id.seq).await;
-                }
-            }
-            result
-        })
-    }
-
-    fn commit_inner(
         mut self,
         entry: JournalEntry,
-        redo_owned: &mut bool,
     ) -> impl Future<Output = Result<Outcome, KipError>> + Send {
         Box::pin(async move {
-            // A failure here leaves no redo intent, so `commit` removes the shells.
             self.validate_core_schema().await?;
             self.propagate_governance().await?;
             self.check_reference_closure().await?;
@@ -1079,7 +1000,6 @@ impl Transaction {
                     .map(|(_, prepared)| entry_json(&prepared.entry))
                     .collect();
                 let change_summary = summarize(&changes);
-                self.discard_shells().await;
                 let receipt = Receipt {
                     status: ReceiptStatus::NoEffect,
                     tx_id: Some(no_effect_tx_id(&self.cx, "")),
@@ -1106,8 +1026,7 @@ impl Transaction {
                 });
             }
 
-            // Nothing this transaction touched keeps its shell state, and the
-            // version rule is applied here so that a clause touching one element
+            // The version rule is applied here so that a clause touching one element
             // five times still produces one increment.
             let identity_changed = self
                 .staged
@@ -1168,11 +1087,6 @@ impl Transaction {
                 written += 1;
             }
             self.staged.clear();
-
-            // A shell nobody staged is a handle that was declared and never
-            // filled in — a planning bug rather than data, so it is removed
-            // instead of committed half-formed.
-            self.discard_unstaged_shells(&changes).await;
 
             let status = if written == 0 && self.control_effects.is_empty() {
                 ReceiptStatus::NoEffect
@@ -1294,9 +1208,8 @@ impl Transaction {
             // again — a resend under its key (§34.3) — or it settles approvals
             // and audit. Otherwise nothing durable happens at all.
             let journalled = if committed || plan.has_durable_effect() {
-                Some(self.store.commit_plan(plan, redo_owned).await?)
+                Some(self.store.commit_plan(plan).await?)
             } else {
-                self.discard_shells().await;
                 None
             };
 
@@ -1569,17 +1482,6 @@ impl Transaction {
         }
     }
 
-    /// Abandons everything staged, removing the shells this run minted.
-    ///
-    /// Not a rollback in the durable sense — there is no log to unwind — but
-    /// the only durable thing a failed statement wrote is its shells, and they
-    /// were never visible.
-    pub fn abort(mut self) -> impl Future<Output = ()> + Send {
-        Box::pin(async move {
-            self.discard_shells().await;
-        })
-    }
-
     /// Writes one staged row, stamping the engine truth the transaction owns.
     ///
     /// A staged row for a *new* element was built from scratch by a clause, so
@@ -1621,7 +1523,7 @@ impl Transaction {
                     row.created_at = self.cx.at.clone();
                     row.created_tx = self.cx.tx_id.clone();
                 }
-                if row.state.is_empty() || row.state == state::PENDING {
+                if row.state.is_empty() {
                     row.state = state::ACTIVE.to_string();
                 }
                 Element::$variant(Box::new(row))
@@ -1634,30 +1536,6 @@ impl Transaction {
             Element::Evidence(row) => put!(row, Evidence),
             Element::Activity(row) => put!(row, Activity),
         }
-    }
-
-    fn discard_shells(&mut self) -> impl Future<Output = ()> + Send {
-        Box::pin(async move {
-            for id in std::mem::take(&mut self.shells) {
-                // Best effort: a shell that survives is inert and swept on open.
-                let _ = self.store.elements(id.kind).remove(id.seq).await;
-            }
-        })
-    }
-
-    fn discard_unstaged_shells(&mut self, changes: &[Json]) -> impl Future<Output = ()> + Send {
-        Box::pin(async move {
-            let written: BTreeSet<String> = changes
-                .iter()
-                .filter_map(|change| change.get("id")?.as_str().map(str::to_string))
-                .collect();
-            let shells = std::mem::take(&mut self.shells);
-            for id in shells {
-                if !written.contains(&id.to_string()) {
-                    let _ = self.store.elements(id.kind).remove(id.seq).await;
-                }
-            }
-        })
     }
 
     /// The change entry and counters each changed element will commit with.
@@ -1912,21 +1790,15 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl Store {
-    /// Removes every element still wearing the `pending` state.
+    /// Removes the placeholder rows an earlier engine left behind.
     ///
-    /// A pending element belongs to no committed transaction: it was minted as
-    /// a shell by a run that crashed before commit. Nothing ever read it, so
-    /// removing it is the whole of the recovery.
+    /// It inserted an element as `pending` to learn its id before commit, so a
+    /// crash could leave one that belongs to no committed transaction. Nothing
+    /// ever read it, and this engine writes none.
     pub fn sweep_pending(&self) -> impl Future<Output = Result<usize, KipError>> + Send {
         Box::pin(async move {
             let mut removed = 0;
-            for kind in [
-                ElementKind::Concept,
-                ElementKind::Proposition,
-                ElementKind::Assertion,
-                ElementKind::Evidence,
-                ElementKind::Activity,
-            ] {
+            for &kind in ElementKind::ALL {
                 let collection = self.elements(kind);
                 let ids = collection
                     .query_all_ids(crate::store::eq_field(

@@ -725,12 +725,10 @@ impl Session {
                 )
                 .await
                 {
-                    tx.abort().await;
                     return Err(e);
                 }
                 let activity_id = tx.handles()["watch_fire"];
                 if !tx.is_new_element(activity_id) {
-                    tx.abort().await;
                     return Err(conflict("fire_identity_already_exists"));
                 }
                 tx.authorized_watch_fires.insert(activity_id);

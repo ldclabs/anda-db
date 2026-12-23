@@ -118,7 +118,7 @@ pub fn merge(
             // Phase 2: mint the ids the new records will wear, so a reference to a
             // record that appears later in the artifact still resolves.
             for record in &fresh {
-                let id = tx.mint(record.kind).await?;
+                let id = tx.mint(record.kind)?;
                 mapping.insert(record.source_id.clone(), id);
             }
 
@@ -133,8 +133,6 @@ pub fn merge(
                     && let Some(existing) =
                         resolve_tuple(store, &tx.env, space_id, &record.view, &mapping).await?
                 {
-                    // The minted shell is left unstaged; commit discards it.
-                    let _ = id;
                     mapping.insert(record.source_id.clone(), existing);
                     reused += 1;
                     continue;
@@ -154,13 +152,7 @@ pub fn merge(
             Ok(counts)
         }
         .await;
-        let counts = match planned {
-            Ok(counts) => counts,
-            Err(error) => {
-                tx.abort().await;
-                return Err(error);
-            }
-        };
+        let counts = planned?;
 
         let entry = crate::store::space::JournalEntry {
             idempotency_key: format!("kip:import:{digest}"),

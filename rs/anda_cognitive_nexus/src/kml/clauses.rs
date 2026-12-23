@@ -66,7 +66,7 @@ pub fn declare_handles(
             _ => return Ok(()),
         };
         if let Some(handle) = handle {
-            tx.declare(handle, kind).await?;
+            tx.declare(handle, kind)?;
         }
         Ok(())
     })
@@ -1292,7 +1292,7 @@ fn ensure_proposition(
         // 0 says the plane has never been written, which is also true here.
         check_guards_absent(&guards, "this tuple does not exist yet")?;
 
-        let id = tx.mint(ElementKind::Proposition).await?;
+        let id = tx.mint(ElementKind::Proposition)?;
         if let Some(handle) = &clause.handle {
             tx.bind_existing(handle, id)?;
         }
@@ -1466,7 +1466,7 @@ fn upsert_concept(
                          one could never be given a type afterwards",
                     )
                 })?;
-                let id = tx.mint(ElementKind::Concept).await?;
+                let id = tx.mint(ElementKind::Concept)?;
                 let row = ConceptRow {
                     _id: id.seq,
                     schema_ref: declared,
@@ -1808,13 +1808,9 @@ fn move_element(
                 element.state().to_string(),
             )
         };
-        // Formation has semantic state active; empty/pending is only the private
-        // shell marker until the first commit. Normalize the validation view,
-        // leaving the stored marker and every committed/Activity state untouched.
-        if kind == ElementKind::Concept
-            && tx.is_new_element(mv.id)
-            && (engine_state.is_empty() || engine_state == state::PENDING)
-        {
+        // Formation has semantic state active, which commit writes. Normalize
+        // the validation view, leaving every committed/Activity state untouched.
+        if kind == ElementKind::Concept && tx.is_new_element(mv.id) && engine_state.is_empty() {
             current = state::ACTIVE.to_string();
             engine_state = state::ACTIVE.to_string();
         }

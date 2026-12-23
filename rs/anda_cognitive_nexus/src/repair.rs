@@ -181,19 +181,13 @@ impl Session {
                             "receipt": outcome.receipt,
                         }))
                     }
-                    Ok(Staged::Replayed(activity)) => {
-                        tx.abort().await;
-                        Ok(json!({
-                            "repair_ref": activity,
-                            "invalidated_refs": repair.invalidated_refs,
-                            "replacement_refs": repair.replacement_refs,
-                            "replayed": true,
-                        }))
-                    }
-                    Err(error) => {
-                        tx.abort().await;
-                        Err(error)
-                    }
+                    Ok(Staged::Replayed(activity)) => Ok(json!({
+                        "repair_ref": activity,
+                        "invalidated_refs": repair.invalidated_refs,
+                        "replacement_refs": repair.replacement_refs,
+                        "replayed": true,
+                    })),
+                    Err(error) => Err(error),
                 }
             })
             .await
@@ -292,7 +286,7 @@ async fn visible(
     let id: ElementId = reference.parse().map_err(|_| unavailable())?;
     let element = store.get_element(id).await.map_err(|_| unavailable())?;
     if element.space() != space
-        || matches!(element.state(), state::PURGED | state::PENDING)
+        || element.state() == state::PURGED
         || !authority
             .may_read(&element, auth)
             .is_some_and(|v| v.content && v.constraints.fields.is_empty())

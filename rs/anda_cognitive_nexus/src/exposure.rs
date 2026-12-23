@@ -308,7 +308,7 @@ async fn readable(
     let id: ElementId = reference.parse().map_err(|_| unavailable())?;
     let element = store.get_element(id).await.map_err(|_| unavailable())?;
     if element.space() != space
-        || matches!(element.state(), state::PURGED | state::PENDING)
+        || element.state() == state::PURGED
         || !authority
             .may_read(&element, auth)
             .is_some_and(|v| v.content)

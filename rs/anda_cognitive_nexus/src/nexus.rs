@@ -17,7 +17,7 @@
 //! it.
 //!
 //! Multi-collection commits use a durable redo plan. Recovery completes each
-//! prepared plan before reads resume, then sweeps unused pending shells.
+//! prepared plan before reads resume.
 
 use anda_kip::{
     Command, CommandType, Executor, Json, KipError, Operation, Request, Response, SpaceSelector,
@@ -159,7 +159,7 @@ impl CognitiveNexus {
     }
     /// Opens a Nexus on an existing database.
     ///
-    /// Recovers durable commit plans before sweeping uncommitted pending shells.
+    /// Recovers durable commit plans before anything reads or writes.
     /// Control checkpoints distinguish a retained stream from interrupted delivery.
     pub fn connect(
         db: Arc<anda_db::database::AndaDB>,
@@ -1611,14 +1611,13 @@ impl Session {
     /// approval settlement; previews do not consume approvals (§63.2).
     fn run_read(&self, call: &Call<'_>, read: Read<'_>) -> impl Future<Output = Response> + Send {
         Box::pin(async move {
-            // KML previews write temporary shells, and capsule import previews
-            // read the destination Space (which may differ from `call.space`).
-            // Space catalog reads may likewise observe sequence updates in
+            // Capsule import previews read the destination Space, which may
+            // differ from `call.space`. Space catalog reads may likewise observe sequence updates in
             // another Space.
             let _write_guard = if matches!(
                 read,
                 Read::Meta(
-                    anda_kip::MetaCommand::Preview(_)
+                    anda_kip::MetaCommand::Preview(anda_kip::PreviewCommand::ImportCapsule { .. })
                         | anda_kip::MetaCommand::List(anda_kip::ListCommand {
                             target: anda_kip::ListTarget::Spaces,
                             ..

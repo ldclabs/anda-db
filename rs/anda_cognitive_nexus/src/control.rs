@@ -194,35 +194,32 @@ impl Store {
                 json!([])
             };
             let result = json!({"control_changes":controls,"key":key,"version":row.version});
-            self.commit_plan(
-                CommitPlan {
-                    cx,
-                    journal: JournalEntry {
-                        status: "committed".into(),
-                        transaction_class: if controls.as_array().is_some_and(|c| !c.is_empty()) {
-                            "governance".into()
-                        } else {
-                            "service".into()
-                        },
-                        schema_environment_version: self
-                            .get_space(space)
-                            .await?
-                            .schema_environment_version,
-                        result,
-                        origin,
-                        ..Default::default()
+            self.commit_plan(CommitPlan {
+                cx,
+                journal: JournalEntry {
+                    status: "committed".into(),
+                    transaction_class: if controls.as_array().is_some_and(|c| !c.is_empty()) {
+                        "governance".into()
+                    } else {
+                        "service".into()
                     },
-                    writes: vec![],
-                    controls: vec![row.clone()],
-                    control_replacements: vec![],
-                    space: None,
-                    purge_versions: vec![],
-                    scrub_versions: vec![],
-                    audits: vec![],
-                    approvals: vec![],
+                    schema_environment_version: self
+                        .get_space(space)
+                        .await?
+                        .schema_environment_version,
+                    result,
+                    origin,
+                    ..Default::default()
                 },
-                &mut false,
-            )
+                writes: vec![],
+                controls: vec![row.clone()],
+                control_replacements: vec![],
+                space: None,
+                purge_versions: vec![],
+                scrub_versions: vec![],
+                audits: vec![],
+                approvals: vec![],
+            })
             .await?;
             Ok(row)
         })

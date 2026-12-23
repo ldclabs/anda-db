@@ -368,6 +368,26 @@ impl Store {
         })
     }
 
+    /// Writes a committed row under the id its transaction reserved, or over the
+    /// row that already has it. A redo finds either, whatever is new.
+    pub(crate) fn put_committed<R: Row + serde::Serialize>(
+        &self,
+        row: &R,
+    ) -> impl Future<Output = Result<(), KipError>> + Send {
+        Box::pin(async move {
+            let collection = self.elements(R::KIND);
+            if collection.contains(row.id()) {
+                return self.put(row).await;
+            }
+            let doc = anda_db_schema::Document::try_from(collection.schema(), row)
+                .map_err(crate::error::schema_error)?;
+            collection
+                .add_with_id(row.id(), doc)
+                .await
+                .map_err(db_error)
+        })
+    }
+
     /// Checks an `EXPECT VERSION` precondition (Spec §81).
     ///
     /// A mismatch is a [`KipErrorCode::VersionConflict`](anda_kip::KipErrorCode::VersionConflict),

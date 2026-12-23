@@ -51,15 +51,10 @@ pub mod state {
     /// The row survives so that references keep resolving and provenance-root
     /// identity survives byte destruction; its content does not.
     pub const PURGED: &str = "purged";
-    /// Minted by an in-flight transaction and not yet committed.
+    /// A placeholder an earlier engine inserted to learn an element's id.
     ///
-    /// Not a KIP state: it exists because `anda_db` assigns element ids at
-    /// insert time, so a transaction that needs an id before it can resolve a
-    /// forward reference has to insert something first. Nothing reads a pending
-    /// element, and anything still wearing this state after a crash belongs to
-    /// no committed transaction, which is what makes the recovery sweep
-    /// correct rather than heuristic.
-    pub const PENDING: &str = "pending";
+    /// Not a KIP state, and no longer written: see `Store::sweep_pending`.
+    pub(crate) const PENDING: &str = "pending";
 }
 
 /// A Concept — a unit of meaning (Spec §10).
