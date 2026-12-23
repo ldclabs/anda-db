@@ -223,20 +223,8 @@ impl Store {
     /// The whole log for the Space is read and reduced to one version per
     /// element, because "which elements existed then" cannot be answered from
     /// an index over what exists now.
-    pub async fn elements_at(
-        &self,
-        space_id: &str,
-        kind: ElementKind,
-        seq: u64,
-    ) -> Result<Vec<Element>, KipError> {
-        Ok(self
-            .elements_at_bounded(space_id, kind, seq, usize::MAX)
-            .await?
-            .0)
-    }
-
-    /// Bound version-log work before decoding full historical rows.
-    pub(crate) async fn elements_at_bounded(
+    /// `budget` bounds the version-log work before full historical rows are decoded.
+    pub(crate) async fn elements_at(
         &self,
         space_id: &str,
         kind: ElementKind,
@@ -951,7 +939,7 @@ mod scale_tests {
         assert_eq!(table.stats().get_count - before, 1);
         let before = table.stats().get_count;
         let (rows, scanned) = store
-            .elements_at_bounded("test", ElementKind::Concept, 77, 10)
+            .elements_at("test", ElementKind::Concept, 77, 10)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -959,7 +947,7 @@ mod scale_tests {
         assert_eq!(table.stats().get_count - before, 1);
         assert_eq!(
             store
-                .elements_at_bounded("test", ElementKind::Concept, 1, 10)
+                .elements_at("test", ElementKind::Concept, 1, 10)
                 .await
                 .unwrap()
                 .0
@@ -968,7 +956,7 @@ mod scale_tests {
         );
         assert!(
             store
-                .elements_at_bounded("test", ElementKind::Concept, 0, 10)
+                .elements_at("test", ElementKind::Concept, 0, 10)
                 .await
                 .unwrap()
                 .0

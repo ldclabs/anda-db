@@ -667,29 +667,6 @@ impl Transaction {
         })
     }
 
-    /// Authorizes one permission over an element that does not exist yet.
-    ///
-    /// A creation has no element to read a classification off, so it is judged
-    /// at the Space default — which is what the element will carry. A Grant
-    /// narrowed to Concepts must not be a way to create Evidence.
-    pub fn authorize_new(
-        &self,
-        kind: anda_kip::ElementKind,
-        schema_ref: &str,
-        permission: Permission,
-    ) -> Result<(), KipError> {
-        let resource = ResourceContext {
-            kind: kind.to_string(),
-            schema_ref: schema_ref.to_string(),
-            classification: self.authority.default_classification().to_string(),
-            element_id: String::new(),
-        };
-        self.authority
-            .authorize(permission, &resource, &self.auth)
-            .into_result()
-            .map(|_| ())
-    }
-
     /// Authorizes a permission over an element this transaction is about to
     /// create, judged on the element as it will be written.
     pub fn authorize_created(
@@ -1317,7 +1294,7 @@ impl Transaction {
                 }
                 let view = crate::view::render(&element);
                 let old_view = before.as_ref().map(crate::view::render);
-                crate::schema::contracts::validate_record_with_intent(
+                crate::schema::contracts::validate_record(
                     &self.env,
                     &view,
                     old_view.as_ref(),
@@ -1356,8 +1333,8 @@ impl Transaction {
                             "DependencyBasis cannot name a future snapshot",
                         ));
                     }
-                    for group in contract["groups"].as_array().into_iter().flatten() {
-                        for pin in group["pins"].as_array().into_iter().flatten() {
+                    for (_, pins) in crate::schema::contracts::pin_groups(contract) {
+                        for pin in pins {
                             let source = pin["id"].as_str().unwrap_or("").parse::<ElementId>()?;
                             let expected = pin["version"].as_u64().unwrap_or(0);
                             let retained = if let Some(staged) =

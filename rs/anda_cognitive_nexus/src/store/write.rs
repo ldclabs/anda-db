@@ -163,6 +163,9 @@ pub trait Row: sealed::Sealed + serde::Serialize + Send + Sync {
 
     /// Recompute denormalized reference columns before storage/index updates.
     fn refresh_index_keys(&mut self);
+
+    /// The row as the element it stores.
+    fn into_element(self) -> crate::Element;
 }
 
 macro_rules! refresh_keys {
@@ -198,6 +201,8 @@ macro_rules! impl_row {
             const KIND: ElementKind = ElementKind::$kind;
 
             fn refresh_index_keys(&mut self) { refresh_keys!(self, $kind); }
+
+            fn into_element(self) -> crate::Element { crate::Element::$kind(Box::new(self)) }
 
             #[inline]
             fn id(&self) -> u64 {

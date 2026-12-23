@@ -825,16 +825,10 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
-    /// Every active Concept in the Space, for patterns no index narrows.
-    pub async fn active_concepts(&mut self) -> Result<Vec<ElementId>, KipError> {
-        self.active_of(ElementKind::Concept).await
-    }
-
     /// Every active element of one kind in this Space.
     ///
-    /// The generalization `active_concepts` used to be: a Core structural field
-    /// belongs to an Assertion, an Evidence record or an Activity, so a
-    /// `STRUCTURAL` pattern with an unbound source has to be able to start from
+    /// For patterns no index narrows. A Core structural field belongs to an
+    /// Assertion, an Evidence record or an Activity, so a `STRUCTURAL` pattern with an unbound source has to be able to start from
     /// the kind that could carry the field rather than always from Concepts.
     pub async fn active_of(&mut self, kind: ElementKind) -> Result<Vec<ElementId>, KipError> {
         if self.as_of.is_some() {
@@ -877,7 +871,7 @@ impl<'a> Context<'a> {
             }
             let (elements, scanned) = self
                 .store
-                .elements_at_bounded(&self.space, kind, seq, self.budget)
+                .elements_at(&self.space, kind, seq, self.budget)
                 .await?;
             self.charge(scanned)?;
             let mut ids = Vec::with_capacity(elements.len());

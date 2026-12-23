@@ -157,12 +157,11 @@ impl Context<'_> {
         // cannot be evaluated at all is a query bug, and reporting it once is
         // more useful than failing on whichever row happened to be first.
         let mut failure: Option<KipError> = None;
-        let mut args_buf = Vec::new();
         solutions.rows.retain(|row| {
             if failure.is_some() {
                 return false;
             }
-            match evaluate_prepared(self, row, &prepared, &mut args_buf) {
+            match evaluate_prepared(self, row, &prepared) {
                 Ok(keep) => keep == Some(true),
                 Err(err) => {
                     failure = Some(err);
@@ -311,23 +310,20 @@ fn evaluate_prepared<'a>(
     cx: &Context<'_>,
     row: &'a [Binding],
     expression: &'a PreparedExpr<'a>,
-    _scratch: &mut Vec<()>,
 ) -> Result<Option<bool>, KipError> {
     Ok(match expression {
-        PreparedExpr::Not(inner) => {
-            evaluate_prepared(cx, row, inner, _scratch)?.map(|value| !value)
-        }
+        PreparedExpr::Not(inner) => evaluate_prepared(cx, row, inner)?.map(|value| !value),
         PreparedExpr::Logical {
             left,
             operator,
             right,
         } => {
-            let left = evaluate_prepared(cx, row, left, _scratch)?;
+            let left = evaluate_prepared(cx, row, left)?;
             match (operator, left) {
                 (LogicalOperator::And, Some(false)) => Some(false),
                 (LogicalOperator::Or, Some(true)) => Some(true),
                 _ => {
-                    let right = evaluate_prepared(cx, row, right, _scratch)?;
+                    let right = evaluate_prepared(cx, row, right)?;
                     match (operator, left, right) {
                         (LogicalOperator::And, _, Some(false)) => Some(false),
                         (LogicalOperator::Or, _, Some(true)) => Some(true),
@@ -436,73 +432,6 @@ fn eval_prepared_operand<'a>(
                 ));
             }
         },
-    })
-}
-
-fn operand_inner(
-    cx: &Context<'_>,
-    solutions: &Solutions,
-    row: &[Binding],
-    operand: &FilterOperand,
-    depth: usize,
-) -> Result<Value, KipError> {
-    check_depth(depth)?;
-    Ok(match operand {
-        FilterOperand::Literal(literal) => {
-            Value::One(Binding::Literal(Json::from(literal.clone())))
-        }
-        FilterOperand::Param(name) => Value::One(Binding::Literal(cx.param_ref(name)?)),
-        FilterOperand::Variable(path) => {
-            let binding = solutions
-                .get(row, &path.var)
-                .cloned()
-                .unwrap_or(Binding::Null);
-            if path.path.is_empty() {
-                return Ok(Value::One(binding));
-            }
-            match &binding {
-                Binding::Literal(value) => {
-                    return Ok(Value::One(Binding::Literal(crate::view::read_path_in(
-                        &cx.env, value, &path.path,
-                    ))));
-                }
-                Binding::Virtual(vb) => {
-                    return Ok(Value::One(Binding::Literal(crate::view::read_path_in(
-                        &cx.env, &vb.value, &path.path,
-                    ))));
-                }
-                _ => {}
-            }
-            let Some(id) = binding.element() else {
-                return Ok(Value::One(Binding::Null));
-            };
-            let Some(view) = cx.cached_view(id) else {
-                return Ok(Value::One(Binding::Null));
-            };
-            Value::One(Binding::Literal(crate::view::read_path_in(
-                &cx.env, &view, &path.path,
-            )))
-        }
-        FilterOperand::List(items) => {
-            let mut values = Vec::new();
-            for item in items {
-                match operand_inner(cx, solutions, row, item, depth + 1)? {
-                    Value::One(value) => values.push(value),
-                    Value::List(mut nested) => values.append(&mut nested),
-                }
-            }
-            Value::List(values)
-        }
-        FilterOperand::Negate(inner) => {
-            match operand_inner(cx, solutions, row, inner, depth + 1)? {
-                Value::One(binding) => Value::One(negate_binding(&binding)?),
-                Value::List(_) => {
-                    return Err(KipError::type_mismatch(
-                        "unary minus requires a numeric operand",
-                    ));
-                }
-            }
-        }
     })
 }
 
@@ -736,13 +665,12 @@ fn validate_expression_inner(
                 }
                 Ok(complete.then_some(Value::List(values)))
             }
-            FilterOperand::Negate(inner) => {
-                if static_operand(cx, inner, depth + 1)?.is_none() {
-                    return Ok(None);
-                }
-                operand_inner(cx, &Solutions::unit(), &[], arg, depth).map(Some)
-            }
-            _ => operand_inner(cx, &Solutions::unit(), &[], arg, depth).map(Some),
+            _ => match prepare_operand(cx, &Solutions::unit(), arg, depth)? {
+                PreparedOperand::Const(value) => Ok(Some(value)),
+                PreparedOperand::Error(err) => Err(err),
+                // It reads a variable, so only a row can answer it.
+                _ => Ok(None),
+            },
         }
     }
     check_depth(depth)?;

@@ -1585,13 +1585,6 @@ fn bound_to_json(
     })
 }
 
-impl Belief {
-    /// The policy identity, for the result context.
-    pub fn policy_identity(&self) -> anda_kip::PolicyIdentity {
-        self.policy.identity()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

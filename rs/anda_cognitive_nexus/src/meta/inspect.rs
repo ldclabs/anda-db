@@ -320,24 +320,9 @@ pub(crate) fn rank(
                     }
                     let id = ElementId::new(kind, seq);
                     cx.charge(1)?;
-                    let Some(element) = cx.load(id).await? else {
-                        continue;
-                    };
-                    let decision = cx.authority.authorize(
-                        crate::governance::Permission::Search,
-                        &crate::governance::ResourceContext::of_element(&element),
-                        cx.auth,
-                    );
-                    if !decision.is_permitted() {
-                        continue;
+                    if let Some((view, _)) = searchable(cx, id).await? {
+                        hits.push((score, id, view));
                     }
-                    let mut view = cx.view_of(id).as_ref().clone();
-                    crate::governance::redact::apply(
-                        &mut view,
-                        &decision.constraints,
-                        cx.read_origin,
-                    );
-                    hits.push((score, id, std::sync::Arc::new(view)));
                 }
                 return Ok(Ranked {
                     hits,
@@ -393,29 +378,16 @@ pub(crate) fn rank(
             if ordinal % 64 == 0 {
                 tokio::task::yield_now().await;
             }
-            let Some(element) = cx.load(id).await? else {
-                continue;
-            };
+            let shown = searchable(cx, id).await?;
             if let Some(limit) = cx.read_limit_of(id) {
                 read_cap = Some(read_cap.map_or(limit, |c| c.min(limit)));
             }
-            if !element.is_active() {
+            let Some((rendered, max_results)) = shown else {
                 continue;
+            };
+            if let Some(max) = max_results {
+                cap = Some(cap.map_or(max, |c| c.min(max)));
             }
-            let decision = cx.authority.authorize(
-                crate::governance::Permission::Search,
-                &crate::governance::ResourceContext::of_element(&element),
-                cx.auth,
-            );
-            if !decision.is_permitted() {
-                continue;
-            }
-            if let Some(max) = decision.constraints.max_results {
-                cap = Some(cap.map_or(max as usize, |c| c.min(max as usize)));
-            }
-            let mut rendered = cx.view_of(id).as_ref().clone();
-            crate::governance::redact::apply(&mut rendered, &decision.constraints, cx.read_origin);
-            let rendered = std::sync::Arc::new(rendered);
             if let Some(expected) = &with_type
                 && !rendered["schema_ref"].as_str().is_some_and(|actual| {
                     cx.env
@@ -474,6 +446,29 @@ pub(crate) fn rank(
             descriptions,
         })
     })
+}
+
+/// One element as SEARCH may show it, with the result cap its authority sets.
+/// `None` when it is inactive, or not searchable for this caller.
+async fn searchable(
+    cx: &mut Context<'_>,
+    id: ElementId,
+) -> Result<Option<(std::sync::Arc<Json>, Option<usize>)>, KipError> {
+    let Some(element) = cx.load(id).await? else {
+        return Ok(None);
+    };
+    let decision = cx.authority.authorize(
+        crate::governance::Permission::Search,
+        &crate::governance::ResourceContext::of_element(&element),
+        cx.auth,
+    );
+    if !element.is_active() || !decision.is_permitted() {
+        return Ok(None);
+    }
+    let mut view = cx.view_of(id).as_ref().clone();
+    crate::governance::redact::apply(&mut view, &decision.constraints, cx.read_origin);
+    let max = decision.constraints.max_results.map(|max| max as usize);
+    Ok(Some((std::sync::Arc::new(view), max)))
 }
 
 // All hits in a search share a kind. Preserve the protocol's lexical ID tie
@@ -600,20 +595,10 @@ fn rank_indexed(
         let mut hits = Vec::with_capacity(want.min(ranked.len()));
         for (score, id) in ranked.into_iter().take(want) {
             cx.charge(1)?;
-            let Some(element) = cx.load(id).await? else {
+            let Some((view, _)) = searchable(cx, id).await? else {
                 return Ok(None);
             };
-            let decision = cx.authority.authorize(
-                crate::governance::Permission::Search,
-                &crate::governance::ResourceContext::of_element(&element),
-                cx.auth,
-            );
-            if !element.is_active() || !decision.is_permitted() {
-                return Ok(None);
-            }
-            let mut rendered = cx.view_of(id).as_ref().clone();
-            crate::governance::redact::apply(&mut rendered, &decision.constraints, cx.read_origin);
-            hits.push((score, id, std::sync::Arc::new(rendered)));
+            hits.push((score, id, view));
         }
         Ok(Some(hits))
     })

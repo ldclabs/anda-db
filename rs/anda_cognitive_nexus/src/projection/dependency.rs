@@ -231,9 +231,9 @@ impl Context<'_> {
             result.absorb(Validity::issue(1, "dependency context mismatch"));
         }
         path.push(id);
-        for group in contract["groups"].as_array().into_iter().flatten() {
+        for (group, pins) in crate::schema::contracts::pin_groups(&contract) {
             let mut members = Vec::new();
-            for pin in group["pins"].as_array().into_iter().flatten() {
+            for pin in pins {
                 let source = pin["id"]
                     .as_str()
                     .and_then(|id| id.parse::<ElementId>().ok());
@@ -253,16 +253,7 @@ impl Context<'_> {
                     members.push(Validity::issue(2, "dependency source unavailable"));
                     continue;
                 }
-                let pinned_planes = pin["planes"].as_object().filter(|v| !v.is_empty());
-                let changed = if let Some(planes) = pinned_planes {
-                    let current = serde_json::to_value(row.plane_versions()).unwrap();
-                    planes.iter().any(|(name, value)| {
-                        crate::schema::contracts::pinned_plane(&current, name) != value.as_u64()
-                    })
-                } else {
-                    pin["version"].as_u64() != Some(row.version())
-                };
-                if changed {
+                if !crate::schema::contracts::pin_holds(pin, &row) {
                     members.push(Validity::issue(1, "dependency source version changed"));
                 } else {
                     members.push(Box::pin(self.check_dependencies(&row, policy, at, path)).await?);

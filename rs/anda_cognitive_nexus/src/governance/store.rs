@@ -76,11 +76,6 @@ pub fn approval_id(row_id: u64) -> String {
     format!("kip:approval:{row_id}")
 }
 
-/// The id a Governance audit entry answers to.
-pub fn audit_id(row_id: u64) -> String {
-    format!("kip:audit:{row_id}")
-}
-
 /// Reads the row number back out of a minted Governance id.
 pub fn row_id_of(id: &str) -> Option<u64> {
     id.rsplit_once(':')?.1.parse().ok()

@@ -377,26 +377,16 @@ impl Session {
                 }
             }
             let contract = facet(&decision, "DependencyBasis")?;
-            for group in contract["groups"].as_array().into_iter().flatten() {
+            for (group, pins) in crate::schema::contracts::pin_groups(contract) {
                 if group["role"] == "context" {
                     continue;
                 }
                 let mut members = vec![];
-                for pin in group["pins"].as_array().into_iter().flatten() {
+                for pin in pins {
                     let source = store
                         .get_element(pin["id"].as_str().unwrap_or("").parse()?)
                         .await?;
-                    let version_ok =
-                        if let Some(planes) = pin["planes"].as_object().filter(|p| !p.is_empty()) {
-                            planes.iter().all(|(key, expected)| {
-                                crate::schema::contracts::pinned_plane(
-                                    &serde_json::to_value(source.plane_versions()).unwrap(),
-                                    key,
-                                ) == expected.as_u64()
-                            })
-                        } else {
-                            pin["version"].as_u64() == Some(source.version())
-                        };
+                    let version_ok = crate::schema::contracts::pin_holds(pin, &source);
                     let at = cx.at.clone();
                     members.push(
                         version_ok

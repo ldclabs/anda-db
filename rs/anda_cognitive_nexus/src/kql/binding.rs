@@ -20,6 +20,8 @@
 use anda_kip::{ElementKind, Json, KipError};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use std::borrow::Cow;
+
 use crate::id::ElementId;
 
 /// Boxed payload for [`Binding::Virtual`] so every solution cell stays compact.
@@ -218,6 +220,116 @@ impl Binding {
     }
 }
 
+/// The right side of a join, indexed by the variables it shares with the left.
+struct Probe<'a> {
+    other: &'a Solutions,
+    /// Shared variables, as (left column, right column).
+    shared: Vec<(usize, usize)>,
+    /// The right columns the left side does not have.
+    carried: Vec<usize>,
+    /// The columns of a joined row.
+    vars: Vec<String>,
+    /// Right rows by the identity of every shared variable, in row order.
+    index: FxHashMap<Vec<String>, Vec<usize>>,
+    /// Right rows that leave a shared variable unbound, as `OPTIONAL` does: it
+    /// agrees with any value.
+    wildcard: Vec<usize>,
+    key: Vec<String>,
+}
+
+impl<'a> Probe<'a> {
+    fn new(left: &Solutions, other: &'a Solutions) -> Self {
+        let shared: Vec<(usize, usize)> = left
+            .vars
+            .iter()
+            .enumerate()
+            .filter_map(|(l, name)| other.index_of(name).map(|r| (l, r)))
+            .collect();
+        let carried: Vec<usize> = (0..other.vars.len())
+            .filter(|r| !shared.iter().any(|(_, right)| right == r))
+            .collect();
+        let mut vars = left.vars.clone();
+        vars.extend(carried.iter().map(|r| other.vars[*r].clone()));
+        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
+        let mut wildcard = Vec::new();
+        let indexed = if left.is_empty() {
+            &[][..]
+        } else {
+            &other.rows
+        };
+        for (i, row) in indexed.iter().enumerate() {
+            if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
+                wildcard.push(i);
+            } else {
+                index
+                    .entry(shared.iter().map(|(_, r)| row[*r].identity_key()).collect())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        Self {
+            other,
+            shared,
+            carried,
+            vars,
+            index,
+            wildcard,
+            key: Vec::new(),
+        }
+    }
+
+    /// Appends `left` joined with every right row it agrees with, in row order.
+    fn extend(
+        &mut self,
+        left: &[Binding],
+        rows: &mut Vec<Vec<Binding>>,
+        budget: &mut usize,
+    ) -> Result<(), KipError> {
+        let unbound = self
+            .shared
+            .iter()
+            .any(|(l, _)| matches!(left[*l], Binding::Null));
+        let candidates: Cow<'_, [usize]> = if unbound {
+            Cow::Owned((0..self.other.rows.len()).collect())
+        } else {
+            self.key.clear();
+            self.key
+                .extend(self.shared.iter().map(|(l, _)| left[*l].identity_key()));
+            let exact = self.index.get(&self.key).map_or(&[][..], Vec::as_slice);
+            if self.wildcard.is_empty() {
+                Cow::Borrowed(exact)
+            } else {
+                let mut all = [exact, &self.wildcard].concat();
+                all.sort_unstable();
+                Cow::Owned(all)
+            }
+        };
+        spend(budget, candidates.len())?;
+        for &i in candidates.iter() {
+            let right = &self.other.rows[i];
+            if !self
+                .shared
+                .iter()
+                .all(|(l, r)| compatible(&left[*l], &right[*r]))
+            {
+                continue;
+            }
+            let mut row = Vec::with_capacity(self.vars.len());
+            row.extend(left.iter().cloned());
+            if unbound {
+                for (l, r) in &self.shared {
+                    if matches!(row[*l], Binding::Null) {
+                        row[*l] = right[*r].clone();
+                    }
+                }
+            }
+            row.extend(self.carried.iter().map(|r| right[*r].clone()));
+            rows.push(row);
+        }
+        Ok(())
+    }
+}
+
 /// A set of solutions over a shared set of variables.
 #[derive(Clone, Debug, Default)]
 pub struct Solutions {
@@ -334,15 +446,8 @@ impl Solutions {
     /// Natural join: rows agree on every shared variable.
     ///
     /// With no shared variable this is a cross product, which is the correct
-    /// reading of two independent patterns in one `WHERE` block — and also why
-    /// the caller caps result size rather than trusting the query to be small.
-    pub fn join(self, other: Solutions) -> Solutions {
-        let mut budget = usize::MAX;
-        self.join_bounded(other, &mut budget)
-            .expect("unbounded join")
-    }
-
-    /// The query engine supplies one shared work budget for every nested join.
+    /// reading of two independent patterns in one `WHERE` block. `budget` is the
+    /// query's one work budget, shared by every nested join.
     pub(crate) fn join_bounded(
         self,
         other: Solutions,
@@ -356,110 +461,26 @@ impl Solutions {
             spend(budget, self.rows.len())?;
             return Ok(self);
         }
-        let shared: Vec<(usize, usize)> = self
-            .vars
-            .iter()
-            .enumerate()
-            .filter_map(|(l, name)| other.index_of(name).map(|r| (l, r)))
-            .collect();
-        let carried: Vec<usize> = (0..other.vars.len())
-            .filter(|r| !shared.iter().any(|(_, right)| right == r))
-            .collect();
-        let mut vars = self.vars.clone();
-        vars.extend(carried.iter().map(|r| other.vars[*r].clone()));
-        if self.is_empty() || other.is_empty() {
-            return Ok(Solutions { vars, rows: vec![] });
-        }
-        if shared.is_empty()
-            && self
-                .rows
-                .len()
-                .checked_mul(other.rows.len())
-                .is_none_or(|n| n > *budget)
-        {
-            return Err(exhausted());
-        }
-        // Fully bound keys use a hash join. OPTIONAL's missing values remain
-        // wildcards and are checked separately, preserving their compatibility.
-        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
-        let mut wildcard = Vec::new();
-        for (i, row) in other.rows.iter().enumerate() {
-            if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
-                wildcard.push(i);
-            } else {
-                index
-                    .entry(shared.iter().map(|(_, r)| row[*r].identity_key()).collect())
-                    .or_default()
-                    .push(i);
-            }
-        }
+        let mut probe = Probe::new(&self, &other);
         let mut rows = Vec::new();
-        let mut key_buf = Vec::with_capacity(shared.len());
-        for left in &self.rows {
-            if shared
-                .iter()
-                .any(|(l, _)| matches!(left[*l], Binding::Null))
+        if !self.is_empty() && !other.is_empty() {
+            if probe.shared.is_empty()
+                && self
+                    .rows
+                    .len()
+                    .checked_mul(other.rows.len())
+                    .is_none_or(|n| n > *budget)
             {
-                spend(budget, other.rows.len())?;
-                for right in &other.rows {
-                    if !shared
-                        .iter()
-                        .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                    {
-                        continue;
-                    }
-                    let mut row = Vec::with_capacity(vars.len());
-                    row.extend(left.iter().cloned());
-                    for (l, r) in &shared {
-                        if matches!(row[*l], Binding::Null) {
-                            row[*l] = right[*r].clone();
-                        }
-                    }
-                    row.extend(carried.iter().map(|r| right[*r].clone()));
-                    rows.push(row);
-                }
-            } else {
-                key_buf.clear();
-                key_buf.extend(shared.iter().map(|(l, _)| left[*l].identity_key()));
-                let exact = index.get(&key_buf).map(Vec::as_slice).unwrap_or(&[]);
-                if wildcard.is_empty() {
-                    spend(budget, exact.len())?;
-                    for &i in exact {
-                        let right = &other.rows[i];
-                        if !shared
-                            .iter()
-                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                        {
-                            continue;
-                        }
-                        let mut row = Vec::with_capacity(vars.len());
-                        row.extend(left.iter().cloned());
-                        row.extend(carried.iter().map(|r| right[*r].clone()));
-                        rows.push(row);
-                    }
-                } else {
-                    let mut candidates = Vec::with_capacity(exact.len() + wildcard.len());
-                    candidates.extend_from_slice(exact);
-                    candidates.extend_from_slice(&wildcard);
-                    candidates.sort_unstable();
-                    spend(budget, candidates.len())?;
-                    for i in candidates {
-                        let right = &other.rows[i];
-                        if !shared
-                            .iter()
-                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                        {
-                            continue;
-                        }
-                        let mut row = Vec::with_capacity(vars.len());
-                        row.extend(left.iter().cloned());
-                        row.extend(carried.iter().map(|r| right[*r].clone()));
-                        rows.push(row);
-                    }
-                }
+                return Err(exhausted());
+            }
+            for left in &self.rows {
+                probe.extend(left, &mut rows, budget)?;
             }
         }
-        Ok(Solutions { vars, rows })
+        Ok(Solutions {
+            vars: probe.vars,
+            rows,
+        })
     }
 
     /// Left join: every left row survives, padded when nothing matched.
@@ -467,217 +488,28 @@ impl Solutions {
     /// This is `OPTIONAL` (§46). Dropping the unmatched rows instead would
     /// turn "we have no birth date for Bob" into "Bob does not exist", which
     /// is the open-world mistake in miniature.
-    pub fn left_join(self, other: Solutions) -> Solutions {
-        let mut budget = usize::MAX;
-        self.left_join_bounded(other, &mut budget)
-            .expect("unbounded left join")
-    }
-
     pub(crate) fn left_join_bounded(
         self,
         other: Solutions,
         budget: &mut usize,
     ) -> Result<Solutions, KipError> {
-        let shared: Vec<(usize, usize)> = self
-            .vars
-            .iter()
-            .enumerate()
-            .filter_map(|(l, name)| other.index_of(name).map(|r| (l, r)))
-            .collect();
-        let carried: Vec<usize> = (0..other.vars.len())
-            .filter(|r| !shared.iter().any(|(_, right)| right == r))
-            .collect();
-        let mut vars = self.vars.clone();
-        vars.extend(carried.iter().map(|r| other.vars[*r].clone()));
-        if self.is_empty() {
-            return Ok(Solutions { vars, rows: vec![] });
-        }
-        if other.is_empty() {
-            spend(budget, self.rows.len())?;
-            let rows = self
-                .rows
-                .into_iter()
-                .map(|mut left| {
-                    left.resize(vars.len(), Binding::Null);
-                    left
-                })
-                .collect();
-            return Ok(Solutions { vars, rows });
-        }
-        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
-        let mut wildcard = Vec::new();
-        for (i, row) in other.rows.iter().enumerate() {
-            if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
-                wildcard.push(i);
-            } else {
-                index
-                    .entry(shared.iter().map(|(_, r)| row[*r].identity_key()).collect())
-                    .or_default()
-                    .push(i);
-            }
-        }
+        let mut probe = Probe::new(&self, &other);
         let mut rows = Vec::with_capacity(self.rows.len());
-        let mut key_buf = Vec::with_capacity(shared.len());
-        let unit_other = other.vars.is_empty() && other.rows.len() == 1;
-        for left in &self.rows {
+        for mut left in self.rows {
             let before = rows.len();
-            if self.vars.is_empty() {
-                spend(budget, other.rows.len())?;
-                for right in &other.rows {
-                    rows.push(carried.iter().map(|r| right[*r].clone()).collect());
-                }
-            } else if unit_other {
-                spend(budget, 1)?;
-                rows.push(left.clone());
-            } else if shared
-                .iter()
-                .any(|(l, _)| matches!(left[*l], Binding::Null))
-            {
-                spend(budget, other.rows.len())?;
-                for right in &other.rows {
-                    if !shared
-                        .iter()
-                        .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                    {
-                        continue;
-                    }
-                    let mut row = Vec::with_capacity(vars.len());
-                    row.extend(left.iter().cloned());
-                    for (l, r) in &shared {
-                        if matches!(row[*l], Binding::Null) {
-                            row[*l] = right[*r].clone();
-                        }
-                    }
-                    row.extend(carried.iter().map(|r| right[*r].clone()));
-                    rows.push(row);
-                }
-            } else {
-                key_buf.clear();
-                key_buf.extend(shared.iter().map(|(l, _)| left[*l].identity_key()));
-                let exact = index.get(&key_buf).map(Vec::as_slice).unwrap_or(&[]);
-                if wildcard.is_empty() {
-                    spend(budget, exact.len())?;
-                    for &i in exact {
-                        let right = &other.rows[i];
-                        if !shared
-                            .iter()
-                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                        {
-                            continue;
-                        }
-                        let mut row = Vec::with_capacity(vars.len());
-                        row.extend(left.iter().cloned());
-                        row.extend(carried.iter().map(|r| right[*r].clone()));
-                        rows.push(row);
-                    }
-                } else {
-                    let mut candidates = Vec::with_capacity(exact.len() + wildcard.len());
-                    candidates.extend_from_slice(exact);
-                    candidates.extend_from_slice(&wildcard);
-                    candidates.sort_unstable();
-                    spend(budget, candidates.len())?;
-                    for i in candidates {
-                        let right = &other.rows[i];
-                        if !shared
-                            .iter()
-                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                        {
-                            continue;
-                        }
-                        let mut row = Vec::with_capacity(vars.len());
-                        row.extend(left.iter().cloned());
-                        row.extend(carried.iter().map(|r| right[*r].clone()));
-                        rows.push(row);
-                    }
-                }
+            if !other.is_empty() {
+                probe.extend(&left, &mut rows, budget)?;
             }
-            let added = rows.len() - before;
-            if added == 0 {
-                spend(budget, 1)?;
-                let mut padded = Vec::with_capacity(vars.len());
-                padded.extend(left.iter().cloned());
-                padded.resize(vars.len(), Binding::Null);
-                rows.push(padded);
-            } else {
-                spend(budget, added)?;
+            if rows.len() == before {
+                left.resize(probe.vars.len(), Binding::Null);
+                rows.push(left);
             }
+            spend(budget, rows.len() - before)?;
         }
-        Ok(Solutions { vars, rows })
-    }
-
-    /// Anti-join: keep the left rows that the right side cannot extend.
-    ///
-    /// This is `NOT { ... }`. It asks about the *recorded* graph, never about
-    /// the world: "no Assertion says so" is not "it is false" (§24).
-    pub fn anti_join(self, other: Solutions) -> Solutions {
-        if self.is_empty() || other.is_empty() {
-            return self;
-        }
-        let shared: Vec<(usize, usize)> = self
-            .vars
-            .iter()
-            .enumerate()
-            .filter_map(|(l, name)| other.index_of(name).map(|r| (l, r)))
-            .collect();
-        if shared.is_empty() {
-            return Solutions {
-                vars: self.vars,
-                rows: vec![],
-            };
-        }
-        let mut index: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
-        let mut wildcard = Vec::new();
-        for (i, row) in other.rows.iter().enumerate() {
-            if shared.iter().any(|(_, r)| matches!(row[*r], Binding::Null)) {
-                wildcard.push(i);
-            } else {
-                index
-                    .entry(shared.iter().map(|(_, r)| row[*r].identity_key()).collect())
-                    .or_default()
-                    .push(i);
-            }
-        }
-        let mut key_buf = Vec::with_capacity(shared.len());
-        let rows = self
-            .rows
-            .into_iter()
-            .filter(|left| {
-                if shared
-                    .iter()
-                    .any(|(l, _)| matches!(left[*l], Binding::Null))
-                {
-                    !other.rows.iter().any(|right| {
-                        shared
-                            .iter()
-                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                    })
-                } else {
-                    key_buf.clear();
-                    key_buf.extend(shared.iter().map(|(l, _)| left[*l].identity_key()));
-                    let matched_exact = index.get(&key_buf).is_some_and(|ids| {
-                        ids.iter().any(|&i| {
-                            let right = &other.rows[i];
-                            shared
-                                .iter()
-                                .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                        })
-                    });
-                    if matched_exact {
-                        return false;
-                    }
-                    !wildcard.iter().any(|&i| {
-                        let right = &other.rows[i];
-                        shared
-                            .iter()
-                            .all(|(l, r)| compatible(&left[*l], &right[*r]))
-                    })
-                }
-            })
-            .collect();
-        Solutions {
-            vars: self.vars,
+        Ok(Solutions {
+            vars: probe.vars,
             rows,
-        }
+        })
     }
 
     /// Deduplicate complete bindings before projection or aggregation (§42.5).
@@ -762,6 +594,16 @@ fn union_vars(left: &[String], right: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    impl Solutions {
+        fn join(self, other: Solutions) -> Solutions {
+            self.join_bounded(other, &mut { usize::MAX }).unwrap()
+        }
+
+        fn left_join(self, other: Solutions) -> Solutions {
+            self.left_join_bounded(other, &mut { usize::MAX }).unwrap()
+        }
+    }
+
     fn concept(seq: u64) -> Binding {
         Binding::Element(ElementId::new(ElementKind::Concept, seq))
     }
@@ -823,14 +665,6 @@ mod tests {
         assert_eq!(result.rows.len(), 2);
         let padded = result.rows.iter().find(|row| row[0] == concept(2)).unwrap();
         assert_eq!(padded[1], Binding::Null);
-    }
-
-    #[test]
-    fn an_anti_join_keeps_what_the_pattern_could_not_extend() {
-        let people = table(&["p"], vec![vec![concept(1)], vec![concept(2)]]);
-        let has_date = table(&["p"], vec![vec![concept(1)]]);
-        let result = people.anti_join(has_date);
-        assert_eq!(result.rows, vec![vec![concept(2)]]);
     }
 
     #[test]

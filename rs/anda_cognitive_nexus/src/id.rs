@@ -145,13 +145,7 @@ mod tests {
 
     #[test]
     fn an_id_round_trips_through_its_wire_form() {
-        for kind in [
-            ElementKind::Concept,
-            ElementKind::Proposition,
-            ElementKind::Assertion,
-            ElementKind::Evidence,
-            ElementKind::Activity,
-        ] {
+        for &kind in ElementKind::ALL {
             let id = ElementId::new(kind, 42);
             let text = id.to_string();
             assert_eq!(text.parse::<ElementId>().unwrap(), id, "for {text}");

@@ -1421,13 +1421,7 @@ impl Store {
         now: &str,
     ) -> Result<Vec<ElementId>, KipError> {
         let mut out = Vec::new();
-        for kind in [
-            ElementKind::Concept,
-            ElementKind::Proposition,
-            ElementKind::Assertion,
-            ElementKind::Evidence,
-            ElementKind::Activity,
-        ] {
+        for &kind in ElementKind::ALL {
             let ids = self
                 .elements(kind)
                 .query_all_ids(anda_db::query::Filter::And(vec![

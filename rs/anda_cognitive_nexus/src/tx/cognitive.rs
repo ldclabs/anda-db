@@ -11,22 +11,20 @@ pub(crate) fn facet<'a>(element: &'a Element, local: &str) -> Option<&'a Json> {
 }
 
 fn premises(contract: &Json) -> Json {
-    let mut groups: Vec<Json> =
-        contract["groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|group| {
-                let mut pins: Vec<Json> = group["pins"].as_array().into_iter().flatten().map(|pin| {
-            serde_json::json!({
-                "id": pin["id"],
-                "planes": pin["planes"].as_object().map(|p| p.keys().collect::<Vec<_>>()),
-            })
-        }).collect();
-                pins.sort_by_key(anda_kip::canonical_json);
-                serde_json::json!({"role":group["role"], "pins":pins})
-            })
-            .collect();
+    let mut groups: Vec<Json> = crate::schema::contracts::pin_groups(contract)
+        .map(|(group, pins)| {
+            let mut pins: Vec<Json> = pins
+                .map(|pin| {
+                    serde_json::json!({
+                        "id": pin["id"],
+                        "planes": pin["planes"].as_object().map(|p| p.keys().collect::<Vec<_>>()),
+                    })
+                })
+                .collect();
+            pins.sort_by_key(anda_kip::canonical_json);
+            serde_json::json!({"role":group["role"], "pins":pins})
+        })
+        .collect();
     groups.sort_by_key(anda_kip::canonical_json);
     Json::Array(groups)
 }
@@ -211,12 +209,7 @@ impl Transaction {
                 return Ok(());
             };
             // Pins and topology describe the same read set, in both directions.
-            for pin in contract["groups"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|g| g["pins"].as_array().into_iter().flatten())
-            {
+            for pin in crate::schema::contracts::pin_groups(contract).flat_map(|(_, pins)| pins) {
                 let id = pin["id"].as_str().unwrap_or("");
                 if !activity
                     .inputs

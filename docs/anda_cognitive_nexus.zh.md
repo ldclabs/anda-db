@@ -10,7 +10,7 @@ KQL/HISTORY 分页保留首个快照；cursor 按 Principal 记录在当前 Stor
 
 事务最终身份校验同时作用于 dry-run 与真实提交；被拒绝或仅预览的语句不写入任何内容。Capsule 新记录经过类型、属性、Facet 与端点检查；ValidationOnly 包仍可用于验证导入数据，不授予本地创建权限。新输出索引首次打开时补齐旧 Activity 的派生键，不改变认知内容、版本或持久化格式。
 
-查询另有 100,000 次中间结果/候选配对工作预算；LIMIT 不豁免 JOIN 预算。历史读取在小版本范围扫描和逐元素版本定位之间选择，并在同一查询内按 kind 复用结果。性能测量见[审查基准](benchmarks/anda_nexus_2026-09-23/README.md)。
+查询另有 100,000 次中间结果/候选配对工作预算；只有当查询块从一个元素模式开始、后续子句都由它绑定的变量推出、且没有 ORDER BY 与聚合时，LIMIT 才能让查询提前结束；其他 LIMIT 不豁免该预算。历史读取在小版本范围扫描和逐元素版本定位之间选择，并在同一查询内按 kind 复用结果。性能测量见[审查基准](benchmarks/anda_nexus_2026-09-23/README.md)。
 
 百万级优化新增了精确 lineage 和绑定下推、受限的索引分页/覆盖 COUNT、NOT 存在性执行、STRUCTURAL 反向索引及历史版本定位。首次打开旧库会升级可选索引列并回填索引，不改变认知内容。SEARCH 的 top-k 使用一致的同分排序，语料缓存按数据、Schema 与授权状态失效，返回视图仍重新加载和脱敏。具体适用条件与测量见[百万级优化报告](query-performance-million.zh.md)。
 
@@ -189,7 +189,7 @@ activate_schema   指定工件版本在当前 Space 中正式生效
 
 `REGEX` 采用 Rust `regex` crate 的语法：支持 Unicode 的正则表达式，不支持反向引用与环视断言。编译后表达式受到 crate 默认的 10 MiB 编译体积上限及 250 层嵌套深度限制；每个进程最多缓存 256 个不同模式。非法或超出尺寸限制的表达式报错 `InvalidSyntax`。
 
-原生图路径支持精确跳数、有界跳数及无界跳数。零跳路径允许两端为同一可见 Element 而无需实际边支撑。当跳数需要时路径可重复访问顶点；端点解会自动去重。多跳与零跳路径不得绑定 Proposition 变量。每个候选集的加载和路径扩展前沿都计入共享的 100,000 候选上限（`MAX_CANDIDATES`）。超出预算显式报错 `ResourceExhausted`；`LIMIT` 在求值完成后应用，不会中途截断图遍历。未绑定的零跳查询会枚举可见实体并消耗该预算。
+原生图路径支持精确跳数、有界跳数及无界跳数。零跳路径允许两端为同一可见 Element 而无需实际边支撑。当跳数需要时路径可重复访问顶点；端点解会自动去重。多跳与零跳路径不得绑定 Proposition 变量。每个候选集的加载和路径扩展前沿都计入共享的 100,000 候选上限（`MAX_CANDIDATES`）。超出预算显式报错 `ResourceExhausted`；`LIMIT` 不会中途截断图遍历。未绑定的零跳查询会枚举可见实体并消耗该预算。
 
 **`Context::load` 是读取路径上的权限控制总闸门。** 每个模式匹配、过滤器、字段投影、聚合计算、检索命中和胶囊根节点均必须经过它来加载实体。因此调用方无权读取的元素在整个查询生命周期中均处于解空间之外 —— 参见第 10 节。
 
@@ -301,7 +301,7 @@ Receipt             事实 (Fact)      —— 实际持久化提交了什么
 
 ### 控制平面设计
 
-在同一数据库中、在相同 flush 保护下，额外维护 8 个独立于认知集合的治理集合，**且任何 KML 子句均无法触达**：`gov_principals`、`gov_principal_groups`、`gov_actor_bindings`、`gov_grants`、`gov_delegations`、`gov_policies`、`gov_approvals`、`gov_audit`。
+在同一数据库中、由同一份提交计划写入，额外维护 8 个独立于认知集合的治理集合，**且任何 KML 子句均无法触达**：`gov_principals`、`gov_principal_groups`、`gov_actor_bindings`、`gov_grants`、`gov_delegations`、`gov_policies`、`gov_approvals`、`gov_audit`。
 
 授权（Grant）与委托（Delegation）采用独立的数据行类型，因为其鉴权求值逻辑完全不同。Grant 具备独立效力；Delegation 的有效性完全依附于其委托者*在当前这一刻*所拥有的权限，一旦撤销父级权限，子级 Delegation 立即失效，即便子记录的状态依然标记为 `active`。
 

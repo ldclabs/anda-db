@@ -347,7 +347,7 @@ can revisit a vertex when its hop count requires it; endpoint solutions are
 deduplicated. Multi-hop and zero-hop paths cannot bind a Proposition variable.
 Every candidate load and expanded path frontier is charged against the shared
 100,000-candidate budget (`MAX_CANDIDATES`). Exhaustion fails explicitly with
-`ResourceExhausted`; `LIMIT` applies after solving and does not truncate a walk.
+`ResourceExhausted`; `LIMIT` does not truncate a walk.
 Unbound zero-hop queries enumerate visible Elements and consume that budget.
 
 **`Context::load` is the read path's authorization choke point.** Every pattern,
@@ -582,8 +582,8 @@ construction.
 
 ### The plane
 
-Eight collections beside the cognitive ones, in the same database and behind the
-same flush, and **reachable from no KML clause**: `gov_principals`,
+Eight collections beside the cognitive ones, in the same database and written by
+the same commit plan, and **reachable from no KML clause**: `gov_principals`,
 `gov_principal_groups`, `gov_actor_bindings`, `gov_grants`, `gov_delegations`,
 `gov_policies`, `gov_approvals`, `gov_audit`.
 

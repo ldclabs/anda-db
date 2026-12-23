@@ -696,13 +696,7 @@ async fn counts(cx: &mut Context<'_>) -> Result<Json, KipError> {
         }));
     }
     let mut counts = serde_json::Map::new();
-    for kind in [
-        anda_kip::ElementKind::Concept,
-        anda_kip::ElementKind::Proposition,
-        anda_kip::ElementKind::Assertion,
-        anda_kip::ElementKind::Evidence,
-        anda_kip::ElementKind::Activity,
-    ] {
+    for &kind in anda_kip::ElementKind::ALL {
         let ids = cx
             .store
             .elements(kind)

@@ -218,15 +218,7 @@ fn timestamp_type_error(error: &jsonschema::ValidationError<'_>, schema: &Json) 
 
 /// Runtime attachment and immutable record checks run on the final transaction
 /// view, so UPDATE, UNSET and Activity class changes cannot bypass creation rules.
-pub fn validate_record(
-    env: &super::SchemaEnvironment,
-    view: &Json,
-    before: Option<&Json>,
-) -> Result<(), KipError> {
-    validate_record_with_intent(env, view, before, super::Intent::Write)
-}
-
-pub(crate) fn validate_record_with_intent(
+pub(crate) fn validate_record(
     env: &super::SchemaEnvironment,
     view: &Json,
     before: Option<&Json>,
@@ -331,6 +323,32 @@ pub fn is_derived(element: &crate::store::Element) -> bool {
                     .any(|key| key.ends_with("/derived_from"))
         }
         _ => false,
+    }
+}
+
+/// The groups of a DependencyBasis, each with the sources it pins.
+pub(crate) fn pin_groups(
+    contract: &Json,
+) -> impl Iterator<Item = (&Json, impl Iterator<Item = &Json>)> {
+    fn items(value: &Json) -> std::slice::Iter<'_, Json> {
+        value.as_array().map_or(&[][..], Vec::as_slice).iter()
+    }
+    items(&contract["groups"]).map(|group| (group, items(&group["pins"])))
+}
+
+/// Whether `element` still has the version, or the plane versions, a pin names.
+pub(crate) fn pin_holds(pin: &Json, element: &crate::Element) -> bool {
+    match pin["planes"]
+        .as_object()
+        .filter(|planes| !planes.is_empty())
+    {
+        Some(planes) => {
+            let current = serde_json::to_value(element.plane_versions()).unwrap();
+            planes
+                .iter()
+                .all(|(name, version)| pinned_plane(&current, name) == version.as_u64())
+        }
+        None => pin["version"].as_u64() == Some(element.version()),
     }
 }
 

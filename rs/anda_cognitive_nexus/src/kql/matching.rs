@@ -448,18 +448,6 @@ impl Context<'_> {
     /// Match every supplied field against the same authorized element view.
     /// Index predicates narrow candidates; the complete matcher is still
     /// checked when an explicit id bypasses those indexes.
-    pub fn match_element(
-        &mut self,
-        kind: ElementKind,
-        variable: &str,
-        matcher: &ObjectMatcher,
-    ) -> impl Future<Output = Result<Solutions, KipError>> + Send {
-        Box::pin(async move {
-            self.match_element_bound(kind, variable, matcher, &Solutions::unit())
-                .await
-        })
-    }
-
     pub(crate) fn match_element_bound(
         &mut self,
         kind: ElementKind,
@@ -1528,13 +1516,7 @@ impl Context<'_> {
                 _ => {
                     if zero_hop {
                         let mut elements = Vec::new();
-                        for kind in [
-                            ElementKind::Concept,
-                            ElementKind::Proposition,
-                            ElementKind::Assertion,
-                            ElementKind::Evidence,
-                            ElementKind::Activity,
-                        ] {
+                        for &kind in ElementKind::ALL {
                             elements.extend(
                                 self.active_of(kind).await?.into_iter().map(Endpoint::Local),
                             );

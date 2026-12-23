@@ -257,15 +257,6 @@ impl Permission {
             Self::Import | Self::Export | Self::Purge | Self::LegalHold
         )
     }
-
-    /// Whether cognitive content may ever be the basis for allowing this.
-    ///
-    /// Never, for anything. The method exists so the rule has a name and one
-    /// place to be read from (§48, §24 of the invariants): cognitive content
-    /// may *restrict* authority and must never expand it.
-    pub fn grantable_by_cognitive_content(self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

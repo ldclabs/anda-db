@@ -310,42 +310,50 @@ impl EffectiveAuthority {
         space_id: &str,
         auth: &AuthContext,
     ) -> impl Future<Output = Result<Self, KipError>> + Send {
-        Self::resolve_at_depth(
+        Self::resolve_as(
             store,
             space_id,
             &auth.principal_id,
             &auth.delegation_chain,
+            None,
             0,
         )
     }
 
-    fn resolve_at_depth(
+    /// Resolves the present control plane, or the one that stood `at` an instant.
+    fn resolve_as(
         store: &Store,
         space_id: &str,
         principal_id: &str,
         delegation_chain: &[String],
+        at: Option<&str>,
         depth: usize,
     ) -> impl Future<Output = Result<Self, KipError>> + Send {
         Box::pin(async move {
             let governance = &store.governance;
-            let space = store.get_space(space_id).await?;
-            let principal = governance
-                .find_principal(principal_id)
-                .await?
-                .ok_or_else(|| {
-                    KipError::unauthenticated(format!(
-                        "no Principal {principal_id:?} is registered in this Nexus"
-                    ))
-                })?;
+            let current = store.get_space(space_id).await?;
+            let (space, principal) = match at {
+                None => (current, governance.find_principal(principal_id).await?),
+                Some(at) => (
+                    governance.space_at(&current, at).await?,
+                    governance.principal_at(principal_id, at).await?,
+                ),
+            };
+            let principal = principal.ok_or_else(|| {
+                KipError::unauthenticated(match at {
+                    None => format!("no Principal {principal_id:?} is registered in this Nexus"),
+                    Some(at) => format!("no Principal {principal_id:?} existed at {at}"),
+                })
+            })?;
 
             // A suspended or revoked Principal keeps its record and loses its
             // authority. Returning an empty candidate set rather than an error
             // means the refusal reads as "not permitted", which is what it is.
             let live = principal.status == status::ACTIVE;
-            let groups = if live {
-                governance.groups_of(principal_id).await?
-            } else {
-                Vec::new()
+            let groups = match at {
+                _ if !live => Vec::new(),
+                None => governance.groups_of(principal_id).await?,
+                Some(at) => governance.groups_of_at(principal_id, at).await?,
             };
             let is_owner = live
                 && (space.owner_principal == principal_id
@@ -354,13 +362,26 @@ impl EffectiveAuthority {
             let mut candidates = Vec::new();
             if live {
                 if delegation_chain.is_empty() {
-                    for grant in governance
-                        .grants_for(space_id, principal_id, &groups)
-                        .await?
-                    {
+                    let (grants, delegations) = match at {
+                        None => (
+                            governance
+                                .grants_for(space_id, principal_id, &groups)
+                                .await?,
+                            governance.delegations_to(space_id, principal_id).await?,
+                        ),
+                        Some(at) => (
+                            governance
+                                .grants_at(space_id, principal_id, &groups, at)
+                                .await?,
+                            governance
+                                .delegations_at(space_id, principal_id, at)
+                                .await?,
+                        ),
+                    };
+                    for grant in grants {
                         candidates.push(candidate_of_grant(&grant)?);
                     }
-                    for delegation in governance.delegations_to(space_id, principal_id).await? {
+                    for delegation in delegations {
                         if let Some(candidate) =
                             resolve_delegation(store, space_id, &delegation, depth).await?
                         {
@@ -378,12 +399,15 @@ impl EffectiveAuthority {
             let policy = if space.default_policy_id.is_empty() {
                 None
             } else {
-                governance.active_policy(&space.default_policy_id).await?
+                match at {
+                    None => governance.active_policy(&space.default_policy_id).await?,
+                    Some(at) => governance.policy_at(&space.default_policy_id, at).await?,
+                }
             };
-            let bindings = if live {
-                governance.bindings_of(principal_id, space_id).await?
-            } else {
-                Vec::new()
+            let bindings = match at {
+                _ if !live => Vec::new(),
+                None => governance.bindings_of(principal_id, space_id).await?,
+                Some(at) => governance.bindings_at(principal_id, space_id, at).await?,
             };
 
             Ok(Self {
@@ -417,73 +441,7 @@ impl EffectiveAuthority {
         auth: &AuthContext,
         at: &str,
     ) -> impl Future<Output = Result<Self, KipError>> + Send {
-        Box::pin(async move {
-            let governance = &store.governance;
-            let current_space = store.get_space(space_id).await?;
-            let space = governance.space_at(&current_space, at).await?;
-            let principal = governance
-                .principal_at(&auth.principal_id, at)
-                .await?
-                .ok_or_else(|| {
-                    KipError::unauthenticated(format!(
-                        "no Principal {:?} existed at {at}",
-                        auth.principal_id
-                    ))
-                })?;
-            let live = principal.status == status::ACTIVE;
-            let groups = if live {
-                governance.groups_of_at(&auth.principal_id, at).await?
-            } else {
-                Vec::new()
-            };
-            let is_owner = live
-                && (space.owner_principal == auth.principal_id
-                    || space.owners.iter().any(|owner| owner == &auth.principal_id));
-
-            let mut candidates = Vec::new();
-            if live {
-                for grant in governance
-                    .grants_at(space_id, &auth.principal_id, &groups, at)
-                    .await?
-                {
-                    candidates.push(candidate_of_grant(&grant)?);
-                }
-                for delegation in governance
-                    .delegations_at(space_id, &auth.principal_id, at)
-                    .await?
-                {
-                    if let Some(candidate) =
-                        resolve_delegation(store, space_id, &delegation, 0).await?
-                    {
-                        candidates.push(candidate);
-                    }
-                }
-            }
-
-            let policy = if space.default_policy_id.is_empty() {
-                None
-            } else {
-                governance.policy_at(&space.default_policy_id, at).await?
-            };
-            let bindings = if live {
-                governance
-                    .bindings_at(&auth.principal_id, space_id, at)
-                    .await?
-            } else {
-                Vec::new()
-            };
-
-            Ok(Self {
-                space,
-                principal,
-                groups,
-                is_owner,
-                statements: statements_of(policy.as_ref()),
-                policy,
-                bindings,
-                candidates,
-            })
-        })
+        Self::resolve_as(store, space_id, &auth.principal_id, &[], Some(at), 0)
     }
 
     /// Decides whether `permission` may be exercised on `resource`.
@@ -750,21 +708,6 @@ impl EffectiveAuthority {
             .map(|binding| binding.binding_class.as_str())
     }
 
-    /// How well a claim attributed to this actor is attributable (§16).
-    pub fn attribution_assurance(&self, actor_key: &str) -> &'static str {
-        match self
-            .bindings
-            .iter()
-            .find(|binding| binding.actor_key == actor_key)
-        {
-            Some(binding) if binding.assurance == assurance::VERIFIED => assurance::VERIFIED,
-            Some(binding) if binding.assurance == assurance::STRONGLY_INFERRED => {
-                assurance::STRONGLY_INFERRED
-            }
-            _ => assurance::UNVERIFIED,
-        }
-    }
-
     /// The Space's default classification.
     pub fn default_classification(&self) -> &str {
         if self.space.default_classification.is_empty() {
@@ -992,11 +935,12 @@ async fn resolve_delegation(
         }));
     }
 
-    let parent = EffectiveAuthority::resolve_at_depth(
+    let parent = EffectiveAuthority::resolve_as(
         store,
         space_id,
         &delegation.delegator_principal,
         &[],
+        None,
         depth + 1,
     )
     .await?;

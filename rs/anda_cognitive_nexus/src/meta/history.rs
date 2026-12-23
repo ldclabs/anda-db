@@ -202,9 +202,40 @@ pub async fn changes(cx: &mut Context<'_>, command: &ChangesCommand) -> Result<A
         None => 100,
     };
 
+    let page = read_changes(cx, after, cx.pinned_seq, limit).await?;
+    Ok(Answer {
+        result: Json::Array(page.changes),
+        // Issued whenever the page consumed anything, not only when the stream
+        // was truncated: a follower that has caught up still needs to know
+        // where it got to, and deriving that from the envelopes is work only it
+        // can get wrong.
+        next_cursor: page.consumed.map(|seq| seq.to_string()),
+        warnings: Vec::new(),
+    })
+}
+
+/// One page of the change stream, as its caller may see it.
+struct ChangePage {
+    /// Envelopes, each carrying `coverage`.
+    changes: Vec<Json>,
+    coverage: Json,
+    /// Everything up to here is covered.
+    through: u64,
+    /// The last sequence this page read, visible or not.
+    consumed: Option<u64>,
+    /// History starts here: a follower behind it has to resynchronize.
+    floor: u64,
+}
+
+async fn read_changes(
+    cx: &mut Context<'_>,
+    after: u64,
+    target: u64,
+    limit: usize,
+) -> Result<ChangePage, KipError> {
     let mut rows = cx
         .store
-        .journal_page(&cx.space, after, cx.pinned_seq, limit.saturating_add(1))
+        .journal_page(&cx.space, after, target, limit.saturating_add(1))
         .await?;
     let floor = cx
         .store
@@ -221,31 +252,33 @@ pub async fn changes(cx: &mut Context<'_>, command: &ChangesCommand) -> Result<A
     // would leave it exactly where it started, and the follower would re-read
     // the same hidden window forever instead of walking past it.
     let consumed = rows.last().map(|row| row.seq);
+    let through = if complete {
+        target
+    } else {
+        consumed.unwrap_or(after)
+    };
     visible_changes(cx, &mut rows).await?;
 
     let policy = cx.ensure_policy().await?.clone();
     let coverage = serde_json::json!({
-        "through_seq": if complete {cx.pinned_seq} else {consumed.unwrap_or(after)},
+        "through_seq": through,
         "complete": complete,
         "authorization_view": cx.projection_basis(&policy,&cx.at,None).authorization_view,
     });
-    let page: Vec<Json> = rows
+    let changes = rows
         .iter()
         .map(|row| {
-            let mut v = entry(row, None);
-            v["coverage"] = coverage.clone();
-            v
+            let mut value = entry(row, None);
+            value["coverage"] = coverage.clone();
+            value
         })
         .collect();
-
-    Ok(Answer {
-        result: Json::Array(page),
-        // Issued whenever the page consumed anything, not only when the stream
-        // was truncated: a follower that has caught up still needs to know
-        // where it got to, and deriving that from the envelopes is work only it
-        // can get wrong.
-        next_cursor: consumed.map(|seq| seq.to_string()),
-        warnings: Vec::new(),
+    Ok(ChangePage {
+        changes,
+        coverage,
+        through,
+        consumed,
+        floor,
     })
 }
 
@@ -452,44 +485,13 @@ pub(crate) async fn change_page_through(
     if limit == 0 || limit > 10000 || after > target || target > cx.pinned_seq {
         return Err(KipError::constraint_violation("invalid change page bounds"));
     }
-    let mut rows = cx
-        .store
-        .journal_page(&cx.space, after, target, limit + 1)
-        .await?;
-    let floor = cx
-        .store
-        .control_at(&cx.space, "internal/governance", u64::MAX)
-        .await?
-        .and_then(|r| r.value["coverage_floor"].as_u64())
-        .unwrap_or(0);
-    let complete = rows.len() <= limit && after >= floor;
-    rows.truncate(limit);
-    let through = if complete {
-        target
-    } else {
-        rows.last().map_or(after, |r| r.seq)
-    };
-    visible_changes(cx, &mut rows).await?;
-    let policy = cx.ensure_policy().await?.clone();
-    let coverage = serde_json::json!({
-        "through_seq": through,
-        "complete": complete,
-        "authorization_view": cx.projection_basis(&policy,&cx.at,None).authorization_view,
-    });
-    let changes: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            let mut value = entry(r, None);
-            value["coverage"] = coverage.clone();
-            value
-        })
-        .collect();
+    let page = read_changes(cx, after, target, limit).await?;
     Ok(serde_json::json!({
-        "changes": changes,
-        "coverage": coverage,
+        "changes": page.changes,
+        "coverage": page.coverage,
         "through_time": cx.at,
-        "next_cursor": through.to_string(),
-        "resync_required": after<floor,
+        "next_cursor": page.through.to_string(),
+        "resync_required": after < page.floor,
     }))
 }
 

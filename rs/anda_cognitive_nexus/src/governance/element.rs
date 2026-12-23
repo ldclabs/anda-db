@@ -666,30 +666,6 @@ where
             planes: None,
             extensions: None,
         };
-        let encoded =
-            serde_json::to_value(&row).map_err(|e| KipError::internal_error(e.to_string()))?;
-        let element = match R::KIND {
-            anda_kip::ElementKind::Concept => Element::Concept(
-                serde_json::from_value(encoded)
-                    .map_err(|e| KipError::internal_error(e.to_string()))?,
-            ),
-            anda_kip::ElementKind::Proposition => Element::Proposition(
-                serde_json::from_value(encoded)
-                    .map_err(|e| KipError::internal_error(e.to_string()))?,
-            ),
-            anda_kip::ElementKind::Assertion => Element::Assertion(
-                serde_json::from_value(encoded)
-                    .map_err(|e| KipError::internal_error(e.to_string()))?,
-            ),
-            anda_kip::ElementKind::Evidence => Element::Evidence(
-                serde_json::from_value(encoded)
-                    .map_err(|e| KipError::internal_error(e.to_string()))?,
-            ),
-            anda_kip::ElementKind::Activity => Element::Activity(
-                serde_json::from_value(encoded)
-                    .map_err(|e| KipError::internal_error(e.to_string()))?,
-            ),
-        };
         audit.at = cx.at.clone();
         store
             .commit_plan(crate::store::control::CommitPlan {
@@ -702,7 +678,7 @@ where
                     changes: vec![crate::tx::entry_json(&entry)],
                     ..Default::default()
                 },
-                writes: vec![(element, op.into())],
+                writes: vec![(row.into_element(), op.into())],
                 controls: vec![],
                 control_replacements: vec![],
                 space: None,
