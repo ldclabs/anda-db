@@ -864,6 +864,27 @@ impl<'a> Context<'a> {
         kind: ElementKind,
         filters: Option<Filter>,
     ) -> Result<Vec<ElementId>, KipError> {
+        self.candidates_in(kind, filters, None).await
+    }
+
+    /// Like [`Self::candidates`], consuming the leading-element batch when one
+    /// is active. Helper lookups (such as `merged_sources`) call `candidates`
+    /// instead so they never steal the leading clause's batch window.
+    pub(super) async fn leading_candidates(
+        &mut self,
+        kind: ElementKind,
+        filters: Option<Filter>,
+    ) -> Result<Vec<ElementId>, KipError> {
+        let batch = self.batch.take();
+        self.candidates_in(kind, filters, batch).await
+    }
+
+    async fn candidates_in(
+        &mut self,
+        kind: ElementKind,
+        filters: Option<Filter>,
+        batch: Option<Batch>,
+    ) -> Result<Vec<ElementId>, KipError> {
         if let Some(seq) = self.as_of {
             let key = (kind.to_string(), seq);
             if let Some(ids) = self.historical_ids.get(&key) {
@@ -891,7 +912,6 @@ impl<'a> Context<'a> {
             return Ok(ids);
         }
         let mut filter = filters.unwrap_or_else(|| eq_field("space", Fv::Text(self.space.clone())));
-        let batch = self.batch.take();
         let mut window = self.budget.saturating_add(1);
         if let Some(batch) = batch {
             window = window.min(batch.window);
@@ -1172,6 +1192,7 @@ impl<'a> Context<'a> {
                 }
                 self.element_hints = hints;
                 solutions = self.apply_clause(solutions, clause).await?;
+                self.batch = None;
             }
             Ok(solutions)
         })

@@ -5581,3 +5581,75 @@ async fn a_reserved_id_is_never_returned_before_its_document_exists() -> Result<
     assert_eq!(collection.settled_below(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_add_with_id_on_the_same_id_keeps_indexes_intact() -> Result<(), DBError> {
+    let (object_store, faults) = fault_store();
+    let gate = FaultGate::new();
+    pause_puts(&faults, "data/1.cbor", FaultKind::PauseBefore(gate.clone()));
+    let db = AndaDB::connect(
+        object_store,
+        DBConfig {
+            name: "test_db".to_string(),
+            storage: StorageConfig {
+                compress_level: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await?;
+    let collection = create_test_collection(&db, async |collection| {
+        collection.create_btree_index_nx(&["name"]).await?;
+        collection.create_bm25_index_nx(&["name"]).await
+    })
+    .await?;
+    let reserved = collection.reserve_id()?;
+    let id = reserved.id();
+    let first = {
+        let collection = collection.clone();
+        tokio::spawn(async move {
+            let doc =
+                Document::try_from(collection.schema(), &create_test_doc(0, "same", 1, vec![]))?;
+            collection.add_with_id(id, doc).await
+        })
+    };
+    gate.wait_entered().await;
+    let second = {
+        let collection = collection.clone();
+        tokio::spawn(async move {
+            let doc =
+                Document::try_from(collection.schema(), &create_test_doc(0, "same", 1, vec![]))?;
+            collection.add_with_id(id, doc).await
+        })
+    };
+    tokio::task::yield_now().await;
+    gate.release();
+    let (r1, r2) = tokio::join!(first, second);
+    let results = [r1.expect("first panicked"), r2.expect("second panicked")];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(DBError::AlreadyExists { .. })))
+            .count(),
+        1
+    );
+    drop(reserved);
+
+    let filter = Filter::Field(("name".into(), RangeQuery::Eq(Fv::Text("same".into()))));
+    assert_eq!(collection.query_all_ids(filter).await?, vec![id]);
+    assert_eq!(
+        collection
+            .search_ids(Query {
+                search: Some(Search {
+                    text: Some("same".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await?,
+        vec![id]
+    );
+    Ok(())
+}

@@ -1366,6 +1366,7 @@ async fn pages(nexus: &CognitiveNexus, query: &str, limit: usize, disturb: bool)
         let found = page.first_result().unwrap().as_array().unwrap().clone();
         assert!(found.len() <= limit);
         rows.extend(found);
+        assert!(rows.len() <= 200, "pagination did not terminate: {query}");
         let Some(token) = page.next_cursor else {
             return rows;
         };
@@ -1456,6 +1457,7 @@ async fn a_limited_query_pages_through_exactly_what_the_whole_query_returns() {
         r#"FIND(?c.name, ?o.name) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", {type: "Option", name: "Option 2"}) ?o CONCEPT {name: "Option 1"} }"#,
         r#"FIND(?c.name, ?o.name) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", ?o) } ORDER BY ?o.name DESC"#,
         r#"FIND(?o.name, COUNT(?c)) WHERE { ?c CONCEPT {type: "Person"} (?c, "prefers", ?o) }"#,
+        r#"FIND(?p.id, ?c.name) WHERE { ?p (?c, "prefers", {id: "C-1"}) }"#,
     ]
     .into_iter()
     .enumerate()
@@ -1470,4 +1472,95 @@ async fn a_limited_query_pages_through_exactly_what_the_whole_query_returns() {
         let continued = pages(&nexus, query, 5, true).await;
         assert_eq!(&continued, whole, "{query} across a write");
     }
+}
+
+#[tokio::test]
+async fn a_limited_query_does_not_leak_its_batch_to_helper_or_later_lookups() {
+    let nexus = nexus("limit_batch_isolation").await;
+    // Create a target Option with 4 Concepts merged into it, each carrying a
+    // Proposition, so `merged_sources` has more rows than a small page window.
+    let target = ok(
+        &nexus,
+        r#"CREATE CONCEPT ?o { TYPE "Option" NAME "Target" }"#,
+    )
+    .await["handles"]["o"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let person = ok(
+        &nexus,
+        r#"CREATE CONCEPT ?c { TYPE "Person" NAME "Alice" }"#,
+    )
+    .await["handles"]["c"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for i in 0..4 {
+        let alias = ok(
+            &nexus,
+            &format!(
+                r#"MUTATE {{
+                    CREATE CONCEPT ?a {{ TYPE "Option" NAME "Alias {i}" }}
+                    CREATE CONCEPT ?u {{ TYPE "Person" NAME "User {i}" }}
+                    ENSURE PROPOSITION ?p (?u, "prefers", ?a)
+                }}"#
+            ),
+        )
+        .await["handles"]["a"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        ok(
+            &nexus,
+            &format!(r#"MERGE CONCEPT "{alias}" INTO "{target}""#),
+        )
+        .await;
+    }
+    let prop_query =
+        format!(r#"FIND(?p.id, ?c.name) WHERE {{ ?p (?c, "prefers", {{id: "{target}"}}) }}"#);
+    let whole = ok(&nexus, &prop_query).await;
+    let whole = whole.as_array().unwrap();
+    assert_eq!(whole.len(), 4);
+    assert_eq!(&pages(&nexus, &prop_query, 2, false).await, whole);
+
+    // Create 9 filler Evidence rows so the target Evidence has seq 10, while
+    // the 5 Assertions citing it have seqs 1..=5 (< 10).
+    for i in 0..9 {
+        ok(
+            &nexus,
+            &format!(r#"CREATE EVIDENCE ?e {{ SET FIELDS {{evidence_class: "observation", payload: "pad {i}"}} }}"#),
+        )
+        .await;
+    }
+    let ev = ok(
+        &nexus,
+        r#"CREATE EVIDENCE ?e { SET FIELDS {evidence_class: "observation", payload: "target"} }"#,
+    )
+    .await["handles"]["e"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for i in 0..5 {
+        ok(
+            &nexus,
+            &format!(
+                r#"MUTATE {{
+                    CREATE CONCEPT ?o {{ TYPE "Option" NAME "Item {i}" }}
+                    ENSURE PROPOSITION ?p ({{id: "{person}"}}, "prefers", ?o)
+                    CREATE ASSERTION ?a {{
+                        SET FIELDS {{proposition: ?p, asserted_by: {{id: "{person}"}}, mode: "stated", stance: "support"}}
+                        SET STRUCTURAL {{ ("evidence", "{ev}") {{role: "support"}} }}
+                    }}
+                }}"#
+            ),
+        )
+        .await;
+    }
+    let id_query = format!(
+        r#"FIND(?a.id, ?e.payload) WHERE {{ ?e EVIDENCE {{id: "{ev}"}} STRUCTURAL (?a, "evidence", ?e) }}"#
+    );
+    let whole = ok(&nexus, &id_query).await;
+    let whole = whole.as_array().unwrap();
+    assert_eq!(whole.len(), 5);
+    assert_eq!(&pages(&nexus, &id_query, 2, false).await, whole);
 }

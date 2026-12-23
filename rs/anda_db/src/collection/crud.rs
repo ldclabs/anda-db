@@ -75,7 +75,20 @@ impl Collection {
 
     async fn add_with_id_impl(&self, id: DocumentId, doc: Document) -> Result<(), DBError> {
         let doc = self.admit_new(doc)?;
-        if id == 0 || self.contains(id) {
+        if id == 0 {
+            return Err(DBError::AlreadyExists {
+                name: self.name.clone(),
+                path: Self::doc_path(id),
+                source: format!("document id {id} is taken or invalid").into(),
+                _id: id,
+            });
+        }
+        // Serialize concurrent adds/mutations on the same id so a losing add
+        // cannot roll back the winning document's index entries, and so
+        // `record_mutation` holds the document lock as required.
+        let _doc_guard = self.doc_lock(id).lock().await;
+        self.ensure_mutable()?;
+        if self.contains(id) {
             return Err(DBError::AlreadyExists {
                 name: self.name.clone(),
                 path: Self::doc_path(id),

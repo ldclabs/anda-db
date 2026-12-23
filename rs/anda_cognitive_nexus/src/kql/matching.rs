@@ -521,7 +521,7 @@ impl Context<'_> {
                 None => match bound {
                     Some(ids) => ids.into_iter().filter(|id| id.kind == kind).collect(),
                     None => {
-                        self.candidates(
+                        self.leading_candidates(
                             kind,
                             Some(Filter::And(filters.into_iter().map(Box::new).collect())),
                         )
@@ -914,7 +914,7 @@ impl Context<'_> {
 
             let historical = self.is_historical();
             let ids = self
-                .candidates(
+                .leading_candidates(
                     ElementKind::Proposition,
                     Some(Filter::And(filters.into_iter().map(Box::new).collect())),
                 )
@@ -1984,7 +1984,13 @@ pub(super) fn solves_by_element(clauses: &[anda_kip::WhereClause]) -> bool {
         return false;
     };
     let leads = match first {
-        W::Concept { .. } | W::Assertion { .. } | W::Evidence { .. } | W::Activity { .. } => true,
+        W::Concept { matcher, .. }
+        | W::Assertion { matcher, .. }
+        | W::Evidence { matcher, .. }
+        | W::Activity { matcher, .. } => !matches!(
+            matcher.get("id"),
+            Some(MatchValue::Literal(_) | MatchValue::Param(_))
+        ),
         W::Proposition {
             variable: Some(_),
             matcher: PropositionMatcher::Tuple(triple),

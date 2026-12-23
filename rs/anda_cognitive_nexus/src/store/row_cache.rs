@@ -99,6 +99,9 @@ impl RowCache {
     }
 
     fn keep(&self, rows: &mut Generations, id: ElementId, row: Arc<CachedRow>) {
+        if rows.recent.contains_key(&id) {
+            return;
+        }
         let weight = row.weight;
         if weight > self.capacity {
             return;
@@ -183,8 +186,18 @@ mod tests {
             assert!(rows.recent.len() <= 10 && rows.older.len() <= 10);
         }
         let off = RowCache::new(&StorageConfig::default().with_cache_max_bytes(0));
-        let (id, row) = row(1);
-        off.insert(off.get(id).unwrap_err(), id, row);
+        let (id, entry) = row(1);
+        off.insert(off.get(id).unwrap_err(), id, entry.clone());
         assert!(off.get(id).is_err());
+
+        // Concurrent cold reads inserting the same id must not double-count weight.
+        let cache = RowCache::new(&StorageConfig::default().with_cache_max_bytes(weight * 40));
+        let epoch = cache.get(id).unwrap_err();
+        for _ in 0..20 {
+            cache.insert(epoch, id, entry.clone());
+        }
+        let rows = cache.rows.lock();
+        assert_eq!(rows.weight, entry.weight);
+        assert!(rows.older.is_empty());
     }
 }
