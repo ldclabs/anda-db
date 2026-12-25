@@ -3537,7 +3537,6 @@ export const FIXTURES: readonly Fixture[] = [
   },
   {
     "name": "preview-and-search",
-    "status": "pending_engine",
     "description": "Executable cases for protocol introspection (META-001, META-003), side-effect-free PREVIEW (META-015, Invariant 26), KQL Search Pattern composition, §66.4 Proposition literal-object grounding and placement bans (KQL-032, KQL-033, META-007, Invariant 48), and KML truth-neutral ENSURE / safe UPSERT boundaries (KML-003, KML-004).",
     "packages": [
       {
@@ -5241,7 +5240,6 @@ export const FIXTURES: readonly Fixture[] = [
   },
   {
     "name": "slot-and-control",
-    "status": "pending_engine",
     "description": "Concise KIP 2.0 contracts: Choice + functional_by object_kind preferences without DEFINE CONCEPT TYPE (§20.15), partitioned BELIEF SLOT (§47.1), kip:memory-default undominated frontier precedence (§21.13), WITH EPISTEMIC include_imported (§49), basis.include (§21.12), the status of a slot whose candidates are all rejected (§47.3), structured Operation.ast (exec_ast, §67.4), and structured CONTROL wire operations (§73.2).",
     "packages": [
       {

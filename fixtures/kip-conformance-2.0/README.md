@@ -4,10 +4,9 @@ These fixtures are KIP's executable engine suite —
 [`conformance/engine-suite/`](https://github.com/ldclabs/KIP/tree/main/conformance/engine-suite)
 in the KIP repository — copied **byte for byte**. KIP owns them; this
 directory is a pinned copy, not a second suite. The copy was taken at KIP
-`2c6f42d`, the protocol baseline too, and `manifest.json` records its
-upstream provenance. At this revision Rust passes all 491 cases. The Durable
-Object passes 489 and skips the two cases requiring `capsule_import`. The
-manifest retains the earlier results recorded by KIP for AndaDB `e9c4959`.
+`f38e1d9`, which records the results of KIP `2c6f42d`, the protocol baseline, on
+both engines: Rust passes all 491 cases, and the Durable Object passes 489 and
+skips the two cases requiring `capsule_import`.
 
 ```bash
 make sync-kip-conformance KIP_REPO=/path/to/KIP   # copy the suite from a KIP checkout
