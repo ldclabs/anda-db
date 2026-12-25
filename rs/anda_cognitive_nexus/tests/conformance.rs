@@ -74,6 +74,13 @@ struct Case {
     /// The one command, or `None` for a batch case.
     #[serde(default)]
     command: Option<String>,
+    /// The structured payloads §73.2 admits in place of `command`.
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "present_json")]
+    ast: Option<Json>,
+    #[serde(default, deserialize_with = "present_json")]
+    control: Option<Json>,
     /// A batch sent as one multi-operation request; its `envelope` declares
     /// the execution mode §75 requires.
     #[serde(default)]
@@ -95,7 +102,14 @@ struct Case {
 
 #[derive(Deserialize)]
 struct BatchOperation {
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default, deserialize_with = "present_json")]
+    ast: Option<Json>,
+    #[serde(default, deserialize_with = "present_json")]
+    control: Option<Json>,
     #[serde(default)]
     params: Map<String, Json>,
 }
@@ -174,6 +188,34 @@ async fn open(fixture: &Fixture) -> CognitiveNexus {
 
 fn operation(command: &str, params: &Map<String, Json>) -> Json {
     json!({"command": command, "parameters": params})
+}
+
+/// The wire operation of one case, exactly as the fixture spells it: a payload
+/// this engine should refuse has to reach it.
+fn wire_operation(
+    command: Option<&String>,
+    language: Option<&String>,
+    ast: Option<&Json>,
+    control: Option<&Json>,
+    params: Map<String, Json>,
+) -> Json {
+    let mut operation = Map::new();
+    if let Some(command) = command {
+        operation.insert("command".into(), json!(command));
+    }
+    if let Some(language) = language {
+        operation.insert("language".into(), json!(language));
+    }
+    if let Some(ast) = ast {
+        operation.insert("ast".into(), ast.clone());
+    }
+    if let Some(control) = control {
+        // A CONTROL payload has no parameters to bind (§73.2).
+        operation.insert("control".into(), control.clone());
+    } else {
+        operation.insert("parameters".into(), Json::Object(params));
+    }
+    Json::Object(operation)
 }
 
 struct Success {
@@ -444,19 +486,34 @@ async fn run_case(
         "{}: result_contains_any must contain a partial result",
         case.name
     );
-    let with_captured = |command: &str, params: &Map<String, Json>| {
+    let with_captured = |params: &Map<String, Json>| {
         let mut merged = captured.clone();
         merged.extend(params.clone());
-        operation(command, &merged)
+        merged
     };
-    let operations = match (&case.command, &case.operations) {
-        (Some(command), None) => vec![with_captured(command, &case.params)],
-        (None, Some(batch)) => batch
+    let single = case.command.is_some() || case.ast.is_some() || case.control.is_some();
+    let operations = match &case.operations {
+        None if single => vec![wire_operation(
+            case.command.as_ref(),
+            case.language.as_ref(),
+            case.ast.as_ref(),
+            case.control.as_ref(),
+            with_captured(&case.params),
+        )],
+        Some(batch) if !single => batch
             .iter()
-            .map(|op| with_captured(&op.command, &op.params))
+            .map(|op| {
+                wire_operation(
+                    op.command.as_ref(),
+                    op.language.as_ref(),
+                    op.ast.as_ref(),
+                    op.control.as_ref(),
+                    with_captured(&op.params),
+                )
+            })
             .collect(),
         _ => panic!(
-            "{}: a case carries one command or one operations batch",
+            "{}: a case carries one payload or one operations batch",
             case.name
         ),
     };

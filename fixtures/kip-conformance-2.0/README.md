@@ -4,9 +4,9 @@ These fixtures are KIP's executable engine suite —
 [`conformance/engine-suite/`](https://github.com/ldclabs/KIP/tree/main/conformance/engine-suite)
 in the KIP repository — copied **byte for byte**. KIP owns them; this
 directory is a pinned copy, not a second suite. The copy was taken at KIP
-`70ba8f8`, the protocol baseline too, and `manifest.json` records its
-upstream provenance. At this revision Rust passes all 467 cases. The Durable
-Object passes 465 and skips the two cases requiring `capsule_import`. The
+`2c6f42d`, the protocol baseline too, and `manifest.json` records its
+upstream provenance. At this revision Rust passes all 491 cases. The Durable
+Object passes 489 and skips the two cases requiring `capsule_import`. The
 manifest retains the earlier results recorded by KIP for AndaDB `e9c4959`.
 
 ```bash
@@ -30,7 +30,9 @@ Both engines run the same bytes:
 
 Both harnesses reproduce KIP's runner (`conformance/engine-runner.mjs`):
 
-- a case sends one command or a whole operations batch in one request.
+- a case sends one operation (`command`, `ast` or `control`, with an optional
+  `language`) or a whole operations batch in one request. A `control` operation
+  carries no parameters.
   A request error takes precedence over the first operation error. Success
   requires one `succeeded` or `no_effect` result per operation, and the
   harness compares the first result value. An incomplete or uncertain reply

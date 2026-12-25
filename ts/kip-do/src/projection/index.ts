@@ -1,7 +1,7 @@
 import { parseElementId } from '../id.js'
 import { repairRef } from '../recording.js'
 import { trustWeight } from '../trust.js'
-import { errors } from '../errors.js'
+import { errors, KipError } from '../errors.js'
 import { dependencyValidity } from './dependency.js'
 import { sha256Text } from '../digest.js'
 import { canonicalJson } from '../json.js'
@@ -42,13 +42,15 @@ import { formatElementId, tryParseElementId, type ElementId } from '../id.js'
 import { isJsonMap, jsonEquals, type Json, type JsonMap } from '../json.js'
 import { boundariesAfter, place, succeed, timed, type Placement, type Timed } from './world.js'
 import {
+  conceptTypeDef,
+  formatSymbolRef,
   lineageText,
   parseSymbolRef,
   predicateDef,
   predicateRules,
   type PredicateRules,
 } from '../schema/index.js'
-import { endpointFromJson, endpointKey, referencedElement } from '../term.js'
+import { endpointFromJson, endpointKey, endpointToJson, referencedElement } from '../term.js'
 import {
   State,
   type AssertionRow,
@@ -126,6 +128,8 @@ export interface Belief {
   precedence: JsonMap | null
   /** `leading` recomputed over a slot's final conflict set (§21.11). */
   slotLeading: 'support' | 'opposition' | 'none' | null
+  /** The summary over the slot this candidate competes in (§47.3). */
+  slotStatus: string
   /** Inferred support without a verified dependency basis. */
   unverified: boolean
   policy: Policy
@@ -153,8 +157,14 @@ interface Frame {
    * predicate constrains one (§20.15).
    */
   members: ElementId[]
-  /** Each member's `functional_by` partition: its object's Concept Type lineage. */
-  partitions: Map<string, string>
+  /** Each member's `functional_by` partition. */
+  partitions: Map<string, Partition>
+  /**
+   * Each member's canonical object. Candidates holding one value never conflict
+   * with, nor outrank, one another (§21.13): the same option recorded under two
+   * identities since merged is one value.
+   */
+  values: Map<string, string>
   /** Functional or `functional_by` without `complete`: a conflict set (§21.11). */
   conflict: boolean
   /** Slot lines take part in temporal succession (§25.4). */
@@ -168,20 +178,114 @@ interface Frame {
   rules: PredicateRules
 }
 
+/**
+ * A `functional_by` partition (§20.15): the object's Concept Type lineage and,
+ * under `"object_kind"`, the immutable `kind` it carries.
+ */
+interface Partition {
+  lineage: string
+  kind: string | null
+}
+
+const partitionKey = (partition: Partition | undefined): string =>
+  partition === undefined ? '' : partition.kind === null ? partition.lineage : `${partition.lineage}\u001f${partition.kind}`
+
 const partitionOf = (frame: Frame, member: ElementId): string =>
-  frame.partitions.get(formatElementId(member)) ?? ''
+  partitionKey(frame.partitions.get(formatElementId(member)))
+
+/**
+ * The partition an object falls in under `functional_by` (§20.15).
+ *
+ * Read from the canonical Concept, so an option recorded under two identities
+ * since merged stays one value of one partition. Only a `kind` the Concept Type
+ * declares `mutable: false` partitions: an edit to an ordinary attribute must
+ * not decide which claims compete.
+ */
+function objectPartition(cx: Context, by: PredicateRules['functional_by'], value: Json): Partition {
+  const none: Partition = { lineage: '', kind: null }
+  if (by === null) return none
+  const object = endpointFromJson(cx.canonicalEndpoint(value))
+  if (object.kind !== 'local') return none
+  const concept = cx.load(object.id)
+  if (concept === null || concept.kind !== 'Concept') return none
+  const row = concept.row
+  const kind = isJsonMap(row.attributes) ? row.attributes.kind : undefined
+  return {
+    lineage: cx.env.lineage('ConceptType', row.schema_ref),
+    kind: by === 'object_kind' && typeof kind === 'string' && kind !== '' && kindIsImmutable(cx, row.schema_ref) ? kind : null,
+  }
+}
+
+function kindIsImmutable(cx: Context, schemaRef: string): boolean {
+  try {
+    const symbol = parseSymbolRef(schemaRef)
+    const definition = cx.env.definitionPackage(symbol)
+    if (definition === undefined) return false
+    return conceptTypeDef(definition, symbol.name)?.attributes?.fields?.kind?.mutable === false
+  } catch {
+    // A type this environment cannot resolve declares nothing.
+    return false
+  }
+}
+
+/** The third `BELIEF SLOT` argument, resolved (§47.1). */
+export interface PartitionSelector {
+  /** The argument as written, echoed in the answer. */
+  text: string
+  /** The Concept Type lineage it names, when it names one. */
+  lineage: string | null
+  /** Whether it also selects by `kind` (`"object_kind"`). */
+  byKind: boolean
+}
+
+/** Resolves a partition argument against the Predicate's `functional_by`. */
+export function partitionSelector(cx: Context, predicate: string, text: string): PartitionSelector {
+  const symbol = cx.env.resolveSymbol('PredicateType', predicate, 'read')
+  const definition = cx.env.definitionPackage(symbol)
+  const by = predicateRules(definition === undefined ? undefined : predicateDef(definition, symbol.name)).functional_by
+  if (by === null) {
+    throw errors.constraintViolation(
+      `${formatSymbolRef(symbol)} declares no functional_by, so its slot has no partition to ` +
+        'select; write BELIEF SLOT (subject, predicate) (§47.1)',
+    )
+  }
+  const byKind = by === 'object_kind'
+  let lineage: string | null = null
+  try {
+    lineage = cx.env.lineage('ConceptType', formatSymbolRef(cx.env.resolveSymbol('ConceptType', text, 'read')))
+  } catch (error) {
+    // A string that names no Concept Type is simply a kind.
+    if (!byKind || KipError.from(error).name === 'SchemaSymbolAmbiguous') throw error
+  }
+  return { text, lineage, byKind }
+}
+
+const selects = (selector: PartitionSelector, partition: Partition): boolean =>
+  (selector.lineage !== null && selector.lineage === partition.lineage) ||
+  (selector.byKind && partition.kind === selector.text)
+
+/**
+ * The four-word summary of a slot over the final statuses it covers (§47.1),
+ * first match first. A slot is not a claim, so it is never `rejected`: material
+ * that only rules values out leaves it `uncertain` (§47.3).
+ */
+function summarize(statuses: readonly string[]): string {
+  if (statuses.includes('contested')) return 'contested'
+  if (statuses.includes('accepted')) return 'accepted'
+  return statuses.some((status) => status !== 'insufficient') ? 'uncertain' : 'insufficient'
+}
 
 /** The Propositions projected together with `target` (§20.15). */
 function frameOf(cx: Context, target: ElementId): Frame {
   const rules = predicateRulesOf(cx, target)
   const frame: Frame = {
-    members: [target], partitions: new Map(), conflict: false, slotLines: false,
+    members: [target], partitions: new Map(), values: new Map(), conflict: false, slotLines: false,
     opposing: new Map(), subjectKeys: [], reason: 'functional_value', rules,
   }
   const element = cx.load(target)
   // §20.15, §25.2: values that never conflict on time form no slot.
   if (element === null || element.kind !== 'Proposition' || rules.temporal_conflict === 'none') return frame
-  const slot = rules.functional || rules.functional_by
+  const slot = rules.functional || rules.functional_by !== null
   if (!slot && !rules.boolean_completeness) return frame
   const row = element.row
   frame.members = slotPropositions(cx, [row.subject_key], cx.env.lineage('PredicateType', row.predicate_ref))
@@ -197,16 +301,13 @@ function frameOf(cx: Context, target: ElementId): Frame {
   for (const member of frame.members) {
     const value = cx.load(member)
     if (value === null || value.kind !== 'Proposition') continue
-    if (rules.functional_by) {
-      // The partition is the object's Concept Type lineage.
-      let partition = ''
-      const object = endpointFromJson(value.row.object as Json)
-      if (object.kind === 'local') {
-        const concept = cx.load(object.id)
-        if (concept !== null && concept.kind === 'Concept') partition = cx.env.lineage('ConceptType', concept.row.schema_ref)
-      }
-      frame.partitions.set(formatElementId(member), partition)
+    if (rules.functional_by !== null) {
+      frame.partitions.set(formatElementId(member), objectPartition(cx, rules.functional_by, value.row.object as Json))
     }
+    frame.values.set(
+      formatElementId(member),
+      endpointKey(endpointFromJson(cx.canonicalEndpoint(value.row.object as Json))),
+    )
     objects.set(formatElementId(member), value.row.object as Json)
   }
   for (const [member, object] of objects) {
@@ -250,11 +351,30 @@ interface Support {
   startKey: string
 }
 
+/** How the precedence rules left one conflict set. */
+interface Resolution {
+  /**
+   * The rule that left one value standing, when one did; the frontier is then
+   * the candidates holding it.
+   */
+  decidedBy: string | null
+  /** The candidates no rule eliminated. */
+  frontier: number[]
+  /** Each eliminated candidate, with the rule and what prevailed over it. */
+  eliminated: Map<number, { rule: string; by: number[] }>
+}
+
 /**
- * `kip:memory-default` precedence (§21.13): the first rule under which one
- * candidate prevails over every other candidate of the conflict set decides it.
+ * `kip:memory-default` precedence (§21.13): each rule in turn eliminates every
+ * surviving candidate strictly prevailed over by another survivor, and only the
+ * undominated frontier meets the next rule. Once the frontier holds one value it
+ * prevails; a frontier of two or more after the last rule stays in conflict.
  */
-function precedence(set: number[], supportOf: (i: number) => Support[]): [string, number] | null {
+function precedence(
+  set: number[],
+  valueOf: (i: number) => string,
+  supportOf: (i: number) => Support[],
+): Resolution {
   const supports = new Map(set.map((i) => [i, supportOf(i)]))
   const strictSuperset = (a: string[], b: string[]): boolean =>
     a.length > b.length && b.every((value) => a.includes(value))
@@ -270,11 +390,19 @@ function precedence(set: number[], supportOf: (i: number) => Support[]): [string
     // when they were recorded (§13.2).
     ['recency', (a, b) => newest(a) > newest(b)],
   ]
+  const eliminated: Resolution['eliminated'] = new Map()
+  let frontier = set
   for (const [rule, prevails] of rules) {
-    const winners = set.filter((a) => set.every((b) => b === a || prevails(a, b)))
-    if (winners.length === 1) return [rule, winners[0]!]
+    const standing = frontier
+    frontier = []
+    for (const candidate of standing) {
+      const by = standing.filter((rival) => valueOf(rival) !== valueOf(candidate) && prevails(rival, candidate))
+      if (by.length === 0) frontier.push(candidate)
+      else eliminated.set(candidate, { rule, by })
+    }
+    if (new Set(frontier.map(valueOf)).size === 1) return { decidedBy: rule, frontier, eliminated }
   }
-  return null
+  return { decidedBy: null, frontier, eliminated }
 }
 
 /** Projects the belief about one Proposition, together with its slot. */
@@ -293,19 +421,30 @@ export function project(
 /**
  * Projects every candidate of one slot at one basis (§21.11): a single
  * `BELIEF` and a `BELIEF SLOT` at one basis agree.
+ *
+ * A selector narrows the answer to the `functional_by` partitions it names
+ * (§47.1). The slot is decided whole and narrowed afterwards, which is what
+ * keeps the two answers in agreement.
  */
 export function projectSlot(
   cx: Context,
   members: ElementId[],
   policy: Policy,
   validAt: string = cx.validAt,
+  selector: PartitionSelector | null = null,
 ): Belief[] {
   checkProjectionHistory(cx, policy)
   if (members.length === 0) return []
   const frame = frameOf(cx, members[0]!)
   // An unconstrained slot projects every value on its own.
   if (frame.members.length < members.length) frame.members = members
-  return projectFrame(cx, frame, policy, validAt)
+  const beliefs = projectFrame(cx, frame, policy, validAt)
+  if (selector === null) return beliefs
+  return beliefs.filter((belief) => {
+    const element = belief.proposition === null ? null : cx.load(belief.proposition)
+    if (element === null || element.kind !== 'Proposition') return false
+    return selects(selector, objectPartition(cx, frame.rules.functional_by, element.row.object as Json))
+  })
 }
 
 /**
@@ -442,6 +581,7 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
       conflictReasons: conflictRefs.length ? ['exclusive_value'] : [],
       precedence: null,
       slotLeading: null,
+      slotStatus: 'insufficient',
       unverified,
       support,
       opposition,
@@ -462,7 +602,11 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
         .filter(([b, i]) => partitionOf(frame, frame.members[i]!) === partition &&
           b.support >= policy.material && !b.unverified)
         .map(([, i]) => i)
-      if (supported.length < 2) continue
+      const valueOf = (i: number): string => {
+        const key = formatElementId(frame.members[i]!)
+        return frame.values.get(key) ?? key
+      }
+      if (new Set(supported.map(valueOf)).size < 2) continue
       const supportRows = (i: number): Support[] => {
         const key = formatElementId(frame.members[i]!)
         return rows
@@ -475,33 +619,52 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
             startKey: r.timed.startKey,
           }))
       }
-      const winner = policy.precedence === true ? precedence(supported, supportRows) : null
-      const ids = supported.map((i) => formatElementId(frame.members[i]!))
+      const resolution: Resolution = policy.precedence === true
+        ? precedence(supported, valueOf, supportRows)
+        : { decidedBy: null, frontier: supported, eliminated: new Map() }
+      const idOf = (i: number): string => formatElementId(frame.members[i]!)
       // Leading compares eligible independent roots (§27.2), never the numeric
       // support a structural policy does not have.
       const roots = beliefs.map((b) => b.ledger.supportGroups.length)
       for (const i of supported) {
-        const me = formatElementId(frame.members[i]!)
         const belief = beliefs[i]!
-        if (winner !== null && winner[1] === i) {
-          belief.precedence = { rule: winner[0], prevailed_over: ids.filter((id) => id !== me) }
-        } else if (winner !== null) {
+        const lost = resolution.eliminated.get(i)
+        if (lost !== undefined) {
+          // Never `rejected`: no opposition was asserted.
           belief.status = 'uncertain'
           belief.ledger.reasons.push('outranked')
-          belief.precedence = { rule: winner[0], outranked_by: formatElementId(frame.members[winner[1]]!) }
+          belief.precedence = { rule: lost.rule, outranked_by: lost.by.length === 1 ? idOf(lost.by[0]!) : lost.by.map(idOf) }
+        } else if (resolution.decidedBy !== null) {
+          // One value is left, so no conflict is: every candidate holding it
+          // keeps its own status.
+          belief.precedence = {
+            rule: resolution.decidedBy,
+            prevailed_over: supported.filter((j) => !resolution.frontier.includes(j)).map(idOf),
+          }
         } else {
           // Leading over the final conflict set: a tie between the values is
           // `none` (§21.11).
-          const best = Math.max(...supported.filter((j) => j !== i).map((j) => roots[j]!))
+          const rivals = resolution.frontier.filter((j) => valueOf(j) !== valueOf(i))
+          const best = Math.max(0, ...rivals.map((j) => roots[j]!))
           const mine = roots[i]!
           belief.slotLeading = mine > best ? 'support' : mine < best ? 'opposition' : 'none'
           belief.status = 'contested'
-          belief.conflictRefs = ids.filter((id) => id !== me)
+          belief.conflictRefs = rivals.map(idOf)
           belief.conflictReasons = [frame.reason]
         }
       }
     }
   }
+  // Each candidate names the slot it competes in: its partition under
+  // `functional_by`, and itself where the predicate keeps no slot (§47.3).
+  const slots = new Map<string, string[]>()
+  beliefs.forEach((belief, i) => {
+    const key = partitionOf(frame, frame.members[i]!)
+    slots.set(key, [...(slots.get(key) ?? []), belief.status])
+  })
+  beliefs.forEach((belief, i) => {
+    belief.slotStatus = summarize(frame.slotLines ? slots.get(partitionOf(frame, frame.members[i]!))! : [belief.status])
+  })
   return beliefs
 }
 
@@ -515,14 +678,31 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
  * is the inference §24 exists to prevent, and it is indistinguishable from a
  * query that was simply written wrong.
  *
- * A read must not create the Proposition to have something to point at.
+ * A read must not create the Proposition to have something to point at. The
+ * value competes in its slot all the same, so `slot_status` answers for the
+ * candidates that do exist there (§47.3).
  */
 export function ungroundedBelief(
   cx: Context,
+  members: ElementId[],
+  object: Json,
   policy: Policy,
   validAt: string,
  ): Belief {
   checkProjectionHistory(cx, policy)
+  const rules = members.length === 0 ? null : predicateRulesOf(cx, members[0]!)
+  const keepsSlot = rules !== null && rules.temporal_conflict !== 'none' &&
+    (rules.functional || rules.functional_by !== null)
+  const slotStatus = !keepsSlot ? 'insufficient' : summarize(
+    projectSlot(cx, members, policy, validAt)
+      .filter((belief) => {
+        const element = belief.proposition === null ? null : cx.load(belief.proposition)
+        return element !== null && element.kind === 'Proposition' &&
+          partitionKey(objectPartition(cx, rules.functional_by, element.row.object as Json)) ===
+            partitionKey(objectPartition(cx, rules.functional_by, object))
+      })
+      .map((belief) => belief.status),
+  )
   return {
     proposition: null,
     basis: projectionBasis(cx, policy, validAt),
@@ -546,6 +726,7 @@ export function ungroundedBelief(
     },
     precedence: null,
     slotLeading: null,
+    slotStatus,
     unverified: false,
     policy,
     validAt,
@@ -756,7 +937,7 @@ export function beliefToJson(belief: Belief): JsonMap {
     status: belief.status,
     basis: belief.basis,
     candidate_status: belief.candidateStatus,
-    slot_status: belief.status,
+    slot_status: belief.slotStatus,
     conflict_refs: belief.conflictRefs,
     conflict_reasons: belief.conflictReasons,
     leading: leadingSide(belief),
@@ -845,9 +1026,9 @@ function uncertaintyReasons(belief: Belief): string[] {
 /**
  * Renders a slot projection: the conflict set, not a winner (§47.3).
  *
- * `accepted_values` is a *list* because a functional slot with two accepted
- * values is a real state the Brain can be in, and reporting one of them would
- * be picking a side the record does not.
+ * `accepted_values` is a *list* because a predicate that keeps several values,
+ * or a `functional_by` slot with several partitions, has several accepted ones,
+ * and reporting one of them would be picking a side the record does not.
  *
  * `status` leads, because §47.4 asks a grounded empty slot to answer
  * `insufficient` with an empty `accepted_values` rather than force the Agent
@@ -863,31 +1044,15 @@ export function slotToJson(
   slot: Slot,
 ): JsonMap {
   const beliefs = slot.candidates
-  const accepted = beliefs.filter((belief) => belief.status === 'accepted')
-  const engaged = beliefs.filter((belief) => belief.status !== 'insufficient')
-  // Two accepted values in one slot is a contradiction the caller has to see,
-  // even though each candidate was accepted on its own.
-  const contested =
-    beliefs.some((belief) => belief.status === 'contested')
-
-  // §47.3's four statuses, decided over the slot rather than over any one
-  // candidate.
-  const status = contested
-    ? 'contested'
-    : accepted.length > 0
-      ? 'accepted'
-      : engaged.length > 0
-        ? 'uncertain'
-        : 'insufficient'
+  const status = summarize(beliefs.map((belief) => belief.status))
 
   return {
     status,
     basis: { ...slot.basis, next_invalid_at: beliefs.map((b) => b.basis.next_invalid_at).filter((t): t is string => typeof t === 'string').sort()[0] ?? null },
     subject,
     predicate_ref: predicateRef,
-    accepted_values: accepted.flatMap((belief) =>
-      belief.proposition === null ? [] : [formatElementId(belief.proposition)],
-    ),
+    ...(slot.partition === null ? {} : { partition: slot.partition }),
+    accepted_values: slot.acceptedValues,
     candidate_projections: beliefs.map(beliefToJson) as unknown as Json,
     uncertainty: {
       level:
@@ -903,7 +1068,7 @@ export function slotToJson(
     // engine could not weigh between them.
     explanation: {
       candidate_count: beliefs.length,
-      accepted_count: accepted.length,
+      accepted_count: slot.acceptedValues.length,
       warnings: slot.warnings,
     },
   }
@@ -918,8 +1083,26 @@ export function slotToJson(
 export interface Slot {
   /** The coordinates it ran under, reported whether or not any candidate exists. */
   basis: JsonMap
+  /** The partition argument the query wrote, echoed (§47.1). */
+  partition: string | null
+  /** The object of each accepted candidate (§47.3). */
+  acceptedValues: Json[]
   candidates: Belief[]
   warnings: string[]
+}
+
+/**
+ * §47.3: the object of each accepted candidate — the value itself for a
+ * Literal, a reference for a Concept, never the Proposition.
+ */
+export function acceptedValues(cx: Context, beliefs: readonly Belief[]): Json[] {
+  return beliefs.flatMap((belief) => {
+    if (belief.status !== 'accepted' || belief.proposition === null) return []
+    const element = cx.load(belief.proposition)
+    if (element === null || element.kind !== 'Proposition') return []
+    const object = endpointFromJson(element.row.object as Json)
+    return [object.kind === 'literal' ? object.literal.value : endpointToJson(object)]
+  })
 }
 
 // --- reads ------------------------------------------------------------------
@@ -1072,6 +1255,8 @@ export function projectionBasis(cx: Context, policy: Policy, at: string, next: s
     authorization_view: read.authorization_view,
     context_refs: policy.context_refs, purpose: policy.purpose || cx.auth.purpose || 'unspecified', risk: policy.risk || cx.auth.risk || 'unspecified',
     valid_at: at, next_invalid_at: next,
+    // §21.12: what the read turned on, absent when it turned on nothing.
+    ...(policy.include?.length ? { include: policy.include } : {}),
   }
 }
 

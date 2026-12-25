@@ -75,9 +75,12 @@ pub(crate) struct Frame {
     /// canonical subject / exact predicate definition.
     shareable: bool,
     sharing: BTreeMap<ElementId, (String, String)>,
-    /// Each member's `functional_by` partition: its object's Concept Type
-    /// lineage. Absent otherwise.
-    partitions: BTreeMap<ElementId, String>,
+    /// Each member's `functional_by` partition. Absent otherwise.
+    partitions: BTreeMap<ElementId, Partition>,
+    /// Each member's canonical object. Candidates holding one value never
+    /// conflict with, nor outrank, one another (§21.13): the same option
+    /// recorded under two identities since merged is one value.
+    values: BTreeMap<ElementId, String>,
     /// Functional or `functional_by` without `complete`: supported values
     /// form a conflict set (§21.11), never opposition.
     conflict: bool,
@@ -94,8 +97,76 @@ pub(crate) struct Frame {
 
 impl Frame {
     fn partition(&self, member: ElementId) -> String {
-        self.partitions.get(&member).cloned().unwrap_or_default()
+        self.partitions
+            .get(&member)
+            .map(Partition::key)
+            .unwrap_or_default()
     }
+
+    /// The member's canonical value; a member with none is its own.
+    fn value(&self, member: ElementId) -> String {
+        self.values
+            .get(&member)
+            .cloned()
+            .unwrap_or_else(|| member.to_string())
+    }
+}
+
+/// A `functional_by` partition (§20.15): the object's Concept Type lineage
+/// and, under `"object_kind"`, the immutable `kind` it carries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Partition {
+    lineage: String,
+    kind: Option<String>,
+}
+
+impl Partition {
+    fn key(&self) -> String {
+        match &self.kind {
+            Some(kind) => format!("{}\u{1f}{kind}", self.lineage),
+            None => self.lineage.clone(),
+        }
+    }
+}
+
+/// The third `BELIEF SLOT` argument, resolved (§47.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionSelector {
+    /// The argument as written, echoed in the answer.
+    pub text: String,
+    /// The Concept Type lineage it names, when it names one.
+    pub lineage: Option<String>,
+    /// Whether it also selects by `kind` (`"object_kind"`).
+    pub by_kind: bool,
+}
+
+impl PartitionSelector {
+    fn selects(&self, partition: &Partition) -> bool {
+        self.lineage
+            .as_deref()
+            .is_some_and(|lineage| lineage == partition.lineage)
+            || (self.by_kind && partition.kind.as_deref() == Some(self.text.as_str()))
+    }
+}
+
+/// The four-word summary of a slot over the final statuses it covers (§47.1),
+/// first match first. A slot is not a claim, so it is never `rejected`:
+/// material that only rules values out leaves it `uncertain` (§47.3).
+fn summarize(statuses: impl IntoIterator<Item = BeliefStatus>) -> BeliefStatus {
+    let mut summary = BeliefStatus::Insufficient;
+    for status in statuses {
+        match status {
+            BeliefStatus::Contested => return BeliefStatus::Contested,
+            BeliefStatus::Accepted => summary = BeliefStatus::Accepted,
+            BeliefStatus::Uncertain | BeliefStatus::Rejected => {
+                if summary == BeliefStatus::Insufficient {
+                    summary = BeliefStatus::Uncertain;
+                }
+            }
+            BeliefStatus::Insufficient => {}
+        }
+    }
+    summary
 }
 
 /// One eligible, inside support of a candidate, as §21.13's rules read it.
@@ -108,57 +179,80 @@ struct Support<'a> {
     start_key: &'a str,
 }
 
-/// `kip:memory-default` precedence (§21.13): the first rule under which one
-/// candidate prevails over every other candidate of the conflict set decides
-/// it. `None` when no rule singles one out — the conflict stands.
+/// How the precedence rules left one conflict set.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Resolution {
+    /// The rule that left one value standing, when one did; the frontier is
+    /// then the candidates holding it.
+    decided_by: Option<&'static str>,
+    /// The candidates no rule eliminated.
+    frontier: Vec<usize>,
+    /// Each eliminated candidate, with the rule and what prevailed over it.
+    eliminated: BTreeMap<usize, (&'static str, Vec<usize>)>,
+}
+
+/// `kip:memory-default` precedence (§21.13): each rule in turn eliminates
+/// every surviving candidate strictly prevailed over by another survivor, and
+/// only the undominated frontier meets the next rule. Once the frontier holds
+/// one value it prevails; a frontier of two or more after the last rule stays
+/// in conflict.
 fn precedence<'a>(
     set: &[usize],
+    value_of: impl Fn(usize) -> String,
     support_of: impl Fn(usize) -> Vec<Support<'a>>,
-) -> Option<(&'static str, usize)> {
+) -> Resolution {
     let supports: BTreeMap<usize, Vec<Support<'a>>> =
         set.iter().map(|&i| (i, support_of(i))).collect();
     let strict_superset =
         |a: &[String], b: &[String]| a.len() > b.len() && b.iter().all(|value| a.contains(value));
-    let newest = |i: usize| supports[&i].iter().map(|s| s.start_key).max();
-    type Rule<'r, 'a> = (
-        &'static str,
-        &'r dyn Fn(&[Support<'a>], &[Support<'a>]) -> bool,
-    );
-    let specificity = |a: &[Support<'a>], b: &[Support<'a>]| {
-        a.iter()
-            .any(|x| b.iter().all(|y| strict_superset(x.contexts, y.contexts)))
+    let values: BTreeMap<usize, String> = set.iter().map(|&i| (i, value_of(i))).collect();
+    let specificity = |a: usize, b: usize| {
+        supports[&a].iter().any(|x| {
+            supports[&b]
+                .iter()
+                .all(|y| strict_superset(x.contexts, y.contexts))
+        })
     };
-    let testimony = |a: &[Support<'a>], b: &[Support<'a>]| {
-        a.iter().any(|x| x.first_person) && !b.iter().any(|y| y.by_subject || y.observed)
+    let testimony = |a: usize, b: usize| {
+        supports[&a].iter().any(|x| x.first_person)
+            && !supports[&b].iter().any(|y| y.by_subject || y.observed)
     };
-    let rules: [Rule<'_, 'a>; 2] = [
-        ("context_specificity", &specificity),
-        ("first_person_testimony", &testimony),
-    ];
-    for (rule, prevails) in rules {
-        let winners: Vec<usize> = set
-            .iter()
-            .copied()
-            .filter(|&a| {
-                set.iter()
-                    .all(|&b| b == a || prevails(&supports[&a], &supports[&b]))
-            })
-            .collect();
-        if let [winner] = winners[..] {
-            return Some((rule, winner));
-        }
-    }
     // Recency compares start keys — when values were claimed to hold, never
     // when they were recorded (§13.2).
-    let winners: Vec<usize> = set
-        .iter()
-        .copied()
-        .filter(|&a| set.iter().all(|&b| b == a || newest(a) > newest(b)))
-        .collect();
-    match winners[..] {
-        [winner] => Some(("recency", winner)),
-        _ => None,
+    let newest = |i: usize| supports[&i].iter().map(|s| s.start_key).max();
+    let recency = |a: usize, b: usize| newest(a) > newest(b);
+    type Rule<'r> = (&'static str, &'r dyn Fn(usize, usize) -> bool);
+    let rules: [Rule<'_>; 3] = [
+        ("context_specificity", &specificity),
+        ("first_person_testimony", &testimony),
+        ("recency", &recency),
+    ];
+    let mut resolution = Resolution {
+        frontier: set.to_vec(),
+        ..Default::default()
+    };
+    for (rule, prevails) in rules {
+        let standing = std::mem::take(&mut resolution.frontier);
+        for &candidate in &standing {
+            let dominators: Vec<usize> = standing
+                .iter()
+                .copied()
+                .filter(|&rival| values[&rival] != values[&candidate] && prevails(rival, candidate))
+                .collect();
+            if dominators.is_empty() {
+                resolution.frontier.push(candidate);
+            } else {
+                resolution.eliminated.insert(candidate, (rule, dominators));
+            }
+        }
+        let mut left = resolution.frontier.iter().map(|i| &values[i]);
+        let first = left.next();
+        if left.all(|value| Some(value) == first) {
+            resolution.decided_by = Some(rule);
+            break;
+        }
     }
+    resolution
 }
 
 /// A structural policy counts each eligible root group once (§21.10): no
@@ -200,6 +294,8 @@ pub struct Belief {
     precedence: Option<Json>,
     /// `leading` recomputed over a slot's final conflict set (§21.11).
     slot_leading: Option<&'static str>,
+    /// The summary over the slot this candidate competes in (§47.3).
+    slot_status: BeliefStatus,
     /// The policy this ran under.
     policy: Policy,
 }
@@ -303,7 +399,7 @@ impl Belief {
         let projection = Projection {
             basis: Some(self.basis.clone()),
             candidate_status: Some(self.ledger.candidate_status),
-            slot_status: Some(self.status),
+            slot_status: Some(self.slot_status),
             conflict_refs: self.ledger.conflict_refs.clone(),
             conflict_reasons: self.ledger.conflict_reasons.clone(),
             proposition_id: self.proposition.map(|id| id.to_string()),
@@ -482,6 +578,7 @@ impl Context<'_> {
             },
             valid_at: at.into(),
             next_invalid_at: next,
+            include: policy.include_names(),
         }
     }
 
@@ -583,41 +680,180 @@ impl Context<'_> {
     /// indistinguishable from a query that was simply written wrong.
     ///
     /// A read must not create the Proposition to have something to point at.
-    pub fn ungrounded_belief(&self, policy: &Policy, at: &str) -> Result<Belief, KipError> {
-        self.require_projection_history(policy)?;
-        Ok(Belief {
-            proposition: None,
-            basis: self.projection_basis(policy, at, None),
-            status: BeliefStatus::Insufficient,
-            support: 0.0,
-            opposition: 0.0,
-            ledger: Ledger {
-                warnings: vec![
-                    "no Proposition exists for this tuple in this Space, so nothing has been \
+    ///
+    /// The value competes in its slot all the same, so `slot_status` answers
+    /// for the candidates that do exist there (§47.3).
+    pub fn ungrounded_belief(
+        &mut self,
+        subject: &Endpoint,
+        predicate_ref: &str,
+        object: &Json,
+        policy: &Policy,
+        at: &str,
+    ) -> impl Future<Output = Result<Belief, KipError>> + Send {
+        Box::pin(async move {
+            self.require_projection_history(policy)?;
+            let slot_status = match self.slot_def(predicate_ref) {
+                Some(def) => {
+                    let mut statuses = Vec::new();
+                    let mine = self.partition_of(&def, object).await?;
+                    let members = self.slot_propositions(subject, predicate_ref).await?;
+                    for member in members {
+                        if self.member_partition(&def, member).await? == mine {
+                            statuses.push(self.project_belief(member, policy, at).await?.status);
+                        }
+                    }
+                    summarize(statuses)
+                }
+                None => BeliefStatus::Insufficient,
+            };
+            Ok(Belief {
+                proposition: None,
+                basis: self.projection_basis(policy, at, None),
+                status: BeliefStatus::Insufficient,
+                slot_status,
+                support: 0.0,
+                opposition: 0.0,
+                ledger: Ledger {
+                    warnings: vec![
+                        "no Proposition exists for this tuple in this Space, so nothing has been \
                      asserted about it; that is an open-world absence, not a denial"
-                        .to_string(),
-                ],
-                ..Default::default()
-            },
-            precedence: None,
-            slot_leading: None,
-            policy: policy.clone(),
+                            .to_string(),
+                    ],
+                    ..Default::default()
+                },
+                precedence: None,
+                slot_leading: None,
+                policy: policy.clone(),
+            })
+        })
+    }
+
+    /// The definition behind a predicate that keeps slots (§20.15):
+    /// functional, whole or per partition, with values that conflict on time.
+    fn slot_def(&self, predicate_ref: &str) -> Option<crate::schema::package::PredicateDef> {
+        predicate_ref
+            .parse::<crate::schema::SymbolRef>()
+            .ok()
+            .and_then(|symbol| self.env.predicate_def(&symbol).ok())
+            .filter(|def| {
+                def.temporal_conflict != "none" && (def.functional || def.functional_by.is_some())
+            })
+            .cloned()
+    }
+
+    /// The partition one Proposition's object falls in, as recorded.
+    async fn member_partition(
+        &mut self,
+        def: &crate::schema::package::PredicateDef,
+        member: ElementId,
+    ) -> Result<Partition, KipError> {
+        let Some(loaded) = self.load(member).await? else {
+            return Ok(Partition::default());
+        };
+        let Element::Proposition(row) = loaded.as_ref() else {
+            return Ok(Partition::default());
+        };
+        self.partition_of(def, &row.object).await
+    }
+
+    /// The partition an object falls in under `functional_by` (§20.15).
+    ///
+    /// Read from the canonical Concept, so an option recorded under two
+    /// identities since merged stays one value of one partition. Only a
+    /// `kind` the Concept Type declares `mutable: false` partitions: an edit
+    /// to an ordinary attribute must not decide which claims compete.
+    async fn partition_of(
+        &mut self,
+        def: &crate::schema::package::PredicateDef,
+        object: &Json,
+    ) -> Result<Partition, KipError> {
+        let Some(by) = def.functional_by.as_deref() else {
+            return Ok(Partition::default());
+        };
+        let canonical = self.canonical_endpoint(object).await?;
+        let Ok(Endpoint::Local(id)) = Endpoint::from_json(&canonical) else {
+            return Ok(Partition::default());
+        };
+        let loaded = self.load(id).await?;
+        let Some(Element::Concept(concept)) = loaded.as_deref() else {
+            return Ok(Partition::default());
+        };
+        let kind = (by == "object_kind")
+            .then(|| concept.attributes.get("kind")?.as_str())
+            .flatten()
+            .filter(|kind| !kind.is_empty())
+            .filter(|_| {
+                concept
+                    .schema_ref
+                    .parse::<crate::schema::SymbolRef>()
+                    .ok()
+                    .and_then(|symbol| self.env.concept_type_def(&symbol).ok())
+                    .and_then(|def| def.attributes.fields.get("kind"))
+                    .is_some_and(|field| !field.mutable)
+            })
+            .map(str::to_string);
+        Ok(Partition {
+            lineage: self
+                .env
+                .lineage(crate::schema::SymbolKind::ConceptType, &concept.schema_ref),
+            kind,
+        })
+    }
+
+    /// Resolves the third `BELIEF SLOT` argument (§47.1).
+    pub fn partition_selector(
+        &self,
+        predicate_ref: &str,
+        text: &str,
+    ) -> Result<PartitionSelector, KipError> {
+        let symbol = predicate_ref.parse::<crate::schema::SymbolRef>()?;
+        let by = self.env.predicate_def(&symbol)?.functional_by.as_deref();
+        let Some(by) = by else {
+            return Err(KipError::constraint_violation(format!(
+                "{predicate_ref} declares no functional_by, so its slot has no partition to \
+                 select; write BELIEF SLOT (subject, predicate) (§47.1)"
+            )));
+        };
+        let by_kind = by == "object_kind";
+        let named = self.env.resolve_symbol(
+            crate::schema::SymbolKind::ConceptType,
+            text,
+            crate::schema::Intent::Read,
+        );
+        let lineage = match named {
+            Ok(symbol) => Some(
+                self.env
+                    .lineage(crate::schema::SymbolKind::ConceptType, &symbol.to_string()),
+            ),
+            // A string that names no Concept Type is simply a kind.
+            Err(err) if by_kind && err.code != anda_kip::KipErrorCode::SchemaSymbolAmbiguous => {
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(PartitionSelector {
+            text: text.to_string(),
+            lineage,
+            by_kind,
         })
     }
 
     /// The conflict set of one slot: every Proposition with this subject and
-    /// predicate, each projected (§35).
+    /// predicate, each projected (§35). A selector narrows the answer to the
+    /// `functional_by` partitions it names (§47.1).
     pub fn project_slot(
         &mut self,
         subject: &Endpoint,
         predicate_ref: &str,
+        selector: Option<&PartitionSelector>,
         policy: &Policy,
         at: &str,
     ) -> impl Future<Output = Result<Slot, KipError>> + Send {
         Box::pin(async move {
             self.require_projection_history(policy)?;
             let members = self.slot_propositions(subject, predicate_ref).await?;
-            let candidates = match members.first() {
+            let mut candidates = match members.first() {
                 Some(first) => {
                     let mut frame = self.frame(*first).await?;
                     // An unconstrained slot projects every value on its own.
@@ -628,12 +864,46 @@ impl Context<'_> {
                 }
                 None => Vec::new(),
             };
+            // Decided over the whole slot and narrowed afterwards, so a slot
+            // answer and a candidate answer at one basis agree (§21.11).
+            if let Some(selector) = selector {
+                let def = self
+                    .env
+                    .predicate_def(&predicate_ref.parse::<crate::schema::SymbolRef>()?)?
+                    .clone();
+                let mut selected = Vec::with_capacity(candidates.len());
+                for candidate in candidates {
+                    let Some(member) = candidate.proposition else {
+                        continue;
+                    };
+                    if selector.selects(&self.member_partition(&def, member).await?) {
+                        selected.push(candidate);
+                    }
+                }
+                candidates = selected;
+            }
+            // §47.3: the object of each accepted candidate — the value itself
+            // for a Literal, a reference for a Concept, never the Proposition.
+            let mut accepted_values = Vec::new();
+            for candidate in &candidates {
+                if candidate.status == BeliefStatus::Accepted
+                    && let Some(member) = candidate.proposition
+                    && let Some(Element::Proposition(row)) = self.load(member).await?.as_deref()
+                {
+                    accepted_values.push(match Endpoint::from_json(&row.object)? {
+                        Endpoint::Literal(literal) => literal.value,
+                        endpoint => endpoint.to_json(),
+                    });
+                }
+            }
             let next = candidates
                 .iter()
                 .filter_map(|b| b.basis.next_invalid_at.clone())
                 .min();
             Ok(Slot {
                 basis: self.projection_basis(policy, at, next),
+                accepted_values,
+                partition: selector.map(|selector| selector.text.clone()),
                 candidates,
                 warnings: vec![
                     "protected actor trust weights are applied; evidence quality is not automatically graded"
@@ -671,7 +941,7 @@ impl Context<'_> {
             if def.temporal_conflict == "none" {
                 return Ok(frame);
             }
-            let by = def.functional_by.as_deref() == Some("object_type");
+            let by = def.functional_by.is_some();
             let slot = def.functional || by;
             if !slot && def.exclusive_values.is_empty() && !def.boolean_completeness {
                 return Ok(frame);
@@ -709,18 +979,13 @@ impl Context<'_> {
                         .insert(member, (subject.key(), value.predicate_ref.clone()));
                 }
                 if by {
-                    // The partition is the object's Concept Type lineage.
-                    let partition = match Endpoint::from_json(&value.object) {
-                        Ok(Endpoint::Local(id)) => match self.load(id).await?.as_deref() {
-                            Some(Element::Concept(concept)) => self.env.lineage(
-                                crate::schema::SymbolKind::ConceptType,
-                                &concept.schema_ref,
-                            ),
-                            _ => String::new(),
-                        },
-                        _ => String::new(),
-                    };
+                    let partition = self.partition_of(&def, &value.object).await?;
                     frame.partitions.insert(member, partition);
+                }
+                if let Ok(object) =
+                    Endpoint::from_json(&self.canonical_endpoint(&value.object).await?)
+                {
+                    frame.values.insert(member, object.key());
                 }
                 objects.insert(member, value.object.clone());
             }
@@ -973,6 +1238,7 @@ impl Context<'_> {
                     ledger,
                     precedence: None,
                     slot_leading: None,
+                    slot_status: BeliefStatus::Insufficient,
                     policy: policy.clone(),
                 });
             }
@@ -997,7 +1263,12 @@ impl Context<'_> {
                                 && !beliefs[i].ledger.unverified_dependency
                         })
                         .collect();
-                    if supported.len() < 2 {
+                    let values: Vec<String> = frame
+                        .members
+                        .iter()
+                        .map(|member| frame.value(*member))
+                        .collect();
+                    if supported.iter().all(|&i| values[i] == values[supported[0]]) {
                         continue;
                     }
                     let support_rows = |i: usize| -> Vec<&Row> {
@@ -1009,27 +1280,31 @@ impl Context<'_> {
                             })
                             .collect()
                     };
-                    let winner = if policy.precedence {
-                        precedence(&supported, |i| {
-                            support_rows(i)
-                                .into_iter()
-                                .map(|r| Support {
-                                    contexts: &r.contexts,
-                                    first_person: frame.subject_keys.contains(&r.timed.actor)
-                                        && matches!(r.mode.as_str(), "stated" | "observed"),
-                                    by_subject: frame.subject_keys.contains(&r.timed.actor),
-                                    observed: r.mode == "observed",
-                                    start_key: &r.timed.start_key,
-                                })
-                                .collect()
-                        })
+                    let resolution = if policy.precedence {
+                        precedence(
+                            &supported,
+                            |i| values[i].clone(),
+                            |i| {
+                                support_rows(i)
+                                    .into_iter()
+                                    .map(|r| Support {
+                                        contexts: &r.contexts,
+                                        first_person: frame.subject_keys.contains(&r.timed.actor)
+                                            && matches!(r.mode.as_str(), "stated" | "observed"),
+                                        by_subject: frame.subject_keys.contains(&r.timed.actor),
+                                        observed: r.mode == "observed",
+                                        start_key: &r.timed.start_key,
+                                    })
+                                    .collect()
+                            },
+                        )
                     } else {
-                        None
+                        Resolution {
+                            frontier: supported.clone(),
+                            ..Default::default()
+                        }
                     };
-                    let ids: Vec<String> = supported
-                        .iter()
-                        .map(|&i| frame.members[i].to_string())
-                        .collect();
+                    let id_of = |i: usize| frame.members[i].to_string();
                     // Leading compares eligible independent roots (§27.2), never
                     // the numeric support a structural policy does not have.
                     let roots: Vec<usize> = beliefs
@@ -1037,46 +1312,71 @@ impl Context<'_> {
                         .map(|b| b.ledger.support_groups.len())
                         .collect();
                     for &i in &supported {
-                        let me = frame.members[i].to_string();
-                        match winner {
-                            Some((rule, won)) if won == i => {
-                                beliefs[i].precedence = Some(serde_json::json!({
-                                    "rule": rule,
-                                    "prevailed_over": ids.iter().filter(|id| **id != me).collect::<Vec<_>>(),
-                                }));
-                            }
-                            Some((rule, won)) => {
-                                let belief = &mut beliefs[i];
-                                belief.status = BeliefStatus::Uncertain;
-                                belief.ledger.reasons.push("outranked");
-                                belief.precedence = Some(serde_json::json!({
-                                    "rule": rule,
-                                    "outranked_by": frame.members[won].to_string(),
-                                }));
-                            }
-                            None => {
-                                // Leading over the final conflict set: a tie
-                                // between the values is `none` (§21.11).
-                                let best_rival = supported
+                        if let Some((rule, dominators)) = resolution.eliminated.get(&i) {
+                            // Never `rejected`: no opposition was asserted.
+                            let belief = &mut beliefs[i];
+                            belief.status = BeliefStatus::Uncertain;
+                            belief.ledger.reasons.push("outranked");
+                            belief.precedence = Some(serde_json::json!({
+                                "rule": rule,
+                                "outranked_by": match dominators[..] {
+                                    [one] => Json::from(id_of(one)),
+                                    _ => dominators.iter().map(|&d| id_of(d)).collect(),
+                                },
+                            }));
+                        } else if let Some(rule) = resolution.decided_by {
+                            // One value is left, so no conflict is: every
+                            // candidate holding it keeps its own status.
+                            beliefs[i].precedence = Some(serde_json::json!({
+                                "rule": rule,
+                                "prevailed_over": supported
                                     .iter()
-                                    .filter(|&&j| j != i)
-                                    .map(|&j| roots[j])
-                                    .max()
-                                    .unwrap_or(0);
-                                let belief = &mut beliefs[i];
-                                belief.slot_leading = Some(match roots[i].cmp(&best_rival) {
-                                    std::cmp::Ordering::Greater => "support",
-                                    std::cmp::Ordering::Less => "opposition",
-                                    std::cmp::Ordering::Equal => "none",
-                                });
-                                belief.status = BeliefStatus::Contested;
-                                belief.ledger.conflict_refs =
-                                    ids.iter().filter(|id| **id != me).cloned().collect();
-                                belief.ledger.conflict_reasons = vec![frame.reason.to_string()];
-                            }
+                                    .filter(|&&j| !resolution.frontier.contains(&j))
+                                    .map(|&j| id_of(j))
+                                    .collect::<Vec<_>>(),
+                            }));
+                        } else {
+                            // Leading over the final conflict set: a tie
+                            // between the values is `none` (§21.11).
+                            let rivals: Vec<usize> = resolution
+                                .frontier
+                                .iter()
+                                .copied()
+                                .filter(|&j| values[j] != values[i])
+                                .collect();
+                            let best_rival = rivals.iter().map(|&j| roots[j]).max().unwrap_or(0);
+                            let belief = &mut beliefs[i];
+                            belief.slot_leading = Some(match roots[i].cmp(&best_rival) {
+                                std::cmp::Ordering::Greater => "support",
+                                std::cmp::Ordering::Less => "opposition",
+                                std::cmp::Ordering::Equal => "none",
+                            });
+                            belief.status = BeliefStatus::Contested;
+                            belief.ledger.conflict_refs =
+                                rivals.iter().map(|&j| id_of(j)).collect();
+                            belief.ledger.conflict_reasons = vec![frame.reason.to_string()];
                         }
                     }
                 }
+            }
+            // Each candidate names the slot it competes in: its partition
+            // under `functional_by`, and itself where the predicate keeps no
+            // slot (§47.3).
+            let slot_statuses: Vec<BeliefStatus> = (0..beliefs.len())
+                .map(|i| {
+                    if !frame.slot_lines {
+                        return summarize([beliefs[i].status]);
+                    }
+                    let mine = frame.partition(frame.members[i]);
+                    summarize(
+                        (0..beliefs.len())
+                            .filter(|&j| frame.partition(frame.members[j]) == mine)
+                            .map(|j| beliefs[j].status),
+                    )
+                })
+                .collect();
+            for (belief, slot_status) in beliefs.iter_mut().zip(slot_statuses) {
+                belief.slot_status = slot_status;
             }
             Ok(beliefs)
         })
@@ -1458,10 +1758,10 @@ fn classify(support: f64, opposition: f64, ledger: &Ledger, policy: &Policy) -> 
 
 /// Renders a slot projection: the conflict set, not a winner (§47.3).
 ///
-/// `accepted_values` is a list rather than a value on purpose: a functional
-/// slot with two accepted candidates is a contradiction the caller has to see,
-/// and collapsing it to one would be the engine picking a winner nobody
-/// authorized.
+/// `accepted_values` is a list rather than a value on purpose: a predicate
+/// that keeps several values, or a `functional_by` slot with several
+/// partitions, has several accepted ones, and collapsing them to one would be
+/// the engine picking a winner nobody authorized.
 ///
 /// `status` leads, because §47.4 asks a grounded empty slot to answer
 /// `insufficient` with an empty `accepted_values` rather than force the Agent
@@ -1473,30 +1773,8 @@ fn classify(support: f64, opposition: f64, ledger: &Ledger, policy: &Policy) -> 
 /// Which side leads is each candidate projection's own `leading`.
 pub fn slot_to_json(subject: &Endpoint, predicate: &str, slot: &Slot) -> Json {
     let beliefs = &slot.candidates;
-    let accepted: Vec<String> = beliefs
-        .iter()
-        .filter(|belief| belief.status == BeliefStatus::Accepted)
-        .filter_map(|belief| belief.proposition.map(|id| id.to_string()))
-        .collect();
-    let contested = beliefs
-        .iter()
-        .any(|belief| belief.status == BeliefStatus::Contested);
-
-    // §47.3's four statuses, decided over the slot rather than over any one
-    // candidate. Two accepted values in one slot is a contradiction, so it is
-    // `contested` even though each candidate on its own was accepted.
-    let status = if contested {
-        BeliefStatus::Contested
-    } else if !accepted.is_empty() {
-        BeliefStatus::Accepted
-    } else if beliefs
-        .iter()
-        .any(|belief| belief.status != BeliefStatus::Insufficient)
-    {
-        BeliefStatus::Uncertain
-    } else {
-        BeliefStatus::Insufficient
-    };
+    let accepted = &slot.accepted_values;
+    let status = summarize(beliefs.iter().map(|belief| belief.status));
     let mut reasons: Vec<String> = beliefs
         .iter()
         .flat_map(Belief::uncertainty_reasons)
@@ -1504,7 +1782,7 @@ pub fn slot_to_json(subject: &Endpoint, predicate: &str, slot: &Slot) -> Json {
     reasons.sort();
     reasons.dedup();
 
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "status": status,
         "basis": slot.basis,
         // The reference shape §8 fixes, never the engine's internal endpoint
@@ -1531,7 +1809,11 @@ pub fn slot_to_json(subject: &Endpoint, predicate: &str, slot: &Slot) -> Json {
             "accepted_count": accepted.len(),
             "warnings": slot.warnings,
         },
-    })
+    });
+    if let Some(partition) = &slot.partition {
+        out["partition"] = Json::from(partition.as_str());
+    }
+    out
 }
 
 /// One subject-predicate slot, projected (§47.2).
@@ -1539,6 +1821,10 @@ pub struct Slot {
     /// The coordinates it ran under, reported whether or not any candidate
     /// exists.
     pub basis: anda_kip::ProjectionBasis,
+    /// The object of each accepted candidate (§47.3).
+    pub accepted_values: Vec<Json>,
+    /// The partition argument the query wrote, echoed (§47.1).
+    pub partition: Option<String>,
     /// Every Proposition competing for the slot, each projected.
     pub candidates: Vec<Belief>,
     /// What this engine could not do while deciding the slot.

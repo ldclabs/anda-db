@@ -992,7 +992,8 @@ fn search_pattern(input: &str, variable: String) -> Parsed<'_, SearchPattern> {
     ))
 }
 
-/// `BELIEF <target>` or `BELIEF SLOT (subject, predicate)`, after `BELIEF`.
+/// `BELIEF <target>` or `BELIEF SLOT (subject, predicate [, partition])`,
+/// after `BELIEF`.
 fn belief_clause(input: &str, variable: String, flavor: Flavor) -> Parsed<'_, WhereClause> {
     let Some(input) = eat(input, &["SLOT"]) else {
         return map(belief_target(input, flavor), |target| WhereClause::Belief {
@@ -1004,6 +1005,10 @@ fn belief_clause(input: &str, variable: String, flavor: Flavor) -> Parsed<'_, Wh
     let (rest, subject) = proposition_subject(rest, flavor)?;
     let (rest, ()) = symbol(rest, ',')?;
     let (rest, predicate) = pred_atom(rest)?;
+    let (rest, partition) = match symbol(rest, ',') {
+        Ok((rest, ())) => map(symbol_ref(trivia(rest)), Some)?,
+        Err(_) => (rest, None),
+    };
     let (rest, ()) = symbol(rest, ')')?;
     Ok((
         rest,
@@ -1011,6 +1016,7 @@ fn belief_clause(input: &str, variable: String, flavor: Flavor) -> Parsed<'_, Wh
             variable,
             subject,
             predicate,
+            partition,
         },
     ))
 }
@@ -1086,6 +1092,7 @@ pub(crate) fn where_variables<'a>(clauses: &'a [WhereClause], visit: &mut impl F
                 variable,
                 subject,
                 predicate,
+                partition: _,
             } => {
                 visit(variable);
                 term_variables(subject, visit);
@@ -1416,7 +1423,51 @@ mod tests {
             WhereClause::Proposition { variable: None, .. }
         ));
         assert!(matches!(clauses[8], WhereClause::Belief { .. }));
-        assert!(matches!(clauses[9], WhereClause::BeliefSlot { .. }));
+        assert!(matches!(
+            clauses[9],
+            WhereClause::BeliefSlot {
+                partition: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_belief_slot_may_select_one_partition() {
+        fn parse_one(input: &str) -> Option<WhereClause> {
+            where_block(input, Flavor::Kql)
+                .ok()
+                .map(|(_, mut clauses)| clauses.remove(0))
+        }
+        for (input, expected) in [
+            (
+                r#"{ ?slot BELIEF SLOT (:alice, "prefers", "color_scheme") }"#,
+                SymbolRef::Name("color_scheme".into()),
+            ),
+            (
+                r#"{ ?slot BELIEF SLOT (:alice, "prefers", :partition) }"#,
+                SymbolRef::Param("partition".into()),
+            ),
+        ] {
+            let clause = parse_one(input).unwrap();
+            let WhereClause::BeliefSlot { partition, .. } = &clause else {
+                panic!("expected a slot");
+            };
+            assert_eq!(partition.as_ref(), Some(&expected));
+            let json = serde_json::to_value(&clause).unwrap();
+            assert_eq!(serde_json::from_value::<WhereClause>(json).unwrap(), clause);
+        }
+        // The two-argument tree keeps the wire form it always had.
+        let two = parse_one(r#"{ ?slot BELIEF SLOT (:alice, "prefers") }"#).unwrap();
+        let json = serde_json::to_value(&two).unwrap();
+        assert!(json["BeliefSlot"].get("partition").is_none(), "{json}");
+        for refused in [
+            r#"{ ?slot BELIEF SLOT (:alice, "prefers", ?x) }"#,
+            r#"{ ?slot BELIEF SLOT (:alice, "prefers", ) }"#,
+            r#"{ ?slot BELIEF SLOT (:alice, "prefers", "a", "b") }"#,
+        ] {
+            assert!(parse_one(refused).is_none(), "{refused}");
+        }
     }
 
     #[test]

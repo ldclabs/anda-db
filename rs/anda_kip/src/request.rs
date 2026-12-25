@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::ast::{Command, CommandType, Json, Map};
+use crate::control::ControlOperation;
 use crate::error::{ErrorObject, KipError, KipErrorCode};
 use crate::parser::{MAX_KIP_BATCH_COMMANDS, parse_kip, validate_ast_numbers, validate_shape};
 
@@ -612,6 +613,10 @@ pub struct Operation {
     /// A pre-parsed command, where the runtime advertises the capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ast: Option<Command>,
+    /// A structured control-plane or audit operation, where the runtime
+    /// advertises `control_operations` (§73.2). It has no textual form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ControlOperation>,
     /// Operation-local parameter bindings.
     ///
     /// Parameters are structurally bound to complete value positions, never
@@ -650,6 +655,15 @@ impl Operation {
         }
     }
 
+    /// Builds a structured CONTROL operation (Spec §73.2).
+    pub fn control(control: ControlOperation) -> Self {
+        Self {
+            language: Some(CommandType::Control),
+            control: Some(control),
+            ..Default::default()
+        }
+    }
+
     /// Names this operation for correlation in the response.
     pub fn with_op_id(mut self, op_id: impl Into<String>) -> Self {
         self.op_id = Some(op_id.into());
@@ -664,22 +678,30 @@ impl Operation {
 
     /// Checks the operation's own shape.
     pub fn validate(&self) -> Result<(), KipError> {
-        match (&self.command, &self.ast) {
-            (Some(command), None) if !command.trim().is_empty() => {}
-            (Some(_), None) => {
+        match (&self.command, &self.ast, &self.control) {
+            (Some(command), None, None) if !command.trim().is_empty() => {}
+            (Some(_), None, None) => {
                 return Err(KipError::invalid_request_envelope(
                     "an operation's command must not be empty",
                 ));
             }
-            (None, Some(ast)) => validate_ast_numbers(ast)?,
-            (Some(_), Some(_)) => {
+            // A host can build this in memory; it has no wire form.
+            (None, Some(Command::Control(_)), None) => {
                 return Err(KipError::invalid_request_envelope(
-                    "an operation carries either `command` text or a pre-parsed `ast`, never both",
+                    "a CONTROL operation is carried by `control`, never as an `ast`",
                 ));
             }
-            (None, None) => {
+            (None, Some(ast), None) => validate_ast_numbers(ast)?,
+            (None, None, Some(control)) => control.validate()?,
+            (None, None, None) => {
                 return Err(KipError::invalid_request_envelope(
-                    "an operation must carry either `command` text or a pre-parsed `ast`",
+                    "an operation must carry `command` text, a pre-parsed `ast` or a `control` \
+                     payload",
+                ));
+            }
+            _ => {
+                return Err(KipError::invalid_request_envelope(
+                    "an operation carries exactly one of `command`, `ast` and `control`",
                 ));
             }
         }
@@ -713,9 +735,10 @@ impl Operation {
     /// [`Operation::parse`] for an operation [`Operation::validate`] has
     /// already admitted.
     fn parse_checked(&self) -> Result<Command, KipError> {
-        let command = match (&self.command, &self.ast) {
-            (Some(text), _) => parse_kip(text)?,
-            (None, Some(ast)) => {
+        let command = match (&self.command, &self.ast, &self.control) {
+            (Some(text), _, _) => parse_kip(text)?,
+            (None, None, Some(control)) => Command::Control(control.clone()),
+            (None, Some(ast), _) => {
                 // A supplied AST skipped the parser, and with it every rule the
                 // grammar enforces while reading. Re-check them here, or the
                 // `ast` form becomes a way to hand an engine exactly the
@@ -724,7 +747,7 @@ impl Operation {
                 validate_shape(ast)?;
                 ast.clone()
             }
-            (None, None) => unreachable!("validate rejected the empty operation"),
+            (None, None, None) => unreachable!("validate rejected the empty operation"),
         };
 
         if let Some(declared) = self.language {

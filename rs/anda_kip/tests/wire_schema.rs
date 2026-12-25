@@ -382,6 +382,31 @@ fn exhaustive_request() -> Value {
         {
           "op_id": "op-2",
           "command": "DESCRIBE PRIMER"
+        },
+        {
+          "op_id": "op-3",
+          "language": "META",
+          "ast": { "Meta": { "Describe": "Protocol" } }
+        },
+        {
+          "op_id": "op-4",
+          "language": "CONTROL",
+          "control": { "action": "read_exposures", "after_seq": 3, "limit": 10, "cursor": "7" }
+        },
+        {
+          "op_id": "op-5",
+          "language": "CONTROL",
+          "control": { "action": "promote_draft", "kind": "PredicateType", "from": "diet", "to": "kip://x/y@1.0.0/diet" }
+        },
+        {
+          "op_id": "op-6",
+          "language": "CONTROL",
+          "control": {
+            "action": "set_quarantine",
+            "target_ref": { "type": "Person", "key": "alice" },
+            "quarantined": true,
+            "reason": "under review"
+          }
         }
       ],
       "parameters": { "shared": true },

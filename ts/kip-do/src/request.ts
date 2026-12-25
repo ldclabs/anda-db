@@ -13,8 +13,9 @@ import { canonicalJson, isJsonMap } from './json.js'
 import { KipError } from './errors.js'
 import type { RequestContext } from './governance/index.js'
 import type { JsonMap } from './json.js'
+import { parseControl, type ControlOperation } from './control-operation.js'
 import type { Command } from './kip/ast.js'
-import { parseKip } from './kip/parser.js'
+import { parseAst, parseKip } from './kip/parser.js'
 import { checkIngest, type IngestContext } from './kml/index.js'
 import { capabilityState, KIP_VERSION } from './meta/capabilities.js'
 import type { HostCapabilities } from './meta/host.js'
@@ -44,6 +45,88 @@ const ON_ERRORS = ['stop', 'continue'] as const
 /** Exported for the same reason as {@link ExecutionMode}. */
 export type OnError = (typeof ON_ERRORS)[number]
 
+/** The language families an operation may declare (§73.1). */
+const LANGUAGES = ['KQL', 'KML', 'META', 'CONTROL'] as const
+export type KipLanguage = (typeof LANGUAGES)[number]
+
+/**
+ * What one operation runs: exactly one of command text, an executable AST and a
+ * structured CONTROL payload (§73.2).
+ */
+export interface KipPayload {
+  /** Optional declared language. What was sent decides; a label that disagrees is refused. */
+  language?: KipLanguage
+  command?: string
+  /** The executable AST `@ldclabs/kip-lang` lowers a command to. */
+  ast?: Command
+  control?: ControlOperation
+}
+
+/** One operation of a request (§73). */
+export interface KipOperation extends KipPayload {
+  op_id?: string
+  parameters?: JsonMap
+  idempotency_key?: string
+  extensions?: JsonMap
+  options?: { extensions?: JsonMap }
+}
+
+/** What an operation turned out to be. */
+export type ParsedOperation = Command | { Control: ControlOperation }
+
+/**
+ * Reads one operation's payload, whichever form it came in.
+ *
+ * The parsed semantics decide what runs, never the caller's `language` label:
+ * a declared language that disagrees with them is an error rather than a hint
+ * (§73.1).
+ */
+export function parseOperation(operation: KipPayload): ParsedOperation {
+  const parsed: ParsedOperation =
+    operation.control !== undefined
+      ? { Control: parseControl(operation.control) }
+      : operation.ast !== undefined
+        ? parseAst(operation.ast)
+        : parseKip(operation.command ?? '')
+  const actual: KipLanguage =
+    'Control' in parsed ? 'CONTROL' : 'Kql' in parsed ? 'KQL' : 'Kml' in parsed ? 'KML' : 'META'
+  if (operation.language !== undefined && operation.language !== actual) {
+    throw new KipError(
+      'LanguageMismatch',
+      `the operation declares ${operation.language} but the command is ${actual}`,
+    )
+  }
+  return parsed
+}
+
+/** Checks which payload an operation carries, before any is parsed (§73.2). */
+function checkPayload(operation: KipOperation): void {
+  if (!isJsonMap(operation as unknown)) {
+    throw new KipError('InvalidRequestEnvelope', 'an operation is an object')
+  }
+  const carried = (['command', 'ast', 'control'] as const).filter((name) => operation[name] !== undefined)
+  if (carried.length !== 1) {
+    throw new KipError(
+      'InvalidRequestEnvelope',
+      carried.length === 0
+        ? 'an operation must carry `command` text, a pre-parsed `ast` or a `control` payload'
+        : 'an operation carries exactly one of `command`, `ast` and `control`',
+    )
+  }
+  if (operation.command !== undefined && (typeof operation.command !== 'string' || operation.command.trim() === '')) {
+    throw new KipError('InvalidRequestEnvelope', "an operation's command must not be empty")
+  }
+  if (operation.language !== undefined && !LANGUAGES.includes(operation.language)) {
+    throw new KipError(
+      'InvalidRequestEnvelope',
+      `operation.language is one of ${LANGUAGES.join(', ')}, not ${JSON.stringify(operation.language)}`,
+    )
+  }
+  // A malformed structured payload is a malformed request, as the wire schema
+  // has it: no operation of the batch runs beside it.
+  if (operation.control !== undefined) parseControl(operation.control)
+}
+
 /** The request envelope this object reads (Spec §71). */
 export interface KipRequestEnvelope {
   kip?: string
@@ -59,14 +142,7 @@ export interface KipRequestEnvelope {
   read?: ReadOptions
   ingest?: IngestContext
   preconditions?: { space_seq?: number; schema_environment_version?: number }
-  operations?: {
-    op_id?: string
-    command?: string
-    parameters?: JsonMap
-    idempotency_key?: string
-    extensions?: JsonMap
-    options?: { extensions?: JsonMap }
-  }[]
+  operations?: KipOperation[]
   parameters?: JsonMap
   context?: RequestContext
   requires?: Record<string, boolean>
@@ -117,7 +193,7 @@ function criticalExtensions(envelope: KipRequestEnvelope): string[] {
  * (§20.16). It is what an ingestion context mints into (§71.1); the Rust
  * engine's `Command::opens_write_transaction`.
  */
-function opensWriteTransaction(command: Command): boolean {
+function opensWriteTransaction(command: ParsedOperation): boolean {
   if (!('Kml' in command)) return false
   const clauses = command.Kml.clauses
   return !(clauses.length === 1 && 'Define' in clauses[0]!)
@@ -180,6 +256,7 @@ export function checkEnvelope(envelope: KipRequestEnvelope, space: EnvelopeSpace
         'sequence or atomic — operations[] is a batch, not a transaction',
     )
   }
+  operations.forEach(checkPayload)
   const seen = new Set<string>()
   for (const operation of operations) {
     if (operation.op_id === undefined) continue
@@ -363,7 +440,7 @@ export function checkEnvelope(envelope: KipRequestEnvelope, space: EnvelopeSpace
     let writes = 0
     for (const operation of operations) {
       try {
-        if (opensWriteTransaction(parseKip(operation.command ?? ''))) writes += 1
+        if (opensWriteTransaction(parseOperation(operation))) writes += 1
       } catch {
         allParsed = false
       }

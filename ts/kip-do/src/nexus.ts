@@ -44,7 +44,7 @@ import type {
 } from './cognitive.js'
 import { isJsonMap } from './json.js'
 import { lineageText as lineageOf } from './schema/symbol.js'
-import { parseElementId } from './id.js'
+import { parseElementId, tryParseElementId } from './id.js'
 import { resourceOfElement } from './governance/index.js'
 import type { ConceptRow, ElementVersionRow } from './store/rows.js'
 import { publishControl, type ControlRecord } from './control.js'
@@ -81,6 +81,7 @@ import {
   type Permission,
   type PrincipalGroupRow,
   type PrincipalRow,
+  type ResourceContext,
 } from './governance/index.js'
 import {
   kmlPermissions,
@@ -99,6 +100,12 @@ import { executeMeta, type MetaContext } from './meta/index.js'
 import { capabilityState } from './meta/capabilities.js'
 import { type HostCapabilities, validateHostCapabilities } from './meta/host.js'
 import { repairRecording as runRepair, type RecordingRepair } from './repair.js'
+import {
+  controlResult,
+  type ControlAnswer,
+  type ControlOperation,
+  type ControlTarget,
+} from './control-operation.js'
 import {
   readExposures as runReadExposures,
   recordExposures as runRecordExposures,
@@ -143,6 +150,8 @@ import {
   type GroupDraft,
   type PolicyDraft,
   type SpaceRow,
+  State,
+  type Element,
 } from './store/index.js'
 import { canonicalJson } from './json.js'
 import { sha256Text, sha3_256Text } from './digest.js'
@@ -198,10 +207,12 @@ const SUPERSEDED_BUNDLED = new Map<string, readonly string[]>([
   ['kip://profiles/cognitive-memory@2.0.0', [
     'sha256:734aa0fd93b6258d433a6f71915d9d5118552e2ea0458a3050d368dcfcc1d1b3',
     'sha256:6639aa468d8728a7adf42ae4a306394a06ed69906ee8e29c87c25c06a6a6dd9c',
+    'sha256:d9ac14b97268297c5c6718e2a88f21ff3dea36697329bd83c13226fe9216b32e',
   ]],
   ['kip://domains/general@1.0.0', [
     'sha256:454f59b9d54dbeded59a24e167e5c5cbf880e015622ba7b713d43ab521e55b87',
     'sha256:ef27799f6aa0b4960103af8a61334ed40e5452ce69eca1bdcba89d390782253f',
+    'sha256:fb3b3d9f4dc043515f4f327c7a459548bafd5854c7fee8bee11b9fdd2eac2c04',
   ]],
 ])
 
@@ -571,6 +582,7 @@ export class CognitiveNexus {
     kind: 'ConceptType' | 'PredicateType',
     from: string,
     to: string,
+    journal: { idempotencyKey?: string; requestDigest?: string } = {},
   ): Outcome {
     const env = this.environment(space)
     const prefix = `${DRAFT_PACKAGE_REF}/`
@@ -628,9 +640,9 @@ export class CognitiveNexus {
     const version = env.version + 1
     this.resolveEnvironment(version, lock)
     return this.commitEnvironment(space, lock, {
-      promoted,
+      ...promoted,
       schema_environment_version: version,
-    })
+    }, journal)
   }
 
   /**
@@ -1182,17 +1194,7 @@ export class Session {
       // leave the work it asked for undone — silently, since the response
       // looks ordinary. An empty stored digest is a transaction journaled
       // before this check existed; those replay as they did.
-      if (
-        replayed.request_digest !== '' &&
-        replayed.request_digest !== journal.requestDigest
-      ) {
-        throw errors.idempotencyConflict(
-          `idempotency key ${JSON.stringify(options.idempotencyKey)} already ` +
-            `committed transaction ${replayed.tx_id} for a different request; ` +
-            `a key names one piece of work, and reusing it for another would ` +
-            `answer this one with that one's receipt`,
-        )
-      }
+      requireSameRequest(replayed, options.idempotencyKey!, journal.requestDigest!)
       return replay(replayed)
     }
 
@@ -2221,6 +2223,10 @@ export class Session {
     return this.governed(space, 'manage_policy', () => {
       const policy = policyFromSettings({ ...settings, policy: name })
       policy.explicit_selection = false
+      // `include` is what one read turned on (§49); in a published policy the
+      // admitted modes are simply the policy's own.
+      policy.modes = [...new Set([...policy.modes, ...(policy.include ?? [])])]
+      delete policy.include
       const config = this.nexus.store.controlAt(space, 'projection')!
         .value as JsonMap
       config[name] = policy as unknown as Json
@@ -2414,6 +2420,144 @@ export class Session {
     )
   }
 
+  /**
+   * Runs one structured CONTROL operation (§73.2).
+   *
+   * A write is authorized before a replay is looked up: a caller who could not
+   * run the operation cannot learn what it did. An outstanding approval does
+   * not refuse at that point — the operation itself asks for it, and a replay
+   * of finished work needs none.
+   */
+  control(operation: ControlOperation, idempotencyKey?: string): ControlAnswer {
+    const space = this.nexus.space
+    if (operation.action === 'read_exposures') {
+      const page = this.readExposures({
+        after_seq: operation.after_seq,
+        limit: operation.limit,
+        cursor: operation.cursor,
+      })
+      return {
+        read: { entries: page.records!, next_cursor: page.next_cursor!, cursor: page.cursor! },
+        snapshotSeq: this.nexus.store.currentSeq(space),
+      }
+    }
+    if (operation.action === 'erasure_plan') {
+      throw errors.unsupportedCapability(
+        'this engine validates ErasurePlans and executes none; control_operations lists the ' +
+          'actions it serves',
+      )
+    }
+    return this.nexus.transact(() => {
+      const { store } = this.nexus
+      const authority = this.effectiveAuthority(space)
+      const target = this.authorizeControl(authority, space, operation)
+      const journal = {
+        idempotencyKey: scopedIdempotencyKey(this.auth.principal_id, idempotencyKey ?? ''),
+        requestDigest: sha3_256Text(canonicalJson({ control: operation as unknown as Json })),
+      }
+      const recorded = store.transactionByKey(space, journal.idempotencyKey)
+      if (recorded !== null) {
+        requireSameRequest(recorded, idempotencyKey!, journal.requestDigest)
+        return controlAnswer(recorded, replay(recorded))
+      }
+
+      const begin = () =>
+        new Transaction(store, space, this.nexus.environment(space), this.origin(), false, authority, this.auth)
+      // Work already done (§32.8): no sequence, and journaled only when a
+      // resend under its key must find it again.
+      const noEffect = (result: JsonMap): ControlAnswer => {
+        const tx = begin()
+        tx.result = result
+        const outcome = tx.commit(journal.idempotencyKey, journal.requestDigest)
+        return { outcome, result, transactionClass: 'governance' }
+      }
+      const committed = (txId: string): ControlAnswer => {
+        const row = store.transaction(txId)
+        if (row === null) throw errors.internalError(`${txId} committed without a journal row`)
+        return controlAnswer(row, { ...replay(row), warnings: [] })
+      }
+      switch (operation.action) {
+        case 'set_quarantine': {
+          const element = target!
+          const id: ElementId = { kind: element.kind, seq: element.row.id }
+          const result: JsonMap = {
+            target_ref: { id: formatElementId(id) },
+            quarantined: operation.quarantined,
+          }
+          if (operation.quarantined === (element.row.state === State.QUARANTINED)) return noEffect(result)
+          const cx: ElementGovernanceContext = {
+            store, space, authority, auth: this.auth, journal: { ...journal, result },
+          }
+          return committed(operation.quarantined ? quarantine(cx, id, operation.reason ?? '') : release(cx, id))
+        }
+        case 'promote_draft': {
+          const approvals = this.gate(authority, ['manage_schema'])
+          const outcome = this.nexus.promoteDraftSymbol(space, operation.kind, operation.from, operation.to, journal)
+          this.consume(approvals)
+          return committed(outcome.tx_id)
+        }
+        case 'repair_recording': {
+          const repaired = runRepair({ store, authority, auth: this.auth, begin, journal }, space, operation.repair)
+          const { receipt, replayed: _replayed, ...result } = repaired
+          // Without a receipt, the same repair was already on record (§57.8).
+          return isJsonMap(receipt) ? committed(String(receipt.tx_id)) : noEffect(result)
+        }
+      }
+    })
+  }
+
+  /**
+   * Whether the caller may run this operation at all, and the element it
+   * targets when it targets one.
+   */
+  private authorizeControl(
+    authority: EffectiveAuthority,
+    space: string,
+    operation: Exclude<ControlOperation, { action: 'read_exposures' | 'erasure_plan' }>,
+  ): Element | null {
+    const allow = (permission: Permission, resource: ResourceContext): void =>
+      requirePermittedForReplay(authority.authorize(permission, resource, this.auth))
+    if (operation.action === 'promote_draft') {
+      allow('manage_schema', spaceResource())
+      return null
+    }
+    if (operation.action === 'repair_recording') {
+      for (const ref of operation.repair.invalidated_refs) {
+        allow('repair_recording', resourceOfElement(this.controlTarget(authority, space, { id: ref })))
+      }
+      return null
+    }
+    const element = this.controlTarget(authority, space, operation.target_ref)
+    allow('quarantine', resourceOfElement(element))
+    return element
+  }
+
+  /**
+   * The element a CONTROL payload names, existence-neutrally: one the caller
+   * may not discover answers as one that is not there.
+   */
+  private controlTarget(authority: EffectiveAuthority, space: string, target: ControlTarget): Element {
+    const { store } = this.nexus
+    let id: ElementId | null
+    if ('id' in target) {
+      id = tryParseElementId(target.id)
+    } else {
+      const env = this.nexus.environment(space)
+      const lineage = env.lineage('ConceptType', env.resolveSymbolText('ConceptType', target.type, 'read'))
+      const found = store.conceptByKey(space, env.lineagesOf('ConceptType', lineage), target.key)
+      id = found === null ? null : { kind: 'Concept', seq: found.id }
+    }
+    const element = id === null ? null : store.load(id)
+    if (
+      element === null || element.row.space !== space ||
+      element.row.state === State.PURGED || element.row.state === State.PENDING ||
+      authority.mayRead(element, this.auth) === null
+    ) {
+      throw errors.notFoundOrNotVisible('the control target is unavailable')
+    }
+    return element
+  }
+
   private governanceContext(space: string): ElementGovernanceContext {
     return {
       store: this.nexus.store,
@@ -2546,6 +2690,23 @@ function requirePermittedForReplay(decision: Authorization): void {
   requirePermitted(decision)
 }
 
+/** Refuses a key spent on other work (§34.4). */
+function requireSameRequest(recorded: TransactionRow, key: string, digest: string): void {
+  if (recorded.request_digest === '' || recorded.request_digest === digest) return
+  throw errors.idempotencyConflict(
+    `idempotency key ${JSON.stringify(key)} already ` +
+      `committed transaction ${recorded.tx_id} for a different request; ` +
+      `a key names one piece of work, and reusing it for another would ` +
+      `answer this one with that one's receipt`,
+  )
+}
+
+const controlAnswer = (row: TransactionRow, outcome: Outcome): ControlAnswer => ({
+  outcome,
+  result: controlResult(row.result as Json),
+  transactionClass: row.transaction_class,
+})
+
 /**
  * The outcome a recorded transaction produced, handed back on a resend.
  *
@@ -2577,7 +2738,7 @@ function replay(row: TransactionRow): Outcome {
     actor_binding_id: result.actor_binding_id ?? null,
     // A schema operation answers with its result, and a replay answers the
     // same (§20.16, §34).
-    ...(isJsonMap(row.result) && ('ref' in row.result || 'promoted' in row.result)
+    ...(isJsonMap(row.result) && ('ref' in row.result || 'from' in row.result)
       ? { result: row.result }
       : {}),
     warnings: [

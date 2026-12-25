@@ -2,7 +2,7 @@
 
 Use this reference for KIP/Brain work, not ordinary document CRUD. KIP protocol
 versions and Cargo package versions are different: the Rust SDK and Nexus
-implement KIP 2.0 (KIP `70ba8f8`) with the vendored
+implement KIP 2.0 (KIP `2c6f42d`) with the vendored
 `cognitive-memory@2.0.0` draft package. Check the checked-out specifications and runtime capabilities
 rather than inferring support from a package version.
 
@@ -56,7 +56,9 @@ support or a configured embedding model. Use the
 [TypeScript engine guide](../../../ts/kip-do/README.md) for its own boundaries
 and host APIs; do not assume Rust/TypeScript host methods are interchangeable.
 Both engines build recording repair (§57.8) and the exposure log (§66.8) as
-host `Session` methods; `memory_interface`, `durable_brain_runtime` and
+host `Session` methods, and serve them with draft promotion and quarantine as
+structured `control` operations (§73.2) that only host code may build;
+`memory_interface`, `durable_brain_runtime` and
 `receiver_fencing` answer `false` until the host declares them with
 `set_host_capabilities` / `setHostCapabilities`.
 
@@ -71,13 +73,16 @@ KIP 1.x data needs the explicit
 not sufficient to migrate the old graph model; collection replacement is
 one-way and should be rehearsed on a backup.
 
-World time (KIP `597db44`): record a changed value as one `ASSERT` with the
+World time: record a changed value as one `ASSERT` with the
 source's `at` and, when known, `valid: {from: ...}` — the new value ends the
 same actor's older open value (§25.4). Use `SUPERSEDING` only when the old
 claim was wrong; a value-only correction may name another value of the same
 slot. Coarse dates are `{earliest, latest}` bounds, never an invented instant.
-Type preference options by their kind (`prefers` is `functional_by:
-"object_type"`); there is no `Preference` type. Use
+Give preference options a kind (`prefers` is `functional_by: "object_kind"`):
+the standard `Choice` type with an immutable `attributes.kind`, or a Concept
+Type per kind; there is no `Preference` type. Read `BELIEF SLOT`
+`accepted_values` as objects (a literal or `{id}`), and pass
+`include_imported: true` when a belief may rest on imported or migrated claims. Use
 `WITH EPISTEMIC {policy: "kip:memory-default"}` for recall that should resolve
 conflicts deterministically, and read `uncertainty.reasons` as codes
 (`temporal_indeterminate`, `outranked`); the policy and `valid_at` are in

@@ -914,13 +914,16 @@ export class Store extends RowStore {
     schema_environment_version: number
     result: Json
     changes: TransactionRow['changes']
+    /** What a resend finds this under; absent for a host call (§34). */
+    idempotency_key?: string
+    request_digest?: string
   }): void {
     this.putTransaction({
       ...entry,
       status: 'committed',
       transaction_class: 'governance',
-      idempotency_key: '',
-      request_digest: '',
+      idempotency_key: entry.idempotency_key ?? '',
+      request_digest: entry.request_digest ?? '',
       semantic_plan_digest: '',
       result_digest: '',
     })

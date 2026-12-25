@@ -2,7 +2,7 @@
 
 [English](anda_kip.md)
 
-追踪 KIP 提交 `70ba8f8`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d9ac14b9…`）以及严格的 UTC 毫秒时间戳契约（§6.5）。有关已实现的契约和能力边界，请参阅 [Cognitive Nexus 文档](anda_cognitive_nexus.zh.md)。
+追踪 KIP 提交 `2c6f42d`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）以及严格的 UTC 毫秒时间戳契约（§6.5）。有关已实现的契约和能力边界，请参阅 [Cognitive Nexus 文档](anda_cognitive_nexus.zh.md)。
 
 `MemoryBundle.symbols` 给出每个层级累积允许的符号。`KIP_BASIC_VOCABULARY_CARD` 提供[基础层词汇卡](../rs/anda_kip/brain/KIPVocabulary-basic.md)。
 
@@ -138,6 +138,9 @@ CURSOR :page
 // 查出当前被采信的信念，以及其争议程度
 ?b BELIEF (:alice, "timezone", ?tz)
 ?slot BELIEF SLOT (:alice, "timezone")
+
+// functional_by 谓词的单个分区
+?slot BELIEF SLOT (:alice, "prefers", "color_scheme")
 ```
 
 `BELIEF` 从不遍历原始路径：分支交替与跳数限定词属于图遍历语法，而信念不会沿着遍历路径自然传导。
@@ -418,7 +421,7 @@ request.validate()?;
 # Ok::<(), anda_kip::KipError>(())
 ```
 
-`Request::validate` 负责校验无需引擎介入即可判定的信封不变式：协议版本有效性、`operations[]` 非空且有界、多操作时显式声明 `execution.mode`、`atomic` 严禁与 `on_error: continue` 混用、`op_id` 全局唯一、每个 operation 仅允许包含 `command` 或 `ast` 之一、参数与摄取绑定名称格式正确。
+`Request::validate` 负责校验无需引擎介入即可判定的信封不变式：协议版本有效性、`operations[]` 非空且有界、多操作时显式声明 `execution.mode`、`atomic` 严禁与 `on_error: continue` 混用、`op_id` 全局唯一、每个 operation 仅允许包含 `command`、`ast`、`control` 之一、参数与摄取绑定名称格式正确。
 
 ### 8.2 执行模式（Execution Modes）
 
@@ -487,10 +490,13 @@ impl Executor for MyNexus {
             Command::Kql(_query) => todo!("run the read"),
             Command::Kml(_statement) => todo!("run the transaction"),
             Command::Meta(_command) => todo!("answer the introspection"),
+            Command::Control(_operation) => todo!("run or refuse the control operation"),
         }
     }
 }
 ```
+
+结构化 CONTROL 载荷（§73.2）以 `Command::Control(ControlOperation)` 交给执行器。它只能来自 `Operation.control`：没有任何文本会解析成它，`ast` 也不能携带它。不提供任何 action 的执行器应返回 `UnsupportedCapability`。AST 类型拒绝未知成员。
 
 内置辅助方法：
 

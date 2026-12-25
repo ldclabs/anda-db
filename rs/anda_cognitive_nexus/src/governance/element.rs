@@ -48,7 +48,8 @@ use super::auth::AuthContext;
 use super::decision::{EffectiveAuthority, ResourceContext};
 use super::{Permission, authority, classification};
 use crate::id::ElementId;
-use crate::store::rows::state;
+use crate::store::rows::{TransactionRow, state};
+use crate::store::space::JournalEntry;
 use crate::store::{Element, Store};
 
 /// The `governance` member holding an element's influence-authority ceiling
@@ -232,6 +233,8 @@ pub fn elevate_authority(
 /// Not a retraction and not an archive: it says *local Governance does not
 /// currently allow ordinary use of this*, which is a statement about this Brain
 /// and not about the source (§39.2).
+///
+/// `entry` names the request this commits under; a host call has none.
 pub fn quarantine(
     store: &Store,
     space_id: &str,
@@ -239,7 +242,8 @@ pub fn quarantine(
     reason: &str,
     authority: &EffectiveAuthority,
     auth: &AuthContext,
-) -> impl Future<Output = Result<(), KipError>> + Send {
+    entry: JournalEntry,
+) -> impl Future<Output = Result<TransactionRow, KipError>> + Send {
     Box::pin(async move {
         let element = readable(store, space_id, id, authority, auth).await?;
         let resource = ResourceContext::of_element(&element);
@@ -270,7 +274,7 @@ pub fn quarantine(
         let reason = reason.to_string();
         let patch =
             |governance: &Json| set_member(governance, QUARANTINE_KEY, Json::from(reason.as_str()));
-        apply(
+        apply_as(
             &Governed {
                 store,
                 space_id,
@@ -285,9 +289,9 @@ pub fn quarantine(
             patch,
             |version| serde_json::json!({"reason": reason, "version": version}),
             approved,
+            entry,
         )
-        .await?;
-        Ok(())
+        .await
     })
 }
 
@@ -298,7 +302,8 @@ pub fn release(
     id: ElementId,
     authority: &EffectiveAuthority,
     auth: &AuthContext,
-) -> impl Future<Output = Result<(), KipError>> + Send {
+    entry: JournalEntry,
+) -> impl Future<Output = Result<TransactionRow, KipError>> + Send {
     Box::pin(async move {
         let element = readable(store, space_id, id, authority, auth).await?;
         if element.state() != state::QUARANTINED {
@@ -319,7 +324,7 @@ pub fn release(
         )
         .await?;
         let patch = |governance: &Json| set_member(governance, QUARANTINE_KEY, Json::Null);
-        apply(
+        apply_as(
             &Governed {
                 store,
                 space_id,
@@ -337,9 +342,9 @@ pub fn release(
             patch,
             |version| serde_json::json!({"version": version}),
             approved,
+            entry,
         )
-        .await?;
-        Ok(())
+        .await
     })
 }
 
@@ -448,7 +453,37 @@ fn apply<F, R>(
     patch: F,
     record: R,
     approved: Approved,
-) -> impl Future<Output = Result<u64, KipError>> + Send
+) -> impl Future<Output = Result<(), KipError>> + Send
+where
+    F: Fn(&Json) -> Json + Send + Sync,
+    R: FnOnce(u64) -> Json + Send,
+{
+    Box::pin(async move {
+        apply_as(
+            gov,
+            element,
+            change,
+            patch,
+            record,
+            approved,
+            JournalEntry::default(),
+        )
+        .await?;
+        Ok(())
+    })
+}
+
+/// [`apply`], committed under the request `entry` names, answering with the
+/// journalled transaction.
+fn apply_as<F, R>(
+    gov: &Governed<'_>,
+    element: Element,
+    change: Change<'_>,
+    patch: F,
+    record: R,
+    approved: Approved,
+    entry: JournalEntry,
+) -> impl Future<Output = Result<TransactionRow, KipError>> + Send
 where
     F: Fn(&Json) -> Json + Send + Sync,
     R: FnOnce(u64) -> Json + Send,
@@ -475,7 +510,7 @@ where
             record,
             ..Default::default()
         };
-        let version = commit(
+        commit(
             gov,
             element,
             change.op,
@@ -484,10 +519,10 @@ where
             CommitAudit {
                 row: audit,
                 approvals: approved.into_ids(),
+                entry,
             },
         )
-        .await?;
-        Ok(version)
+        .await
     })
 }
 
@@ -548,6 +583,7 @@ async fn inherited_ceiling(store: &Store, element: &Element) -> Result<String, K
 struct CommitAudit {
     row: super::rows::GovernanceAuditRow,
     approvals: Vec<u64>,
+    entry: JournalEntry,
 }
 
 fn commit<F>(
@@ -557,7 +593,7 @@ fn commit<F>(
     new_state: Option<&str>,
     patch: F,
     audit: CommitAudit,
-) -> impl Future<Output = Result<u64, KipError>> + Send
+) -> impl Future<Output = Result<TransactionRow, KipError>> + Send
 where
     F: Fn(&Json) -> Json + Send + Sync,
 {
@@ -599,7 +635,7 @@ fn put<R, F>(
     new_state: Option<&str>,
     patch: F,
     audit: CommitAudit,
-) -> impl Future<Output = Result<u64, KipError>> + Send
+) -> impl Future<Output = Result<TransactionRow, KipError>> + Send
 where
     R: crate::store::write::Row,
     F: Fn(&Json) -> Json + Send + Sync,
@@ -608,6 +644,7 @@ where
         let CommitAudit {
             row: mut audit,
             approvals,
+            entry: request,
         } = audit;
         // Read before the patch, not after it: an entry whose `before` was taken
         // from the already-patched row can only ever report that nothing moved,
@@ -667,6 +704,11 @@ where
             extensions: None,
         };
         audit.at = cx.at.clone();
+        let result = if request.result.is_null() {
+            serde_json::json!({"element": id.to_string(), "op": op})
+        } else {
+            request.result.clone()
+        };
         store
             .commit_plan(crate::store::control::CommitPlan {
                 cx: cx.clone(),
@@ -674,9 +716,9 @@ where
                     status: "committed".into(),
                     transaction_class: "governance".into(),
                     schema_environment_version,
-                    result: serde_json::json!({"element":id.to_string(),"op":op}),
+                    result,
                     changes: vec![crate::tx::entry_json(&entry)],
-                    ..Default::default()
+                    ..request
                 },
                 writes: vec![(row.into_element(), op.into())],
                 controls: vec![],
@@ -687,8 +729,7 @@ where
                 audits: vec![audit],
                 approvals,
             })
-            .await?;
-        Ok(version)
+            .await
     })
 }
 

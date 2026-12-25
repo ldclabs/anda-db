@@ -23,14 +23,16 @@ export const BASELINE_ID = 'kip:policy:baseline'
  * Bumped whenever its numbers move, because that changes what a past
  * "accepted" would have meant. 3: an unstated confidence is weighed by its
  * stance alone (§13.6 — missing confidence is not 0.5), and world time
- * follows temporal succession and time bounds (§25.4, §25.5).
+ * follows temporal succession and time bounds (§25.4, §25.5). 4: `imported` is
+ * no longer eligible by default; `include_imported: true` admits it (§49).
  */
-export const BASELINE_VERSION = 3
+export const BASELINE_VERSION = 4
 
-/** The standard memory policy (§21.13, `profiles/policy-memory-default.json`). */
 /** The structural projection baseline (§21.10): no weights, no precedence. */
 export const STRUCTURAL_ID = 'kip:policy:structural'
-export const STRUCTURAL_VERSION = 1
+/** 2: `imported` needs `include_imported` (§49). */
+export const STRUCTURAL_VERSION = 2
+/** The standard memory policy (§21.13, `profiles/policy-memory-default.json`). */
 export const MEMORY_DEFAULT_ID = 'kip:memory-default'
 export const MEMORY_DEFAULT_VERSION = 1
 
@@ -47,6 +49,12 @@ export interface Policy {
   version: number
   /** The Assertion modes this policy admits as answers. */
   modes: string[]
+  /**
+   * The modes the query's own `include_*` options admitted beside them (§49),
+   * reported as `basis.include`. They widen one read and leave the policy's
+   * identity alone.
+   */
+  include?: string[]
   /** Support at or above which a claim is accepted. */
   accept: number
   /** Support below which a side is not material to the outcome. */
@@ -78,6 +86,9 @@ export interface Policy {
  */
 export type Explanation = 'none' | 'summary' | 'ledger'
 
+/** The `include_*` options that admit an Assertion mode, in name order. */
+const INCLUDE_MODES = ['hypothetical', 'imported', 'predicted'] as const
+
 /** Every member `WITH EPISTEMIC` accepts.
  *
  * Checked exhaustively, because the alternative is what this block used to do:
@@ -91,6 +102,7 @@ const EPISTEMIC_SETTINGS = [
   'material',
   'modes',
   'include_hypothetical',
+  'include_imported',
   'include_predicted',
   'include_historical',
   'explanation',
@@ -100,10 +112,12 @@ const EPISTEMIC_SETTINGS = [
 ] as const
 
 /**
- * Ordinary factual recall: what somebody observed, said, inferred or imported.
+ * Ordinary factual recall: what somebody observed, said or inferred.
  *
  * `hypothetical` is entertained without commitment and `predicted` is about the
- * future, so neither is an answer to "what is the case" (§38, §39).
+ * future, so neither is an answer to "what is the case" (§38, §39); `imported`
+ * is another Brain's claim nobody here has reviewed, so it becomes local belief
+ * only when the read asks for it (§49).
  */
 export function baseline(): Policy {
   return {
@@ -114,7 +128,7 @@ export function baseline(): Policy {
     purpose: '',
     risk: '',
     version: BASELINE_VERSION,
-    modes: ['observed', 'stated', 'inferred', 'imported'],
+    modes: ['observed', 'stated', 'inferred'],
     accept: 0.7,
     material: 0.3,
     unstated_confidence: 1,
@@ -145,7 +159,6 @@ export function memoryDefault(): Policy {
     ...baseline(),
     id: MEMORY_DEFAULT_ID,
     version: MEMORY_DEFAULT_VERSION,
-    modes: ['observed', 'stated', 'inferred'],
     structural: true,
     precedence: true,
   }
@@ -216,22 +229,20 @@ export function policyFromSettings(settings: JsonMap): Policy {
   }
 
   // §49's own vocabulary. These name eligibility, not weighting: a
-  // hypothetical admitted here is still a hypothetical, and the answer still
-  // says which policy it ran under.
-  for (const [key, mode] of [
-    ['include_hypothetical', 'hypothetical'],
-    ['include_predicted', 'predicted'],
-  ] as const) {
+  // hypothetical admitted here is still a hypothetical. The policy keeps its
+  // name, and `basis.include` says what the read turned on; `false` is the
+  // default, so writing it changes nothing.
+  const include: string[] = []
+  for (const mode of INCLUDE_MODES) {
+    const key = `include_${mode}`
     const value = settings[key]
     if (value === undefined || value === null) continue
     if (typeof value !== 'boolean') {
       throw errors.typeMismatch(`\`${key}\` is a boolean`)
     }
-    const present = policy.modes.includes(mode)
-    if (value && !present) policy.modes = [...policy.modes, mode]
-    if (!value && present) policy.modes = policy.modes.filter((m) => m !== mode)
-    overridden = true
+    if (value) include.push(mode)
   }
+  if (include.length > 0) policy.include = include
   const historical = settings.include_historical
   if (historical !== undefined && historical !== null) {
     if (typeof historical !== 'boolean') {
@@ -294,7 +305,7 @@ export function policyFromSettings(settings: JsonMap): Policy {
 
 /** Whether a policy admits an Assertion's mode as an answer. */
 export const admits = (policy: Policy, mode: string): boolean =>
-  policy.modes.includes(mode)
+  policy.modes.includes(mode) || policy.include?.includes(mode) === true
 
 /** Why a mode was excluded, in words a caller can act on. */
 export function modeExclusion(mode: string): string {

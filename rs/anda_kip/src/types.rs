@@ -780,6 +780,11 @@ pub struct ProjectionBasis {
     pub risk: String,
     pub valid_at: String,
     pub next_invalid_at: Option<String>,
+    /// The `include_*` options `WITH EPISTEMIC` turned on, sorted and without
+    /// the prefix; absent when none was (Spec §21.12). Turning one on does not
+    /// rename the policy, so this is what tells the two answers apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]

@@ -186,10 +186,13 @@ impl Context<'_> {
                 _ => {}
             },
             WhereClause::BeliefSlot {
-                subject, predicate, ..
+                subject,
+                predicate,
+                partition,
+                ..
             } => {
                 self.endpoint_slot(subject)?;
-                self.exact_predicate(predicate)?;
+                self.slot_selector(predicate, partition.as_ref())?;
             }
             WhereClause::Structural {
                 subject,
@@ -2267,7 +2270,6 @@ impl Context<'_> {
                     // about nothing. A grounded tuple binds no variable, so the
                     // one answer applies to every row the block already had.
                     if found.is_empty() && self.tuple_is_grounded(triple)? {
-                        let belief = self.ungrounded_belief(&policy, &at)?;
                         let EndpointSlot::Fixed(subject) = self.endpoint_slot(&triple.subject)?
                         else {
                             unreachable!()
@@ -2281,6 +2283,15 @@ impl Context<'_> {
                         else {
                             unreachable!()
                         };
+                        let belief = self
+                            .ungrounded_belief(
+                                &subject,
+                                &predicates[0],
+                                &object.to_json(),
+                                &policy,
+                                &at,
+                            )
+                            .await?;
                         let subject = self.canonical_endpoint(&subject.to_json()).await?;
                         let object = self.canonical_endpoint(&object.to_json()).await?;
                         let target = serde_json::json!([
@@ -2363,7 +2374,32 @@ impl Context<'_> {
         Ok(Solutions::table(vars, rows))
     }
 
-    /// Matches `?slot BELIEF SLOT (?s, "pred")` — the conflict set of one slot.
+    /// The exact predicate a `BELIEF SLOT` names, and its partition argument
+    /// resolved against that predicate's `functional_by` (§47.1).
+    fn slot_selector(
+        &mut self,
+        predicate: &PredAtom,
+        partition: Option<&AstSymbolRef>,
+    ) -> Result<(String, Option<crate::projection::PartitionSelector>), KipError> {
+        let predicate_ref = self.exact_predicate(predicate)?;
+        let text = match partition {
+            None => return Ok((predicate_ref, None)),
+            Some(AstSymbolRef::Name(name)) => name.clone(),
+            Some(AstSymbolRef::Param(param)) => match self.param_ref(param)? {
+                Json::String(text) => text,
+                other => {
+                    return Err(KipError::type_mismatch(format!(
+                        "the parameter :{param} must carry a partition name, got {other}"
+                    )));
+                }
+            },
+        };
+        let selector = self.partition_selector(&predicate_ref, &text)?;
+        Ok((predicate_ref, Some(selector)))
+    }
+
+    /// Matches `?slot BELIEF SLOT (?s, "pred"[, "partition"])` — the conflict
+    /// set of one slot.
     ///
     /// Answers with every candidate value and their projected states, rather
     /// than with "the" value: a functional slot with two accepted candidates is
@@ -2374,6 +2410,7 @@ impl Context<'_> {
         variable: &str,
         subject: &Term,
         predicate: &PredAtom,
+        partition: Option<&AstSymbolRef>,
         solutions: &Solutions,
     ) -> impl Future<Output = Result<Solutions, KipError>> + Send {
         Box::pin(async move {
@@ -2381,7 +2418,7 @@ impl Context<'_> {
             let policy = self.ensure_policy().await?.clone();
             let at = self.at.clone();
 
-            let predicate_ref = self.exact_predicate(predicate)?;
+            let (predicate_ref, selector) = self.slot_selector(predicate, partition)?;
 
             // §46.3 asks the subject to be *groundable or bound*, and §47.1 writes
             // it as `?subject` — so a variable an earlier pattern pinned is a
@@ -2420,14 +2457,17 @@ impl Context<'_> {
             let mut rows = Vec::with_capacity(subjects.len());
             for (endpoint, binding) in subjects {
                 let slot = self
-                    .project_slot(&endpoint, &predicate_ref, &policy, &at)
+                    .project_slot(&endpoint, &predicate_ref, selector.as_ref(), &policy, &at)
                     .await?;
                 let rendered = crate::projection::slot_to_json(&endpoint, &predicate_ref, &slot);
-                let target = serde_json::json!([
+                let mut target = serde_json::json!([
                     "slot",
                     endpoint.to_json(),
                     crate::schema::lineage_of(&predicate_ref)
                 ]);
+                if let (Some(partition), Some(parts)) = (&slot.partition, target.as_array_mut()) {
+                    parts.push(Json::from(partition.as_str()));
+                }
                 let mut row = vec![belief_binding(target, rendered)];
                 if let Some(binding) = binding {
                     row.push(binding);

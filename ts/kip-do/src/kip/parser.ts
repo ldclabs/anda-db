@@ -1,4 +1,4 @@
-import { canonicalJson } from '../json.js'
+import { canonicalJson, isJsonMap, type Json } from '../json.js'
 /**
  * Bridge to the KIP grammar.
  *
@@ -37,6 +37,8 @@ import { KipError, errors, type KipErrorCode } from '../errors.js'
 import type { Command } from './ast.js'
 import { checkSemantics } from './semantics.js'
 import { checkMutationHandles } from './handles.js'
+import { renderKip } from './render.js'
+import { validateValue } from '../schema/contracts.js'
 
 /**
  * The parse-time codes kip-lang reports, in this engine's registry.
@@ -107,6 +109,39 @@ export function parseKip(source: string): Command {
   } catch (err) {
     throw toKipError(err)
   }
+}
+
+/**
+ * Admits a supplied executable AST (§73.2).
+ *
+ * A tree that arrives over the wire skipped the grammar, and with it every rule
+ * the grammar enforces while reading. It is spelled as the text it stands for
+ * and parsed again (`./render.ts`), so it runs exactly when some text lowers to
+ * it, and what runs is what that text means rather than what the caller sent.
+ */
+export function parseAst(value: unknown): Command {
+  try {
+    validateValue({ $ref: 'urn:kip:2.0:schema:exec-ast' }, value as Json)
+  } catch (err) {
+    throw errors.invalidSyntax(`invalid executable AST: ${KipError.from(err).message}`)
+  }
+  const supplied = value as Command
+  const { text, handles } = renderKip(supplied)
+  const command = restoreHandles(parseKip(text) as unknown as Json, handles) as unknown as Command
+  // Clauses with no spelling of their own outside `MUTATE` were rendered in one.
+  if ('Kml' in command && 'Kml' in supplied) {
+    command.Kml.explicit_transaction = supplied.Kml.explicit_transaction
+  }
+  return command
+}
+
+/** Gives the handles `renderKip` had to respell their own names back. */
+function restoreHandles(value: Json, handles: ReadonlyMap<string, string>): Json {
+  if (handles.size === 0) return value
+  if (typeof value === 'string') return handles.get(value) ?? value
+  if (Array.isArray(value)) return value.map((item) => restoreHandles(item, handles))
+  if (!isJsonMap(value)) return value
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, restoreHandles(item, handles)]))
 }
 
 /**

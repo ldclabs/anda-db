@@ -64,6 +64,8 @@ export interface RepairHost {
   auth: AuthContext
   /** A transaction in the repair's Space, begun by the caller. */
   begin(): Transaction
+  /** What the commit is journaled under when a request can be resent (§34). */
+  journal?: { idempotencyKey: string; requestDigest: string }
 }
 
 /**
@@ -94,7 +96,12 @@ export function repairRecording(host: RepairHost, space: string, repair: Recordi
   check(host, space, repair)
   const tx = host.begin()
   const activity = stage(tx, repair, key)
-  const outcome = tx.commit('')
+  tx.result = {
+    repair_ref: activity,
+    invalidated_refs: repair.invalidated_refs,
+    replacement_refs: repair.replacement_refs,
+  }
+  const outcome = tx.commit(host.journal?.idempotencyKey ?? '', host.journal?.requestDigest)
   return {
     repair_ref: activity,
     invalidated_refs: repair.invalidated_refs,

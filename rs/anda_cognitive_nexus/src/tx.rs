@@ -80,6 +80,9 @@ pub struct Transaction {
     reference_bindings: Vec<Json>,
     pub(crate) control_effects: Vec<ControlRecordRow>,
     pub(crate) runtime_result: Option<Json>,
+    /// The answer this transaction journals in place of its handles and
+    /// changes, for an operation whose result is its own shape (§73.2).
+    pub(crate) answer: Option<Json>,
     pub(crate) attention_leases: Vec<(String, u64, u64)>,
     pub(crate) identity_changed: bool,
     pub(crate) authorized_watch_updates: BTreeSet<ElementId>,
@@ -196,6 +199,7 @@ impl Transaction {
             reference_bindings: Vec::new(),
             control_effects: Vec::new(),
             runtime_result: None,
+            answer: None,
             attention_leases: Vec::new(),
             identity_changed: false,
             authorized_watch_updates: BTreeSet::new(),
@@ -1087,7 +1091,10 @@ impl Transaction {
             // a resend under the same idempotency key replays, and a journal that
             // recorded the key but not the answer would let a caller find its
             // transaction and still not learn what it bound (§34, §33).
-            let mut result = result_body(&self.handles, &changes);
+            let mut result = match self.answer.take() {
+                Some(answer) => answer,
+                None => result_body(&self.handles, &changes),
+            };
             if let Some(runtime) = self.runtime_result.take() {
                 result["runtime"] = runtime;
             }
@@ -1453,9 +1460,8 @@ impl Transaction {
     /// Who this commit is attributed to (§33.2).
     fn receipt_origin(&self) -> ReceiptOrigin {
         ReceiptOrigin {
-            principal_id: self.auth.principal_id.clone(),
             actor_binding_id: self.exercised_binding.clone(),
-            delegation_digest: delegation_digest(&self.auth.delegation_chain),
+            ..receipt_origin(&self.auth)
         }
     }
 
@@ -1649,13 +1655,22 @@ pub(crate) fn receipt_digest(receipt: &Receipt) -> String {
     digest_of(&value)
 }
 
+/// The Receipt origin of an operation that exercises no actor binding.
+pub(crate) fn receipt_origin(auth: &AuthContext) -> ReceiptOrigin {
+    ReceiptOrigin {
+        principal_id: auth.principal_id.clone(),
+        actor_binding_id: None,
+        delegation_digest: delegation_digest(&auth.delegation_chain),
+    }
+}
+
 /// The id of a transaction that changed nothing.
 ///
 /// A committed transaction is `{space}#{seq}`, the coordinate it produced. A
 /// no-op produces none (§32.8), so its id names the snapshot it read and a
 /// suffix that keeps two no-ops on that snapshot apart — and apart from the
 /// commit that will take the next sequence.
-fn no_effect_tx_id(cx: &WriteContext, idempotency_key: &str) -> String {
+pub(crate) fn no_effect_tx_id(cx: &WriteContext, idempotency_key: &str) -> String {
     let nonce = TX_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let digest = digest_of(&serde_json::json!([
         idempotency_key,

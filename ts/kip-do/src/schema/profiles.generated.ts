@@ -34,7 +34,7 @@ export const COGNITIVE_MEMORY: SchemaPackage = {
     "validation_schemas": [
       {
         "id": "urn:kip:2.0:schema:projection",
-        "content_digest": "sha256:27ca80388dd6d5737492298735478fede5e77fecfdf5c0a8c2e1b706accbcdfd"
+        "content_digest": "sha256:5a1c0a1c40778d28309878ef9689cff342bfa8d74d9c70e51f001aedf10cdcd5"
       },
       {
         "id": "urn:kip:2.0:schema:cognitive-records",
@@ -50,7 +50,7 @@ export const COGNITIVE_MEMORY: SchemaPackage = {
       },
       {
         "id": "urn:kip:2.0:schema:schema-package",
-        "content_digest": "sha256:9fce839f937c084d92f29a3a25956a0d54dd5fd2dd0d9c532523676e10d4d9dd"
+        "content_digest": "sha256:f277fb8f41cd3815c90f0263d40bf6704127d7a01945ec6e827ab84c3bb54a9e"
       },
       {
         "id": "urn:kip:2.0:schema:common",
@@ -884,13 +884,31 @@ export const COGNITIVE_MEMORY: SchemaPackage = {
             "$ref": "urn:kip:2.0:schema:cognitive-records#/$defs/SkillRevision"
           }
         }
+      },
+      "Choice": {
+        "ref": "kip://profiles/cognitive-memory@2.0.0/Choice",
+        "kind": "ConceptType",
+        "description": "A preference option partitioned by its immutable kind attribute (for example \"color_scheme\", \"editor\") so everyday preferences succeed within their kind without minting a draft Concept Type per topic.",
+        "attributes": {
+          "open": true,
+          "fields": {
+            "kind": {
+              "type": "string",
+              "required": true,
+              "mutable": false
+            }
+          }
+        },
+        "model_hints": {
+          "identity_hint": "Key as '<kind>:<option>' (for example 'color_scheme:dark') with attributes.kind = '<kind>'."
+        }
       }
     },
     "predicates": {
       "prefers": {
         "ref": "kip://profiles/cognitive-memory@2.0.0/prefers",
         "kind": "PredicateType",
-        "description": "Subject prefers the object over the other options of the same kind: the object's Concept Type lineage partitions the slot, so a newer preference among options of one kind succeeds the older one (Spec §20.15, §25.4) while preferences over different kinds coexist. Each option is therefore a Concept typed by its kind (a ColorScheme, an Editor) from a domain package or the draft vocabulary, never a catch-all type. Truth-sensitive: use Proposition + Assertion + Evidence, not a bare attribute; a preference-pattern summary is an Insight, there is no Preference type.",
+        "description": "Subject prefers the object over other options of the same kind: when the object's Concept Type declares attributes.kind immutable (such as Choice, with kind \"color_scheme\"), its (Concept Type lineage, kind) partitions the slot; otherwise its Concept Type lineage alone does (Spec §20.15, §25.4). Newer preferences succeed older ones within their kind while different kinds coexist, without requiring DEFINE CONCEPT TYPE for everyday options. Truth-sensitive: use Proposition + Assertion + Evidence, not a bare attribute; a preference-pattern summary is an Insight, there is no Preference type.",
         "subject": {
           "concept_types": [
             "kip://profiles/cognitive-memory@2.0.0/Person"
@@ -904,7 +922,7 @@ export const COGNITIVE_MEMORY: SchemaPackage = {
         "functional": false,
         "open_world": true,
         "complete": false,
-        "functional_by": "object_type",
+        "functional_by": "object_kind",
         "temporal_conflict": "overlapping_valid_time"
       },
       "caused_by": {
@@ -2972,7 +2990,7 @@ export const COGNITIVE_MEMORY: SchemaPackage = {
   },
   "integrity": {
     "digest_profile": "kip-jcs-safe-v1",
-    "content_digest": "sha256:d9ac14b97268297c5c6718e2a88f21ff3dea36697329bd83c13226fe9216b32e",
+    "content_digest": "sha256:d28de430ed143cf228601b9ba54e35cad9dc412d4138e9b6a715a2e714cede50",
     "covers": "all top-level fields except integrity",
     "signatures": []
   }
@@ -3016,7 +3034,7 @@ export const GENERAL: SchemaPackage = {
       "version": "2.0.0",
       "package_ref": "kip://profiles/cognitive-memory@2.0.0",
       "required": true,
-      "content_digest": "sha256:d9ac14b97268297c5c6718e2a88f21ff3dea36697329bd83c13226fe9216b32e"
+      "content_digest": "sha256:d28de430ed143cf228601b9ba54e35cad9dc412d4138e9b6a715a2e714cede50"
     }
   ],
   "definitions": {
@@ -3241,7 +3259,7 @@ export const GENERAL: SchemaPackage = {
   },
   "integrity": {
     "digest_profile": "kip-jcs-safe-v1",
-    "content_digest": "sha256:fb3b3d9f4dc043515f4f327c7a459548bafd5854c7fee8bee11b9fdd2eac2c04"
+    "content_digest": "sha256:79c1958c9374f4f960b82f15c45421e998ff2204ba2606f7180f37e7985b121e"
   }
 } as SchemaPackage
 

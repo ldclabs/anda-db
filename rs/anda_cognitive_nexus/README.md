@@ -3,8 +3,8 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_cognitive_nexus.svg)](https://crates.io/crates/anda_cognitive_nexus)
 [![Docs.rs](https://docs.rs/anda_cognitive_nexus/badge.svg)](https://docs.rs/anda_cognitive_nexus)
 
-Tracks KIP at `70ba8f8`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
+Tracks KIP at `2c6f42d`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
 The reference **KIP 2.0** Cognitive Nexus — a persistent memory brain for AI
@@ -190,7 +190,9 @@ Memory Interface: a Brain that serves the binding declares it with
 `memory_interface: false`.
 
 Recording repair (`Session::repair_recording`, §57.8) and the exposure log
-(`Session::record_exposures` / `read_exposures`, §66.8) are built. The engine
+(`Session::record_exposures` / `read_exposures`, §66.8) are built, and served
+with draft promotion and quarantine as structured `control` operations (§73.2).
+`erasure_plan` is not served. The engine
 still claims `KIP-Core` only: the computed GradingState view and lineage fields
 are refused on write but not computed on read, and selection dependencies
 (`DependencyBasis.queries`, §57.7) are not evaluated.

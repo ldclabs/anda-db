@@ -62,6 +62,11 @@ provenance, not independent Evidence or permission.
   Unknown attribution uses the migration actor and retains the original text.
   Nothing creates authenticated ActorBindings, source trust or an observation
   that the old system did not record.
+- Every migrated claim has `mode: "imported"`, which ordinary belief leaves out
+  (Spec §49). Read migrated knowledge with
+  `WITH EPISTEMIC {include_imported: true}`, or record a reviewed claim again
+  under its real mode. Stores migrated by Nexus 0.17 or earlier keep the
+  baseline policy recorded then, which still admits imported claims.
 - Validity windows map to `valid_time`, and expiry maps to retention. Pinning
   and mnemonic values are preserved separately from epistemic confidence.
 - 1.x `expires_at` was a cleanup signal, and a statement-level `WITH METADATA`

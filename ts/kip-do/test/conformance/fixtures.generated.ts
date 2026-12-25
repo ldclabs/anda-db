@@ -25,15 +25,27 @@ export interface Expectation {
 
 export interface Case {
   name: string
-  /** The one command; absent for a batch case. */
+  /** The one command; absent for a structured or a batch case. */
   command?: string
+  /** An executable AST in place of `command` (§73.2). */
+  ast?: unknown
+  /** A structured CONTROL payload in place of `command` (§73.2). */
+  control?: unknown
+  /** The language the operation declares. */
+  language?: string
   /**
    * A batch sent as one multi-operation request, in place of `command`; its
    * `envelope` declares the execution mode §75 requires. The harness flattens
    * the answer as KIP's runner does: the first operation error in order, else
    * the first result.
    */
-  operations?: { command: string; params?: Record<string, unknown> }[]
+  operations?: {
+    command?: string
+    ast?: unknown
+    control?: unknown
+    language?: string
+    params?: Record<string, unknown>
+  }[]
   params?: Record<string, unknown>
   expect: Expectation
   /** Whether the order of a top-level result array is part of the contract. */
@@ -5228,6 +5240,645 @@ export const FIXTURES: readonly Fixture[] = [
     ]
   },
   {
+    "name": "slot-and-control",
+    "status": "pending_engine",
+    "description": "Concise KIP 2.0 contracts: Choice + functional_by object_kind preferences without DEFINE CONCEPT TYPE (§20.15), partitioned BELIEF SLOT (§47.1), kip:memory-default undominated frontier precedence (§21.13), WITH EPISTEMIC include_imported (§49), basis.include (§21.12), the status of a slot whose candidates are all rejected (§47.3), structured Operation.ast (exec_ast, §67.4), and structured CONTROL wire operations (§73.2).",
+    "packages": [
+      {
+        "format": "KIP-Schema-Package",
+        "manifest": {
+          "package_id": "kip://test/slot-control",
+          "version": "1.0.0"
+        },
+        "definitions": {
+          "concept_types": {
+            "Scope": {
+              "kind": "ConceptType",
+              "description": "A task or environment context."
+            },
+            "Drink": {
+              "kind": "ConceptType",
+              "description": "A drink whose kind is an ordinary, editable attribute.",
+              "attributes": {
+                "open": true,
+                "fields": {
+                  "kind": {
+                    "type": "string",
+                    "mutable": true
+                  }
+                }
+              }
+            }
+          },
+          "predicates": {
+            "log_level": {
+              "kind": "PredicateType",
+              "description": "Configured log verbosity.",
+              "subject": {
+                "kinds": [
+                  "Concept"
+                ]
+              },
+              "object": {
+                "literal_types": [
+                  "string"
+                ]
+              },
+              "functional": true
+            }
+          }
+        }
+      }
+    ],
+    "setup": [
+      "MUTATE {\n  CREATE CONCEPT ?alice { TYPE \"Person\" NAME \"Alice\" SET FIELDS { key: \"alice\" } }\n  CREATE CONCEPT ?dark { TYPE \"Choice\" NAME \"Dark\" SET FIELDS { key: \"color_scheme:dark\" } SET ATTRIBUTES { kind: \"color_scheme\" } }\n  CREATE CONCEPT ?light { TYPE \"Choice\" NAME \"Light\" SET FIELDS { key: \"color_scheme:light\" } SET ATTRIBUTES { kind: \"color_scheme\" } }\n  CREATE CONCEPT ?vim { TYPE \"Choice\" NAME \"Vim\" SET FIELDS { key: \"editor:vim\" } SET ATTRIBUTES { kind: \"editor\" } }\n  CREATE CONCEPT ?proj { TYPE \"Scope\" NAME \"Project X\" SET FIELDS { key: \"proj-x\" } }\n  CREATE CONCEPT ?env { TYPE \"Scope\" NAME \"Prod\" SET FIELDS { key: \"env-prod\" } }\n  CREATE EVIDENCE ?e1 { SET FIELDS { evidence_class: \"user_statement\", payload: \"prefers\", observed_at: \"2026-09-01T00:00:00.000Z\" } }\n  CREATE EVIDENCE ?e_imp { SET FIELDS { evidence_class: \"document\", payload: \"migrated v1 snapshot\", observed_at: \"2025-05-01T00:00:00.000Z\" } }\n  ASSERT (?alice, \"prefers\", ?dark) { by: ?alice, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\", evidence: ?e1 }\n  ASSERT (?alice, \"prefers\", ?light) { by: ?alice, mode: \"stated\", at: \"2026-09-05T00:00:00.000Z\", evidence: ?e1 }\n  ASSERT (?alice, \"prefers\", ?vim) { by: ?alice, mode: \"stated\", at: \"2026-09-02T00:00:00.000Z\", evidence: ?e1 }\n  ASSERT (?alice, \"log_level\", \"debug\") { by: ?alice, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\", context: [?proj], evidence: ?e1 }\n  ASSERT (?alice, \"log_level\", \"warn\") { by: ?alice, mode: \"stated\", at: \"2026-09-02T00:00:00.000Z\", context: [?env], evidence: ?e1 }\n  ASSERT (?alice, \"log_level\", \"info\") { by: ?alice, mode: \"stated\", at: \"2026-09-10T00:00:00.000Z\", evidence: ?e1 }\n  ASSERT (?alice, \"log_level\", \"trace\") { by: ?alice, mode: \"imported\", at: \"2025-05-01T00:00:00.000Z\", evidence: ?e_imp }\n}",
+      "MUTATE {\n  CREATE CONCEPT ?bob { TYPE \"Person\" NAME \"Bob\" SET FIELDS { key: \"bob\" } }\n  CREATE CONCEPT ?tea { TYPE \"Drink\" NAME \"Tea\" SET FIELDS { key: \"tea\" } SET ATTRIBUTES { kind: \"hot\" } }\n  CREATE CONCEPT ?juice { TYPE \"Drink\" NAME \"Juice\" SET FIELDS { key: \"juice\" } SET ATTRIBUTES { kind: \"cold\" } }\n  CREATE CONCEPT ?old { TYPE \"Scope\" NAME \"Retired\" SET FIELDS { key: \"env-retired\" } }\n  CREATE EVIDENCE ?e { SET FIELDS { evidence_class: \"user_statement\", payload: \"said\", observed_at: \"2026-09-01T00:00:00.000Z\" } }\n  ASSERT (?bob, \"prefers\", ?tea) { by: ?bob, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\", evidence: ?e }\n  ASSERT (?bob, \"prefers\", ?juice) { by: ?bob, mode: \"stated\", at: \"2026-09-05T00:00:00.000Z\", evidence: ?e }\n  ASSERT (?bob, \"log_level\", \"debug\") { by: ?bob, stance: \"reject\", mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\", evidence: ?e }\n}",
+      {
+        "command": "FIND(?a.id) WHERE { ?a CONCEPT {type: \"Person\", key: \"alice\"} }",
+        "capture": {
+          "alice": "/0"
+        }
+      },
+      {
+        "command": "FIND(?b.id) WHERE { ?b CONCEPT {type: \"Person\", key: \"bob\"} }",
+        "capture": {
+          "bob": "/0"
+        }
+      },
+      {
+        "command": "FIND(?c.id) WHERE { ?c CONCEPT {type: \"Scope\", key: \"proj-x\"} }",
+        "capture": {
+          "ctx_proj": "/0"
+        }
+      },
+      {
+        "command": "FIND(?c.id) WHERE { ?c CONCEPT {type: \"Scope\", key: \"env-prod\"} }",
+        "capture": {
+          "ctx_env": "/0"
+        }
+      }
+    ],
+    "cases": [
+      {
+        "name": "Choice options with different kind attributes coexist while newer options succeed within the same kind",
+        "command": "FIND(?opt.name, ?b.status) WHERE { ?opt CONCEPT {type: \"Choice\"} ?b BELIEF (:alice, \"prefers\", ?opt) } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"} ORDER BY ?opt.name ASC",
+        "ordered": true,
+        "expect": {
+          "result": [
+            [
+              "Dark",
+              "insufficient"
+            ],
+            [
+              "Light",
+              "accepted"
+            ],
+            [
+              "Vim",
+              "accepted"
+            ]
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "three-argument BELIEF SLOT evaluates one functional_by partition in isolation",
+        "command": "FIND(?slot.status) WHERE { ?slot BELIEF SLOT (:alice, \"prefers\", \"color_scheme\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            "accepted"
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "two-argument BELIEF SLOT over functional_by answers one row for all partitions",
+        "command": "FIND(COUNT(?slot)) WHERE { ?slot BELIEF SLOT (:alice, \"prefers\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            1
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "a partition selector on a Predicate without functional_by is refused",
+        "command": "FIND(?slot.status) WHERE { ?slot BELIEF SLOT (:alice, \"log_level\", \"debug\") }",
+        "expect": {
+          "error": "ConstraintViolation"
+        },
+        "vectors": [
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "a kind the Concept Type leaves mutable never partitions: the newer option of the type succeeds the older",
+        "command": "FIND(?opt.name, ?b.status) WHERE { ?opt CONCEPT {type: \"Drink\"} ?b BELIEF (:bob, \"prefers\", ?opt) } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"} ORDER BY ?opt.name ASC",
+        "ordered": true,
+        "expect": {
+          "result": [
+            [
+              "Juice",
+              "accepted"
+            ],
+            [
+              "Tea",
+              "insufficient"
+            ]
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "a mutable kind is no partition selector",
+        "command": "FIND(?slot.status, ?slot.accepted_values) WHERE { ?slot BELIEF SLOT (:bob, \"prefers\", \"cold\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            [
+              "insufficient",
+              []
+            ]
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "the kind that partitions an option cannot be edited",
+        "command": "UPDATE ?opt SET ATTRIBUTES {kind: \"theme\"} WHERE { ?opt CONCEPT {type: \"Choice\", key: \"color_scheme:dark\"} } LIMIT 1",
+        "expect": {
+          "error": "ConstraintViolation"
+        },
+        "vectors": [
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "a slot whose only candidate is rejected is uncertain, with no accepted value",
+        "command": "FIND(?slot.status, ?slot.accepted_values) WHERE { ?slot BELIEF SLOT (:bob, \"log_level\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            [
+              "uncertain",
+              []
+            ]
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "the rejected candidate keeps its own status and reports the slot as uncertain",
+        "command": "FIND(?b.status, ?b.slot_status) WHERE { ?b BELIEF (:bob, \"log_level\", \"debug\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            [
+              "rejected",
+              "uncertain"
+            ]
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "three-argument BELIEF SLOT over an empty partition returns insufficient instead of zero rows",
+        "command": "FIND(?slot.status, ?slot.accepted_values) WHERE { ?slot BELIEF SLOT (:alice, \"prefers\", \"drink\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            [
+              "insufficient",
+              []
+            ]
+          ]
+        },
+        "vectors": [
+          "MEM-028",
+          "SCHEMA-021"
+        ]
+      },
+      {
+        "name": "kip:memory-default undominated frontier eliminates a newer unscoped default when two scoped claims conflict",
+        "command": "FIND(?slot.status, ?slot.accepted_values) WHERE { ?slot BELIEF SLOT (:alice, \"log_level\") } FOR TIME \"2026-09-15T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", context_refs: [:ctx_proj, :ctx_env]}",
+        "expect": {
+          "result": [
+            [
+              "accepted",
+              [
+                "warn"
+              ]
+            ]
+          ]
+        },
+        "vectors": [
+          "EPI-033",
+          "MEM-029"
+        ]
+      },
+      {
+        "name": "imported Assertions are excluded by default under kip:memory-default",
+        "command": "FIND(?b.status) WHERE { ?b BELIEF (:alice, \"log_level\", \"trace\") } FOR TIME \"2025-06-01T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\"}",
+        "expect": {
+          "result": [
+            "insufficient"
+          ]
+        },
+        "vectors": [
+          "CAP-012",
+          "EPI-033"
+        ]
+      },
+      {
+        "name": "WITH EPISTEMIC include_imported admits evidence-backed imported Assertions when requested",
+        "command": "FIND(?b.status) WHERE { ?b BELIEF (:alice, \"log_level\", \"trace\") } FOR TIME \"2025-06-01T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", include_imported: true}",
+        "expect": {
+          "result": [
+            "accepted"
+          ]
+        },
+        "vectors": [
+          "CAP-012",
+          "EPI-033"
+        ]
+      },
+      {
+        "name": "the basis names the include_* option an answer used and keeps the policy's name",
+        "command": "FIND(?b.basis.policy.id, ?b.basis.include) WHERE { ?b BELIEF (:alice, \"log_level\", \"trace\") } FOR TIME \"2025-06-01T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", include_imported: true}",
+        "expect": {
+          "result": [
+            [
+              "kip:memory-default",
+              [
+                "imported"
+              ]
+            ]
+          ]
+        },
+        "vectors": [
+          "EPI-033"
+        ]
+      },
+      {
+        "name": "the basis has no include member when no include_* option is on",
+        "command": "FIND(?b.basis.include) WHERE { ?b BELIEF (:alice, \"log_level\", \"trace\") } FOR TIME \"2025-06-01T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", include_imported: false}",
+        "expect": {
+          "result": [
+            null
+          ]
+        },
+        "vectors": [
+          "EPI-033"
+        ]
+      },
+      {
+        "name": "structured Operation.ast executes directly when exec_ast is advertised",
+        "language": "KQL",
+        "ast": {
+          "Kql": {
+            "find_clause": {
+              "expressions": [
+                {
+                  "Variable": {
+                    "var": "p",
+                    "path": [
+                      {
+                        "Field": "name"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "where_clauses": [
+              {
+                "Concept": {
+                  "variable": "p",
+                  "matcher": {
+                    "type": {
+                      "Literal": {
+                        "String": "Person"
+                      }
+                    },
+                    "key": {
+                      "Literal": {
+                        "String": "alice"
+                      }
+                    }
+                  }
+                }
+              }
+            ],
+            "as_of": null,
+            "for_time": null,
+            "epistemic": null,
+            "order_by": null,
+            "limit": {
+              "Literal": {
+                "Number": 1
+              }
+            },
+            "cursor": null
+          }
+        },
+        "envelope": {
+          "requires": {
+            "exec_ast": true
+          }
+        },
+        "expect": {
+          "result": [
+            "Alice"
+          ]
+        },
+        "vectors": [
+          "KQL-001"
+        ]
+      },
+      {
+        "name": "structured CONTROL read_exposures reads the non-cognitive exposure log over the standard wire envelope",
+        "language": "CONTROL",
+        "control": {
+          "action": "read_exposures",
+          "after_seq": 0,
+          "limit": 10
+        },
+        "envelope": {
+          "requires": {
+            "control_operations": true,
+            "exposure_log": true
+          }
+        },
+        "expect": {
+          "result_contains": {
+            "entries": []
+          }
+        },
+        "vectors": [
+          "RT-035"
+        ]
+      },
+      {
+        "name": "an executable AST the grammar could not have produced fails as its text would",
+        "language": "KQL",
+        "ast": {
+          "Kql": {
+            "find_clause": {
+              "expressions": [
+                {
+                  "Variable": {
+                    "var": "p",
+                    "path": [
+                      {
+                        "Field": "name"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "where_clauses": [
+              {
+                "Concept": {
+                  "variable": "p",
+                  "matcher": {
+                    "type": {
+                      "Literal": {
+                        "String": "Person"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "Not": [
+                  {
+                    "Search": {
+                      "variable": "p",
+                      "target": "Concept",
+                      "term": {
+                        "Literal": {
+                          "String": "Alice"
+                        }
+                      },
+                      "with_type": null,
+                      "with_predicate": null,
+                      "mode": null,
+                      "threshold": null,
+                      "limit": {
+                        "Literal": {
+                          "Number": 5
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            ],
+            "as_of": null,
+            "for_time": null,
+            "epistemic": null,
+            "order_by": null,
+            "limit": null,
+            "cursor": null
+          }
+        },
+        "envelope": {
+          "requires": {
+            "exec_ast": true
+          }
+        },
+        "expect": {
+          "error": "InvalidSyntax"
+        },
+        "vectors": [
+          "KQL-001"
+        ]
+      },
+      {
+        "name": "CONTROL set_quarantine holds an element addressed by type and key",
+        "language": "CONTROL",
+        "control": {
+          "action": "set_quarantine",
+          "target_ref": {
+            "type": "Scope",
+            "key": "env-retired"
+          },
+          "quarantined": true,
+          "reason": "under review"
+        },
+        "envelope": {
+          "requires": {
+            "control_operations": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ],
+          "result": {
+            "quarantined": true,
+            "target_ref": {
+              "id": "C:<1>"
+            }
+          }
+        },
+        "vectors": [
+          "GOV-019"
+        ]
+      },
+      {
+        "name": "CONTROL set_quarantine on an element already held has no effect",
+        "language": "CONTROL",
+        "control": {
+          "action": "set_quarantine",
+          "target_ref": {
+            "type": "Scope",
+            "key": "env-retired"
+          },
+          "quarantined": true,
+          "reason": "under review"
+        },
+        "envelope": {
+          "requires": {
+            "control_operations": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "no_effect"
+          ],
+          "result": {
+            "quarantined": true,
+            "target_ref": {
+              "id": "C:<1>"
+            }
+          }
+        },
+        "vectors": [
+          "GOV-019"
+        ]
+      },
+      {
+        "name": "CONTROL set_quarantine releases the element",
+        "language": "CONTROL",
+        "control": {
+          "action": "set_quarantine",
+          "target_ref": {
+            "type": "Scope",
+            "key": "env-retired"
+          },
+          "quarantined": false
+        },
+        "envelope": {
+          "requires": {
+            "control_operations": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ],
+          "result": {
+            "quarantined": false,
+            "target_ref": {
+              "id": "C:<1>"
+            }
+          }
+        },
+        "vectors": [
+          "GOV-019"
+        ]
+      },
+      {
+        "name": "a draft Concept Type to promote",
+        "command": "DEFINE CONCEPT TYPE \"Workplace\" { description: \"Where work happens.\" }",
+        "envelope": {
+          "requires": {
+            "control_operations": true,
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ]
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "CONTROL promote_draft records the lineage mapping",
+        "language": "CONTROL",
+        "control": {
+          "action": "promote_draft",
+          "kind": "ConceptType",
+          "from": "Workplace",
+          "to": "Scope"
+        },
+        "envelope": {
+          "requires": {
+            "control_operations": true,
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "operation_statuses": [
+            "succeeded"
+          ],
+          "result_contains": {
+            "kind": "ConceptType",
+            "from": "kip://local/draft/Workplace",
+            "to": "kip://test/slot-control/Scope"
+          }
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      },
+      {
+        "name": "CONTROL promote_draft promotes a draft symbol at most once",
+        "language": "CONTROL",
+        "control": {
+          "action": "promote_draft",
+          "kind": "ConceptType",
+          "from": "Workplace",
+          "to": "Scope"
+        },
+        "envelope": {
+          "requires": {
+            "control_operations": true,
+            "draft_vocabulary": true
+          }
+        },
+        "expect": {
+          "error": "ConstraintViolation"
+        },
+        "vectors": [
+          "SCHEMA-023"
+        ]
+      }
+    ]
+  },
+  {
     "name": "structural-core-fields",
     "description": "`STRUCTURAL` reaches both structural planes (§8.2, §17). A Profile field is addressed by its resolved symbol; a Core field — an Assertion's `evidence` and `context`, an Evidence record's `source` and `generated_by`, an Activity's `inputs`, `outputs` and `associated_actors` — is addressed by its plain name. That is what gives \"which Assertions cite this Evidence\" a spelling. The two planes are told apart by name and never merged, so a Profile field cannot redefine what an Assertion cites, and a Core field reports no `index`: its order is storage order, not a declared position.",
     "packages": [
@@ -6771,4 +7422,4 @@ export const FIXTURES: readonly Fixture[] = [
 ] as unknown as Fixture[]
 
 /** The total number of cases, so a silent shrink is visible. */
-export const CASE_COUNT = 467
+export const CASE_COUNT = 491

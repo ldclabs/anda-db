@@ -3,7 +3,8 @@ import { errors } from '../errors.js'
 import type { DotPathVar, KqlQuery, ObjectMatcher, PredAtom, PropositionMatcher, Term, WhereClause } from '../kip/ast.js'
 import type { Context } from './context.js'
 import { validateFilter } from './filter.js'
-import { kipLiteral, parameterValue, type ReadBindings } from './matching.js'
+import { kipLiteral, parameterValue, partitionText, type ReadBindings } from './matching.js'
+import { partitionSelector } from '../projection/index.js'
 
 export function validatePath(cx: Context, value: DotPathVar, scope: ReadonlySet<string>): void {
   if (!scope.has(value.var)) throw errors.invalidSyntax(`?${value.var} has no visible pattern binding site`)
@@ -116,6 +117,10 @@ export function validateWhere(cx: Context, clauses: readonly WhereClause[], b: R
       if ('Variable' in pattern.predicate) throw errors.projectionTargetUnbounded('BELIEF SLOT needs an exact predicate')
       term(pattern.subject)
       pred(pattern.predicate)
+      if (pattern.partition != null) {
+        const name = 'Literal' in pattern.predicate ? pattern.predicate.Literal : parameterValue(b, pattern.predicate.Param)
+        partitionSelector(cx, String(name), partitionText(pattern.partition, b))
+      }
       scope.add(pattern.variable)
     } else if ('Search' in clause) {
       // §43.8: a Search Pattern binds its hits; its term and modifiers are

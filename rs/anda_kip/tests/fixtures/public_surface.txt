@@ -108,6 +108,9 @@ conformance.rs: enum ConformanceArea
 conformance.rs: enum ConformanceProfile
 conformance.rs: fn capability_engine_names
 conformance.rs: fn capability_registry_names
+control.rs: const MAX_CONTROL_EXPOSURES
+control.rs: enum ControlOperation
+control.rs: enum DraftSymbolKind
 draft.rs: const DRAFT_ATTRIBUTE_TYPES
 draft.rs: const DRAFT_PACKAGE_ID
 draft.rs: const DRAFT_PACKAGE_REF
@@ -135,6 +138,7 @@ lib.rs: mod ast
 lib.rs: mod capsule
 lib.rs: mod cognitive
 lib.rs: mod conformance
+lib.rs: mod control
 lib.rs: mod draft
 lib.rs: mod error
 lib.rs: mod executor
@@ -154,6 +158,7 @@ lib.rs: static SYSTEM_INSTRUCTIONS
 lib.rs: use ast::*;
 lib.rs: use capsule::*;
 lib.rs: use conformance::*;
+lib.rs: use control::*;
 lib.rs: use draft::*;
 lib.rs: use error::*;
 lib.rs: use executor::*;
@@ -170,6 +175,7 @@ memory.rs: const COGNITIVE_CONSISTENCY
 memory.rs: const COGNITIVE_RECORDS_SCHEMA
 memory.rs: const COMMON_SCHEMA
 memory.rs: const ELEMENT_SCHEMA
+memory.rs: const EXEC_AST_SCHEMA
 memory.rs: const KIP_BASIC_VOCABULARY_CARD
 memory.rs: const KIP_FORMATION_CARD
 memory.rs: const KIP_MAINTENANCE_CARD

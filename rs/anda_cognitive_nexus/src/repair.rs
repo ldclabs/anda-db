@@ -136,63 +136,96 @@ impl Session {
         repair: RecordingRepair,
     ) -> impl Future<Output = Result<Json, KipError>> + Send {
         Box::pin(async move {
-            check_shape(&repair)?;
             self.with_authority(space, async |authority| {
-                let store = &self.nexus.store;
-                let key = format!(
-                    "{REPAIR_CLASS}:{}",
-                    crate::schema::contracts::digest(&serde_json::to_value(&repair).unwrap())?
-                );
-                // The same repair, retried, is answered from the recorded one under
-                // current authorization; nothing is checked or written again.
-                if let Some(activity) =
-                    recorded(store, space, &key, &repair, &authority, &self.auth).await?
-                {
-                    return Ok(json!({
-                        "repair_ref": activity,
-                        "invalidated_refs": repair.invalidated_refs,
-                        "replacement_refs": repair.replacement_refs,
-                        "replayed": true,
-                    }));
+                let repaired = self
+                    .repair_under(&authority, space, &repair, JournalEntry::default())
+                    .await?;
+                let mut result = repaired.result;
+                match repaired.receipt {
+                    Some(receipt) => result["receipt"] = json!(receipt),
+                    None => result["replayed"] = json!(true),
                 }
-                check(store, space, &repair, &authority, &self.auth).await?;
-                // The engine's record of who wrote this and through what, as an
-                // ordinary write records it (§26).
-                let mut origin = json!({"principal_id": self.auth.principal_id});
-                if !self.auth.client.is_empty() {
-                    origin["channel"] = json!(self.auth.client);
-                }
-                let mut tx = crate::tx::Transaction::begin(
-                    store,
-                    space,
-                    origin,
-                    false,
-                    authority.clone(),
-                    (*self.auth).clone(),
-                )
-                .await?;
-                match stage(store, &mut tx, &repair, &key).await {
-                    Ok(Staged::Fresh(activity)) => {
-                        let outcome = tx.commit(JournalEntry::default()).await?;
-                        Ok(json!({
-                            "repair_ref": activity,
-                            "invalidated_refs": repair.invalidated_refs,
-                            "replacement_refs": repair.replacement_refs,
-                            "receipt": outcome.receipt,
-                        }))
-                    }
-                    Ok(Staged::Replayed(activity)) => Ok(json!({
-                        "repair_ref": activity,
-                        "invalidated_refs": repair.invalidated_refs,
-                        "replacement_refs": repair.replacement_refs,
-                        "replayed": true,
-                    })),
-                    Err(error) => Err(error),
-                }
+                Ok(result)
             })
             .await
         })
     }
+
+    /// The repair itself, for a caller that holds the write lock and resolved
+    /// the authority. `entry` names the request it commits under.
+    pub(crate) fn repair_under(
+        &self,
+        authority: &EffectiveAuthority,
+        space: &str,
+        repair: &RecordingRepair,
+        entry: JournalEntry,
+    ) -> impl Future<Output = Result<Repaired, KipError>> + Send {
+        Box::pin(async move {
+            check_shape(repair)?;
+            let store = &self.nexus.store;
+            let key = format!(
+                "{REPAIR_CLASS}:{}",
+                crate::schema::contracts::digest(&serde_json::to_value(repair).unwrap())?
+            );
+            // The same repair, retried, is answered from the recorded one under
+            // current authorization; nothing is checked or written again.
+            if let Some(activity) =
+                recorded(store, space, &key, repair, authority, &self.auth).await?
+            {
+                return Ok(Repaired {
+                    result: answer(repair, &activity),
+                    receipt: None,
+                });
+            }
+            check(store, space, repair, authority, &self.auth).await?;
+            // The engine's record of who wrote this and through what, as an
+            // ordinary write records it (§26).
+            let mut origin = json!({"principal_id": self.auth.principal_id});
+            if !self.auth.client.is_empty() {
+                origin["channel"] = json!(self.auth.client);
+            }
+            let mut tx = crate::tx::Transaction::begin(
+                store,
+                space,
+                origin,
+                false,
+                authority.clone(),
+                (*self.auth).clone(),
+            )
+            .await?;
+            match stage(store, &mut tx, repair, &key).await? {
+                Staged::Fresh(activity) => {
+                    let result = answer(repair, &activity);
+                    tx.answer = Some(result.clone());
+                    let outcome = tx.commit(entry).await?;
+                    Ok(Repaired {
+                        result,
+                        receipt: Some(outcome.receipt),
+                    })
+                }
+                Staged::Replayed(activity) => Ok(Repaired {
+                    result: answer(repair, &activity),
+                    receipt: None,
+                }),
+            }
+        })
+    }
+}
+
+/// What a repair answered: `{repair_ref, invalidated_refs, replacement_refs}`
+/// (§73.2), and the Receipt of the commit — none when the same repair was
+/// already on record.
+pub(crate) struct Repaired {
+    pub(crate) result: Json,
+    pub(crate) receipt: Option<anda_kip::Receipt>,
+}
+
+fn answer(repair: &RecordingRepair, activity: &str) -> Json {
+    json!({
+        "repair_ref": activity,
+        "invalidated_refs": repair.invalidated_refs,
+        "replacement_refs": repair.replacement_refs,
+    })
 }
 
 enum Staged {

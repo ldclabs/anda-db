@@ -225,6 +225,8 @@ pub fn analyze(command: &Command) -> Vec<Diagnostic> {
         Command::Kql(query) => analyze_kql(query, &mut out),
         Command::Kml(statement) => analyze_kml(statement, &mut out),
         Command::Meta(meta) => analyze_meta(meta, &mut out),
+        // A CONTROL payload is structured data with no Core Package words in it.
+        Command::Control(_) => {}
     }
     out
 }

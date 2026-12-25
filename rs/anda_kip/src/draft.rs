@@ -123,14 +123,17 @@ pub fn check_draft_definition(kind: DefineKind, definition: &Json) -> Result<(),
             );
         }
         if let Some(by) = members.get("functional_by") {
-            if by != "object_type" {
-                return reject(format!("functional_by is \"object_type\", got {by}"));
+            if by != "object_type" && by != "object_kind" {
+                return reject(format!(
+                    "functional_by is \"object_type\" or \"object_kind\", got {by}"
+                ));
             }
             if members.get("functional") == Some(&Json::Bool(true)) {
                 return reject("functional_by cannot be combined with functional: true".into());
             }
-            // The partition is the object's Concept Type, so the object is
-            // declared as Concepts; an omitted one is unconstrained.
+            // The partition is the object's Concept Type (and its immutable
+            // `kind`), so the object is declared as Concepts; an omitted one is
+            // unconstrained.
             let object = members.get("object");
             let concepts_only = object.and_then(Json::as_object).is_some_and(|object| {
                 !object.contains_key("literal_types")

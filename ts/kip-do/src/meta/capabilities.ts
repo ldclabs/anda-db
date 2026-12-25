@@ -13,6 +13,7 @@
  */
 
 import type { Json } from '../json.js'
+import { CONTROL_ACTIONS } from '../control-operation.js'
 import { BELIEF_STATUSES } from '../kip/semantics.js'
 import { specRevision, parserVersion } from '../kip/parser.js'
 import { BASELINE_ID } from '../projection/policy.js'
@@ -46,6 +47,9 @@ export const MAX_DEPENDENTS_DEPTH = 8
 export const CAPABILITY_REGISTRY: Readonly<Record<string, Json>> = {
   serializable_isolation: true, // §32.2: one Durable Object serializes its callers
   atomic_batch: false, // §75.3: a batch runs operation by operation; one MUTATE block is one Transaction
+  exec_ast: true, // §73.2: `Operation.ast`, held to the rules its text would be
+  // §73.2: the structured actions served; `erasure_plan` is not.
+  control_operations: { actions: [...CONTROL_ACTIONS] },
   // §34.5: every committed transaction is kept, so a key never expires. The
   // detail rides on the entry rather than in a sibling map, because §67.4
   // shows the value there and a caller that read the two apart could read a
@@ -243,7 +247,7 @@ export function capabilities(host: HostCapabilities = {}): Json {
     // and the lineage fields, Profile §6.2, §7), which this engine refuses to
     // have written but does not yet compute on read.
     profiles: [...CONFORMANCE_PROFILES],
-    languages: ['KQL', 'KML', 'META'],
+    languages: ['KQL', 'KML', 'META', 'CONTROL'],
     supported: {
       // §67.4: the registry, by the names the Specification fixes, at the
       // address the reference engine reports it from. A registry a client has

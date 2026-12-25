@@ -780,28 +780,16 @@ async fn a_repair_keeps_the_original_claim_time() {
     )
     .await;
 
-    let proposition = |id: String| {
-        let nexus = &nexus;
-        async move {
-            ok(
-                nexus,
-                r#"FIND(?a.proposition.id) WHERE { ?a ASSERTION {id: :id} }"#,
-                json!({"id": id}),
-            )
-            .await[0]
-                .clone()
-        }
-    };
     let january = diet_like(&nexus, &alice, "2026-02-01T00:00:00.000Z").await;
     assert_eq!(
         january["accepted_values"],
-        json!([proposition(replacement.clone()).await]),
+        json!([{"id": dark}]),
         "{january:#}"
     );
     let now = diet_like(&nexus, &alice, "2026-09-25T00:00:00.000Z").await;
     assert_eq!(
         now["accepted_values"],
-        json!([proposition(handle("right_light")).await]),
+        json!([{"id": handle("light")}]),
         "{now:#}"
     );
     let raw = ok(

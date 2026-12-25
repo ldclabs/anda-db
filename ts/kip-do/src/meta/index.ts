@@ -666,7 +666,7 @@ function protocol(): Json {
     kip: KIP_VERSION,
     implementation: { name: '@ldclabs/kip-do', runtime: 'cloudflare-durable-object' },
     grammar: { parser: parserVersion(), spec_revision: specRevision() },
-    languages: ['KQL', 'KML', 'META'],
+    languages: ['KQL', 'KML', 'META', 'CONTROL'],
   } as Json
 }
 

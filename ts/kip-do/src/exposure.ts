@@ -27,7 +27,7 @@ import type { Store } from './store/store.js'
 import { nowTime } from './time.js'
 
 /** The most entries one call records or returns. */
-export const MAX_EXPOSURES = 1000
+export const MAX_EXPOSURES = 1024
 const READ_BATCH = 256
 
 export type Exposure = 'retrieved' | 'used'
@@ -59,9 +59,11 @@ export interface ExposureRecord {
 /** A bounded page of the log, oldest first. */
 export interface ExposureQuery {
   element_id?: string
+  /** Keep entries whose `snapshot_seq` is greater; a page is resumed with `cursor`. */
+  after_seq?: number
   /** The `next_cursor` of an earlier page. */
   cursor?: string
-  /** `1..=1000`; default 100. */
+  /** `1..=1024`; default 100. */
   limit?: number
 }
 
@@ -154,6 +156,8 @@ export function readExposures(host: ExposureHost, space: string, query: Exposure
     if (!match) throw errors.cursorInvalid('invalid exposure cursor')
     after = Number(match[1])
   }
+  const afterSeq = query.after_seq ?? -1
+  if (!Number.isSafeInteger(afterSeq)) throw errors.constraintViolation('after_seq is a Space sequence')
   requirePermitted(host.authority.authorize('read_audit', spaceResource(), host.auth))
   let scanned = after
   const records: ExposureRecord[] = []
@@ -161,8 +165,8 @@ export function readExposures(host: ExposureHost, space: string, query: Exposure
   let more = false
   pages: while (true) {
     const rows = (query.element_id === undefined
-      ? host.store.sql.exec('SELECT * FROM kip_exposures WHERE space = ? AND id > ? ORDER BY id LIMIT ?', space, scanned, READ_BATCH)
-      : host.store.sql.exec('SELECT * FROM kip_exposures WHERE space = ? AND element = ? AND id > ? ORDER BY id LIMIT ?', space, query.element_id, scanned, READ_BATCH)
+      ? host.store.sql.exec('SELECT * FROM kip_exposures WHERE space = ? AND snapshot_seq > ? AND id > ? ORDER BY id LIMIT ?', space, afterSeq, scanned, READ_BATCH)
+      : host.store.sql.exec('SELECT * FROM kip_exposures WHERE space = ? AND element = ? AND snapshot_seq > ? AND id > ? ORDER BY id LIMIT ?', space, query.element_id, afterSeq, scanned, READ_BATCH)
     ).toArray() as unknown as ExposureRow[]
     for (const row of rows) {
       scanned = row.id

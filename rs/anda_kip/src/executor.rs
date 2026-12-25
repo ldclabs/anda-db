@@ -47,6 +47,7 @@ use crate::request::{
 ///             Command::Kql(_query) => todo!("run the read"),
 ///             Command::Kml(_statement) => todo!("run the transaction"),
 ///             Command::Meta(_command) => todo!("answer the introspection"),
+///             Command::Control(_operation) => todo!("run the control operation"),
 ///         }
 ///     }
 /// }
@@ -140,8 +141,8 @@ pub async fn execute_readonly(
 fn admits_readonly(command: &Command) -> Result<(), KipError> {
     if command.is_mutation() {
         return Err(KipError::readonly_violation(
-            "this endpoint executes KQL and META only; KML mutations must go through the \
-             state-capable runtime",
+            "this endpoint executes KQL, META and CONTROL reads only; KML mutations and \
+             state-changing CONTROL operations must go through the state-capable runtime",
         ));
     }
     Ok(())

@@ -2,8 +2,8 @@
 
 [English](anda-brain-nexus-contracts.md)
 
-本次实现对应 KIP `70ba8f8`。协议版本仍是 KIP 2.0，标准包是
-`kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d9ac14b9…`；草案原地重写了 2.0.0，用 2.1.0 草案激活过的 Space 不迁移）。Rust 与 SQLite/Durable Object 引擎均已提供
+本次实现对应 KIP `2c6f42d`。协议版本仍是 KIP 2.0，标准包是
+`kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`；草案原地重写了 2.0.0，用 2.1.0 草案激活过的 Space 不迁移）。Rust 与 SQLite/Durable Object 引擎均已提供
 下列接口。Brain 的检索策略、调度循环、工具适配器与五意图 Memory Interface
 由 Anda Brain 接入；数据库负责权限、引用、版本、事务和记录有效性。
 
@@ -46,6 +46,8 @@ Rust 的 `anda_kip::cognitive` 和 TypeScript 包根导出 `ArtifactPin`、
 | 用观察结果完成对账 | `reconcile_dispatch(space, attempt_id, expected, outcome_ref)` | `reconcileDispatch(attemptId, expected, outcomeRef, space?)` |
 | 晋升草稿符号（`manage_schema`） | `promote_draft_symbol(space, kind, from, to)` | `promoteDraftSymbol(kind, from, to, space?)` |
 | 导入 Capsule 并映射源草稿符号（仅 Rust） | `import_capsule_mapped(space, capsule, isolate, symbols)` | — |
+
+`repair_recording`、`read_exposures`、`promote_draft` 与隔离（quarantine）也可以作为 `{"language": "CONTROL", "control": {"action": …}}` 操作发送（§73.2），支持幂等键并返回 Receipt。`DESCRIBE CAPABILITIES` 在 `control_operations` 中列出可用的 action。这类载荷由宿主代码构造，不能由模型填写。
 
 草稿词汇（§20.16）：给 Brain 的 agent Principal 授予 `propose_schema` 后，它可以把 `DEFINE PREDICATE` / `DEFINE CONCEPT TYPE` 作为独立命令执行；结果为 `{ref, schema_environment_version}`，名称已被占用时报 `SchemaSymbolConflict`（重试靠幂等键，不要重新定义）。`propose_schema` 不包含 `manage_schema`：排一个 `review_schema` SleepTask（键为 `review_schema:<kind>:<确切引用>`），由 owner 通过上表的宿主 API 执行晋升。草稿包在每次 `ensure_schema` / `activatePackages` 后都会保留。
 

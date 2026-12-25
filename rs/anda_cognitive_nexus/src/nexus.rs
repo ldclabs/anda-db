@@ -755,8 +755,10 @@ impl Session {
                     reason,
                     &authority,
                     &self.auth,
+                    Default::default(),
                 )
                 .await
+                .map(|_| ())
             })
             .await
         })
@@ -776,8 +778,10 @@ impl Session {
                     element,
                     &authority,
                     &self.auth,
+                    Default::default(),
                 )
                 .await
+                .map(|_| ())
             })
             .await
         })
@@ -1402,17 +1406,16 @@ impl Session {
         to: &str,
     ) -> impl Future<Output = Result<u64, KipError>> + Send {
         Box::pin(async move {
-            let origin = serde_json::to_value(anda_kip::ReceiptOrigin {
-                principal_id: self.auth.principal_id.clone(),
-                actor_binding_id: None,
-                delegation_digest: crate::tx::delegation_digest(&self.auth.delegation_chain),
-            })
-            .unwrap_or(Json::Null);
+            let entry = crate::store::space::JournalEntry {
+                origin: serde_json::to_value(crate::tx::receipt_origin(&self.auth))
+                    .unwrap_or(Json::Null),
+                ..Default::default()
+            };
             self.governed(space_id, Permission::ManageSchema, async || {
                 let row = self
                     .nexus
                     .store
-                    .promote_draft_symbol(space_id, kind, from, to, origin)
+                    .promote_draft_symbol(space_id, kind, from, to, entry)
                     .await?;
                 Ok(row.schema_environment_version)
             })
@@ -1526,6 +1529,7 @@ impl Executor for Session {
             Command::Kml(statement) => self.run_write(&call, &statement).await,
             Command::Kql(query) => self.run_read(&call, Read::Kql(&query)).await,
             Command::Meta(command) => self.run_read(&call, Read::Meta(&command)).await,
+            Command::Control(control) => self.run_control(&call, &control).await,
         }
     }
 }
@@ -1704,11 +1708,11 @@ impl Session {
 
 /// One operation's coordinates: the Space it runs in, the envelope and the
 /// operation it arrived in, and the identity it runs as.
-struct Call<'a> {
-    space: &'a str,
-    request: &'a Request,
-    operation: &'a Operation,
-    auth: &'a AuthContext,
+pub(crate) struct Call<'a> {
+    pub(crate) space: &'a str,
+    pub(crate) request: &'a Request,
+    pub(crate) operation: &'a Operation,
+    pub(crate) auth: &'a AuthContext,
 }
 
 /// The two read languages, which run through one lane.
@@ -1815,24 +1819,17 @@ impl Session {
             }
             decision.into_result()?;
         }
-        // Journals written before the digest existed replay as they did.
         let digest = crate::kml::request_digest(statement, call.request, call.operation);
-        if !row.request_digest.is_empty() && row.request_digest != digest {
-            return Err(anda_kip::KipError::new(
-                anda_kip::KipErrorCode::IdempotencyConflict,
-                format!(
-                    "idempotency key {key:?} already committed transaction {} for a different \
-                     request; a key names one piece of work, and reusing it for another would \
-                     answer this one with that one's receipt",
-                    row.tx_id
-                ),
-            ));
-        }
+        crate::kml::same_request(&row, &key, &digest)?;
         Ok(Some(crate::kml::replay(&row)))
     }
 
     /// State preconditions are checked under the execution lock, after replay.
-    async fn check_preconditions(&self, space: &str, request: &Request) -> Result<(), KipError> {
+    pub(crate) async fn check_preconditions(
+        &self,
+        space: &str,
+        request: &Request,
+    ) -> Result<(), KipError> {
         if let Some(preconditions) = &request.preconditions {
             let row = self.nexus.store.get_space(space).await?;
             if let Some(expected) = preconditions.space_seq
@@ -1928,7 +1925,7 @@ impl Session {
         Ok(())
     }
 
-    fn authority(
+    pub(crate) fn authority(
         &self,
         space: &str,
         auth: &AuthContext,
@@ -2080,7 +2077,12 @@ impl Executor for CognitiveNexus {
 /// Stated as data rather than prose so a caller can branch on it instead of
 /// discovering the gap through an error.
 pub fn supported_command_types() -> &'static [CommandType] {
-    &[CommandType::Kml, CommandType::Kql, CommandType::Meta]
+    &[
+        CommandType::Kml,
+        CommandType::Kql,
+        CommandType::Meta,
+        CommandType::Control,
+    ]
 }
 
 /// Holds what one call carries to the portable numeric profile (§9.3).
@@ -2119,6 +2121,11 @@ fn check_numbers(
         requires: &request.requires,
         options: &request.options,
         extensions: &request.extensions,
+    };
+    // A CONTROL payload is no command tree; the operation below carries it.
+    let command = match command {
+        Command::Control(_) => None,
+        command => Some(command),
     };
     serde_json::to_value((command, envelope, operation))
         .map_err(|e| KipError::invalid_request_envelope(e.to_string()))

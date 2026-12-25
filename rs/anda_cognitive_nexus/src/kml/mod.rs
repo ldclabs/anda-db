@@ -724,6 +724,28 @@ pub(crate) async fn find_transaction_for_key(
         }))
 }
 
+/// Refuses a key already spent on a different request (§34.4).
+///
+/// Journals written before the digest existed replay as they did.
+pub(crate) fn same_request(
+    row: &crate::store::rows::TransactionRow,
+    key: &str,
+    digest: &str,
+) -> Result<(), KipError> {
+    if row.request_digest.is_empty() || row.request_digest == digest {
+        return Ok(());
+    }
+    Err(KipError::new(
+        anda_kip::KipErrorCode::IdempotencyConflict,
+        format!(
+            "idempotency key {key:?} already committed transaction {} for a different \
+             request; a key names one piece of work, and reusing it for another would \
+             answer this one with that one's receipt",
+            row.tx_id
+        ),
+    ))
+}
+
 pub(crate) fn idempotency_key(request: &Request, operation: &Operation) -> String {
     operation
         .idempotency_key

@@ -127,6 +127,20 @@ async function post(
   return postBatch(stub, [{ command, parameters: params }], extra)
 }
 
+type WireOperation = { command?: string; ast?: unknown; control?: unknown; language?: string; parameters?: JsonMap }
+
+/** One case or batch member as the operation the wire carries. */
+function wire(op: NonNullable<Case['operations']>[number], captured: JsonMap): WireOperation {
+  if ([op.command, op.ast, op.control].filter((payload) => payload !== undefined).length !== 1) {
+    throw new Error('an operation carries exactly one of command, ast and control')
+  }
+  const { params, ...payload } = op
+  // A structured CONTROL payload binds no parameters.
+  return payload.control !== undefined
+    ? payload
+    : { ...payload, parameters: { ...captured, ...params } as JsonMap }
+}
+
 /**
  * Sends operations as one KIP request and flattens the answer as KIP's runner
  * does: the top-level error, else the first operation error in order, else
@@ -135,7 +149,7 @@ async function post(
  */
 async function postBatch(
   stub: DurableObjectStub<ConformanceKipDatabase>,
-  operations: { command: string; parameters: JsonMap }[],
+  operations: WireOperation[],
   extra: Record<string, unknown> = {},
 ): Promise<Flat> {
   const body = { kip: '2.0', operations, ...extra }
@@ -174,8 +188,10 @@ async function runCase(
   captured: JsonMap,
   capabilities: JsonMap,
 ): Promise<Outcome> {
-  if ((testCase.command === undefined) === (testCase.operations === undefined)) {
-    throw new Error('a case carries one command or one operations batch')
+  const { command, ast, control, language, params } = testCase
+  const single = command !== undefined || ast !== undefined || control !== undefined
+  if (single === (testCase.operations !== undefined)) {
+    throw new Error('a case carries one operation or one operations batch')
   }
   checkResultOrder(testCase.expect.result as Json | undefined, testCase.ordered === true)
   const requires = testCase.envelope?.requires
@@ -194,17 +210,14 @@ async function runCase(
   if (shapes !== undefined && (!Array.isArray(shapes) || shapes.length === 0)) {
     throw new Error('result_contains_any requires a nonempty list of partial results')
   }
-  const operations = testCase.operations ?? [{ command: testCase.command!, params: testCase.params }]
+  const operations = testCase.operations ?? [{ command, ast, control, language, params }]
   const expectedStatuses = testCase.expect.operation_statuses
   if (expectedStatuses !== undefined && (!Array.isArray(expectedStatuses) ||
       expectedStatuses.length !== operations.length || testCase.expect.error !== undefined ||
       expectedStatuses.some(s => s !== 'succeeded' && s !== 'no_effect'))) {
     throw new Error('operation_statuses needs one success status per operation and no expected error')
   }
-  const outcome = await postBatch(stub, operations.map(op => ({
-    command: op.command,
-    parameters: { ...captured, ...op.params } as JsonMap,
-  })), testCase.envelope)
+  const outcome = await postBatch(stub, operations.map((op) => wire(op, captured)), testCase.envelope)
 
   if ('error' in outcome) {
     if (outcome.error.code === expectedError || alternatives.includes(outcome.error.code)) {
@@ -287,8 +300,8 @@ describe.sequential('KIP 2.0 conformance', () => {
   it('runs the same fixtures the reference engine runs', () => {
     // A shrinking suite is a silent loss of coverage; the generator reads the
     // fixture directory, so a bad path shows up here first.
-    expect(FIXTURES.length).toBeGreaterThanOrEqual(29)
-    expect(CASE_COUNT).toBeGreaterThanOrEqual(467)
+    expect(FIXTURES.length).toBeGreaterThanOrEqual(30)
+    expect(CASE_COUNT).toBeGreaterThanOrEqual(491)
   })
 
   for (const fixture of FIXTURES) {

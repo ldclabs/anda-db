@@ -670,8 +670,9 @@ fn unsupported_prose() -> Json {
 /// in one transaction is the `atomic_batch` capability, not a level
 /// requirement.
 ///
-/// `KIP-CognitiveMemory` is not claimed: it adds recording repair (§57.8),
-/// which this engine lacks and lists in `unsupported`.
+/// `KIP-CognitiveMemory` is not claimed: GradingState and the lineage fields
+/// are refused on write but not computed on read, and selection dependencies
+/// (§57.7) are not evaluated.
 pub const CONFORMANCE_PROFILES: &[anda_kip::ConformanceProfile] =
     &[anda_kip::ConformanceProfile::Core];
 
@@ -739,6 +740,14 @@ const REGISTRY: &[(&str, bool, Option<&str>)] = &[
     // §32.2: mutations serialize behind one write lock that readers share.
     ("serializable_isolation", true, None),
     ("atomic_batch", false, None),
+    // §73.2: `Operation.ast`, held to the rules its text would be.
+    ("exec_ast", true, None),
+    // §73.2: the structured CONTROL actions served; `erasure_plan` is not.
+    (
+        "control_operations",
+        true,
+        Some(crate::control_operation::ACTIONS),
+    ),
     // §34.5: every journalled transaction is kept, so a key never expires.
     (
         "idempotency_retention",

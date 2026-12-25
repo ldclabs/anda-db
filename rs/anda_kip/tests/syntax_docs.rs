@@ -74,6 +74,7 @@ fn the_syntax_card_covers_all_three_surfaces() {
             Command::Kql(_) => kql += 1,
             Command::Kml(_) => kml += 1,
             Command::Meta(_) => meta += 1,
+            Command::Control(_) => unreachable!("CONTROL has no textual form"),
         }
     }
     assert!(

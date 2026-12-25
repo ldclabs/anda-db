@@ -18,7 +18,6 @@ import { RECEIPT_DIGEST_ALGORITHM } from './receipt.js'
 import { sha3_256Text } from './digest.js'
 import { KipError, errors, type KipErrorJSON } from './errors.js'
 import { canonicalJson, type Json, type JsonMap } from './json.js'
-import { parseKip } from './kip/parser.js'
 import {
   mergeRequestContext,
   systemAuth,
@@ -27,11 +26,14 @@ import {
 } from './governance/index.js'
 import { CognitiveNexus, type NexusOptions, type ReadOptions } from './nexus.js'
 import { KIP_VERSION } from './meta/capabilities.js'
+import { controlMutates } from './control-operation.js'
 import type { IngestContext } from './kml/index.js'
 import { receiptDigest } from './receipt.js'
 import {
   checkEnvelope,
+  parseOperation,
   type ExecutionMode,
+  type KipPayload,
   type KipRequestEnvelope,
   type OnError,
 } from './request.js'
@@ -227,9 +229,13 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
    * The parsed semantics decide, never the caller's framing: a request that
    * calls its command a query and sends a mutation runs as the mutation it is,
    * or not at all.
+   *
+   * `command` is KIP text, or the payload of one operation: `{ast}` for a
+   * command already parsed, `{control}` for a structured CONTROL operation
+   * (§73.2).
    */
   executeKip(
-    command: string,
+    command: string | KipPayload,
     params: JsonMap = {},
     context?: RequestContext,
     read?: ReadOptions,
@@ -240,14 +246,32 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
     try {
       const auth = this.authenticate(context)
       const session = this.nexus.session(auth)
-      const parsed = parseKip(command)
-      if (readonly && 'Kml' in parsed) {
+      const parsed = parseOperation(typeof command === 'string' ? { command } : command)
+      if (readonly && ('Control' in parsed ? controlMutates(parsed.Control) : 'Kml' in parsed)) {
         // §76: the read-only path rejects state-changing *semantics*, not a
         // declared label — so no envelope field can talk a write past it.
         throw errors.readonlyViolation(
-          'this endpoint executes KQL and META only; KML mutations must go ' +
-            'through the state-capable runtime',
+          'this endpoint executes reads only; KML mutations and state-changing CONTROL ' +
+            'operations must go through the state-capable runtime',
         )
+      }
+      if ('Control' in parsed) {
+        const answer = session.control(parsed.Control, idempotencyKey)
+        if ('read' in answer) {
+          return {
+            status: 'succeeded',
+            result: answer.read,
+            context: { snapshot_seq: answer.snapshotSeq },
+          }
+        }
+        const { outcome, result, transactionClass } = answer
+        return {
+          status: outcome.status === 'no_effect' ? 'no_effect' : 'succeeded',
+          result,
+          ...(outcome.warnings.length === 0 ? {} : { warnings: outcome.warnings }),
+          receipt: receiptOf(outcome, auth, transactionClass),
+          extensions: { 'kip-do/outcome': outcome },
+        }
       }
       if ('Kml' in parsed) {
         const outcome = session.mutate(parsed.Kml, params, {
@@ -319,12 +343,11 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
    * a caller could vary.
    */
   executeKipBatch(
-    commands: readonly {
+    commands: readonly (KipPayload & {
       op_id?: string
-      command: string
       parameters?: JsonMap
       idempotencyKey?: string
-    }[],
+    })[],
     context?: RequestContext,
     read?: ReadOptions,
     execution: { mode: ExecutionMode; onError: OnError } = {
@@ -348,7 +371,7 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
         continue
       }
       const result = this.executeKip(
-        operation.command,
+        operation,
         operation.parameters ?? {},
         context,
         read,
@@ -417,7 +440,10 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
     const results = this.executeKipBatch(
       operations.map((operation, index) => ({
         ...(operation.op_id === undefined ? {} : { op_id: operation.op_id }),
-        command: operation.command ?? '',
+        ...(operation.language === undefined ? {} : { language: operation.language }),
+        ...(operation.command === undefined ? {} : { command: operation.command }),
+        ...(operation.ast === undefined ? {} : { ast: operation.ast }),
+        ...(operation.control === undefined ? {} : { control: operation.control }),
         // §74: a top-level `parameters` block is the request's own binding
         // environment; an operation's own block narrows it. Merged here rather
         // than in the engine, because binding is an envelope concern and the
@@ -554,7 +580,11 @@ function topLevelStatus(
  * ran under: the Principal, the ActorBinding it spoke through if any, and a
  * digest of the delegation chain when the request named one.
  */
-export function receiptOf(outcome: Outcome, auth: AuthContext): KipReceipt {
+export function receiptOf(
+  outcome: Outcome,
+  auth: AuthContext,
+  transactionClass = 'cognitive',
+): KipReceipt {
   const unsigned: Omit<KipReceipt, 'receipt_digest'> = {
     status: outcome.status,
     tx_id: outcome.tx_id,
@@ -562,7 +592,7 @@ export function receiptOf(outcome: Outcome, auth: AuthContext): KipReceipt {
     snapshot_seq: outcome.snapshot_seq,
     ...(outcome.space_seq === null ? {} : { space_seq: outcome.space_seq }),
     ...(outcome.committed_at === null ? {} : { committed_at: outcome.committed_at }),
-    transaction_class: 'cognitive',
+    transaction_class: transactionClass,
     ...(outcome.request_digest === ''
       ? {}
       : { request_digest: outcome.request_digest }),
@@ -633,4 +663,11 @@ function statusForError(error: KipErrorJSON | undefined): number {
   }
 }
 
-export type { ExecutionMode, KipRequestEnvelope, OnError } from './request.js'
+export type {
+  ExecutionMode,
+  KipLanguage,
+  KipOperation,
+  KipPayload,
+  KipRequestEnvelope,
+  OnError,
+} from './request.js'

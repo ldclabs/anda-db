@@ -3,8 +3,8 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_kip.svg)](https://crates.io/crates/anda_kip)
 [![Docs.rs](https://docs.rs/anda_kip/badge.svg)](https://docs.rs/anda_kip)
 
-Tracks KIP at `70ba8f8`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
+Tracks KIP at `2c6f42d`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
 `anda_kip` is the protocol SDK of the [AndaDB](https://github.com/ldclabs/anda-db)
@@ -56,6 +56,8 @@ erase the audit trail.
   with a category, a retry class and a recovery hint;
 - **`request`** — the runtime envelope (§71–§85), including ingestion contexts,
   execution modes and receipts;
+- **`control`** — structured CONTROL payloads (§73.2), which no KIP text can
+  express;
 - **`types`** — the Core data model (§6–§19);
 - **`capsule`** — portable Cognitive Capsules (§37–§41), with the canonical
   serialization their digests are taken over (§37.7);
@@ -199,7 +201,7 @@ also rebuild the WASM oracle with `pnpm run build:oracle-wasm`.
 ## Vendored KIP documents
 
 The Specification, syntax card, companions, grammars, schemas, profile and
-`brain/` cards are copies of KIP `70ba8f8`, byte for byte except:
+`brain/` cards are copies of KIP `2c6f42d`, byte for byte except:
 
 - file names drop the `KIP-2.0-` prefix (`KIP-2.0-Memory-Interface.md` →
   `Memory-Interface.md`, `grammar/KIP-2.0-KQL.ebnf` → `grammar/KQL.ebnf`,
@@ -209,7 +211,7 @@ The Specification, syntax card, companions, grammars, schemas, profile and
 - links to documents not vendored here (the Architecture, the resolution
   records, `conformance/`, `migration/`) point at the KIP repository.
 
-`Cognitive-Consistency.md` is upstream's redirect table: its contracts moved
+`Cognitive-Consistency.md` is a redirect table upstream has archived: its contracts moved
 into the Specification and the Brain Runtime / Validated Learning companions
 (`BRAIN_RUNTIME`, `VALIDATED_LEARNING`). The bundled Schema Package artifacts
 live in `anda_cognitive_nexus/profiles/`.

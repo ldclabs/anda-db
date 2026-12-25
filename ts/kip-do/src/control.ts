@@ -127,17 +127,13 @@ export function projectionPolicyAt(
   ) as unknown as Policy
   if ('accept' in settings) policy.accept = requested.accept
   if ('material' in settings) policy.material = requested.material
-  if (
-    ['modes', 'include_predicted', 'include_hypothetical'].some(
-      (k) => k in settings,
-    )
-  )
-    policy.modes = requested.modes
+  if ('modes' in settings) policy.modes = requested.modes
   if ('explanation' in settings) policy.explanation = requested.explanation
   if (policy.material > policy.accept)
     throw errors.constraintViolation('material exceeds accept')
   Object.assign(policy, {
     id: requested.id,
+    include: requested.include,
     explicit_selection: explicit,
     context_refs: requested.context_refs,
     purpose: requested.purpose,

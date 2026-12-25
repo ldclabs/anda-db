@@ -31,8 +31,8 @@ no ORDER BY or aggregate; any other LIMIT does not bypass the budget. Historical
 lookups, charge the visited versions/candidates, and reuse reconstruction per
 kind within one query. See the [paired benchmarks](benchmarks/anda_nexus_2026-09-23/README.md).
 
-Tracks KIP at `70ba8f8`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
+Tracks KIP at `2c6f42d`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [KIP reference](anda_kip.md) and the
 [Anda Brain host-contract guide](anda-brain-nexus-contracts.zh.md).
 
@@ -49,7 +49,9 @@ World time and belief follow the 2.0 draft at that commit. A claim with no
 observed value ends the earlier open one at its start (temporal succession,
 §25.4), so a world change is one `ASSERT` and `SUPERSEDING` is only for a claim
 that was wrong. `functional` slots hold a conflict set, `functional_by:
-"object_type"` partitions them by the object's Concept Type, and
+"object_type"` partitions them by the object's Concept Type,
+`functional_by: "object_kind"` (what `prefers` declares) also by an
+`attributes.kind` its Concept Type makes immutable, and
 `WITH EPISTEMIC {policy: "kip:memory-default"}` resolves conflicts by context
 specificity, first-person testimony and recency. `expired` is computed, never
 stored. `?x SEARCH <KIND> "term" LIMIT k` joins keyword retrieval into a
@@ -514,6 +516,21 @@ the weight:
   two independent groups into one. That is exactly the shape of manufactured
   corroboration.
 
+Two defaults decide what counts. `imported` claims are left out unless the read
+says `include_imported: true` (§49), and `basis.include` then says so. This
+applies to `kip:memory-default` everywhere, and to the baseline in Spaces
+created by 0.18 or later: an older Space keeps the baseline recorded with it,
+which admits them, until the host publishes another with
+`set_projection_policy`. A conflict that `kip:memory-default` resolves is
+settled by elimination: each rule drops the candidates another one prevails
+over, and what is left goes to the next rule.
+
+`BELIEF SLOT` answers one row per subject. `accepted_values` holds the accepted
+objects as KQL returns them — a literal, or `{id}` for a Concept — and a slot
+whose only candidates are rejected is `uncertain`. A third argument narrows a
+`functional_by` slot to one partition: `BELIEF SLOT (:alice, "prefers",
+"color_scheme")`.
+
 A functional predicate triggers conflict-set expansion: nobody said "not
 healthy", but somebody said "degraded", and the schema says there can be only
 one.
@@ -525,6 +542,32 @@ fiction.
 Protected actor trust weights participate in projection and are retained by Space
 sequence. Evidence quality is not automatically graded; the returned warning
 states that boundary. `DESCRIBE TRUST` reports the protected configuration.
+
+---
+
+## Structured operations
+
+An operation carries exactly one of `command`, `ast` and `control` (§73.2).
+
+`ast` is the executable AST `parse_kip` produces. It is held to the rules its
+text would be, so a tree no text could have produced fails as that text would,
+and a resend under the same idempotency key may use either form.
+
+`control` runs a host operation that no KIP text can express:
+
+| `action` | Permission | Answers |
+| --- | --- | --- |
+| `repair_recording` | `repair_recording` on each invalidated Assertion | `{repair_ref, invalidated_refs, replacement_refs}` |
+| `read_exposures` | `read_audit` | `{entries, next_cursor, cursor}` |
+| `promote_draft` | `manage_schema` | `{kind, from, to, schema_environment_version}` |
+| `set_quarantine` | `quarantine` on the element | `{target_ref, quarantined}` |
+
+A write is authorized first, then replayed by its idempotency key, then checked
+against the request's preconditions. It commits by itself with a `governance`
+Receipt, and work already done answers `no_effect`. The read-only path admits
+`read_exposures` alone. `DESCRIBE CAPABILITIES` lists the served actions under
+`control_operations`; `erasure_plan` and a dry run of any action fail
+`UnsupportedCapability`. Never let a model fill in `control`.
 
 ---
 

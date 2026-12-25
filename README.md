@@ -26,19 +26,20 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
 
 | Package                                                                     | Version |
 | --------------------------------------------------------------------------- | ------- |
-| `anda_cognitive_nexus`                                                      | 0.17.0  |
-| `anda_kip`                                                                  | 0.16.3  |
-| `@ldclabs/kip-do` (npm)                                                     | 0.15.1  |
+| `anda_cognitive_nexus`                                                      | 0.18.0  |
+| `anda_kip`                                                                  | 0.17.0  |
+| `@ldclabs/kip-do` (npm)                                                     | 0.16.0  |
 | `anda_db`, `anda_db_schema`, `anda_db_derive`                               | 0.15.0  |
 | `anda_db_btree`, `anda_db_tfs`, `anda_db_hnsw`, `anda_object_store`         | 0.15.0  |
-| `anda_db_server`, `anda_cognitive_nexus_server`                             | 0.15.0  |
-| `anda_kip_wasm`                                                             | 0.14.3  |
+| `anda_db_server`                                                            | 0.15.0  |
+| `anda_cognitive_nexus_server`                                               | 0.16.0  |
+| `anda_kip_wasm`                                                             | 0.15.0  |
 | `anda_db_shard_proxy`                                                       | 0.14.2  |
 | `anda_db_utils`                                                             | 0.14.0  |
 | `cf-tokenizer` (standalone service, own versioning)                         | 1.0.1   |
 
 - Rust 1.95 or newer is required (edition 2024).
-- The workspace tracks KIP `70ba8f8` for protocol version `2.0`, with the
+- The workspace tracks KIP `2c6f42d` for protocol version `2.0`, with the
   bundled `kip://profiles/cognitive-memory@2.0.0` draft Schema Package. KIP
   protocol versions are independent of package versions.
 - `anda_db` 0.15 and Nexus 0.17 read the stores of every older release and
@@ -50,7 +51,8 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
   0.14.0 afterwards. The first open by 0.14.5 or newer replaces the bundled
   package revisions 0.14.0–0.14.4 installed. Rust Nexus 0.16.0 and
   `kip-do` 0.15.0 install the KIP `70ba8f8` revisions and rebuild the
-  Proposition search index. Use these engine versions or later to reopen an upgraded store.
+  Proposition search index. Rust Nexus 0.18.0 and `kip-do` 0.16.0 install the
+  KIP `2c6f42d` revisions. Use these engine versions or later to reopen an upgraded store.
 
 Read the [changelog](CHANGELOG.md) before upgrading. KIP 1.x stores migrate
 through the [v1 migration guide](docs/kip-v1-migration.md).

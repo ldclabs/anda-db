@@ -2,6 +2,78 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_kip 0.17.0 / anda_cognitive_nexus 0.18.0 / kip-do 0.16.0] — 2026-12-25
+
+Both KIP engines follow KIP `2c6f42d`: preferences partitioned by kind, belief
+slots that answer with values, `Operation.ast` and structured CONTROL
+operations. Storage formats are unchanged.
+
+| Package                                      | Version |
+| -------------------------------------------- | ------- |
+| `anda_kip`                                   | 0.17.0  |
+| `anda_cognitive_nexus`                       | 0.18.0  |
+| `anda_cognitive_nexus_server`                | 0.16.0  |
+| `@ldclabs/kip-do` (with `kip-lang` `^2.6.0`) | 0.16.0  |
+| `anda_kip_wasm` (parser test oracle)         | 0.15.0  |
+
+### Upgrading
+
+1. The first open installs the new revisions of the bundled packages
+   (`cognitive-memory@2.0.0` is now `sha256:d28de430…`). Do not reopen the store
+   with an older engine afterwards.
+2. **`accepted_values` holds values.** A `BELIEF SLOT` used to list Proposition
+   ids. It now lists the accepted objects as KQL returns them: a literal, or
+   `{id}` for a Concept. Proposition ids are in `candidate_projections`.
+3. **Imported claims need `include_imported: true`.** The baseline (version 4)
+   and structural (version 2) policies leave out `mode: "imported"`, as
+   `kip:memory-default` already did (§49). Claims migrated from KIP 1.x have that
+   mode. A Space created by an older engine keeps the baseline recorded with it
+   until the host publishes another with `set_projection_policy`.
+4. **`prefers` partitions by kind.** Two preferences compete only within one
+   Concept Type and, where that type makes `attributes.kind` immutable, one kind.
+5. Rust hosts matching on `Command` add an arm for `Command::Control`, and code
+   building `WhereClause::BeliefSlot` adds `partition`.
+
+### Both engines
+
+- `functional_by: "object_kind"` (§20.15), the standard `Choice` type, and the
+  third argument of `BELIEF SLOT`, which narrows the answer to one partition. An
+  editable `kind` never partitions.
+- `kip:memory-default` resolves a conflict by elimination: each rule drops the
+  candidates another one prevails over, and the rest go to the next rule. A
+  conflict between two scoped claims no longer revives an unscoped default.
+- `include_imported`, and `basis.include`, which names the `include_*` options a
+  read turned on. They no longer rename the policy to `…+custom`.
+- A slot whose only candidates are rejected is `uncertain`, in the slot and in
+  a candidate's `slot_status`.
+- `Operation.ast` (§73.2, capability `exec_ast`): refused as its text would be
+  when no text could have produced it. A resend under one idempotency key may
+  use either form.
+- `language: "CONTROL"` (capability `control_operations`): `repair_recording`,
+  `read_exposures`, `promote_draft` and `set_quarantine`, with authorization,
+  replay, preconditions and `governance` Receipts. `erasure_plan` and dry runs
+  fail `UnsupportedCapability`.
+- The exposure log takes `after_seq`, and its page limit is 1024.
+
+### `anda_kip`
+
+- `ControlOperation`, `DraftSymbolKind`, `MAX_CONTROL_EXPOSURES`,
+  `Operation::control`, `ProjectionBasis::include` and `memory::EXEC_AST_SCHEMA`.
+- AST types refuse unknown members, so a misspelled member of a supplied `ast`
+  fails instead of being ignored.
+
+### `anda_cognitive_nexus_server`
+
+- A CONTROL write whose response is lost to a timeout answers `outcome_unknown`,
+  like a KML write.
+
+### `@ldclabs/kip-do`
+
+- `executeKip` and `executeKipBatch` take `{ ast }` and `{ control }` in place of
+  text. A request operation carrying none or several of `command`, `ast` and
+  `control` is now `InvalidRequestEnvelope`, and a declared `language` that
+  disagrees with the command is `LanguageMismatch`, as in the Rust engine.
+
 ## [anda_db 0.15.0 / anda_kip 0.16.3 / anda_cognitive_nexus 0.17.0] — 2026-12-23
 
 A performance and simplification release of the whole storage stack, with

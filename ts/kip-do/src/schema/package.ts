@@ -421,8 +421,9 @@ export const CORE_STRUCTURAL_FIELD_OWNERS: Readonly<Record<string, string>> = {
 
 /**
  * Refuses a `functional_by` declaration §20.15 does not admit: any value but
- * `"object_type"`, together with `functional: true`, or over an object that is
- * not declared as Concepts — a Literal has no Concept Type to partition by.
+ * `"object_type"` and `"object_kind"`, together with `functional: true`, or
+ * over an object that is not declared as Concepts — a Literal has no Concept
+ * Type to partition by.
  */
 export function checkFunctionalBy(artifact: SchemaPackage): void {
   for (const [name, def] of Object.entries(artifact.definitions?.predicates ?? {})) {
@@ -432,10 +433,11 @@ export function checkFunctionalBy(artifact: SchemaPackage): void {
       (object.concept_types?.length ?? 0) > 0 ||
       ((object.kinds?.length ?? 0) > 0 && object.kinds!.every((kind) => kind === 'Concept'))
     const literal = (object.literal_types?.length ?? 0) + (object.datatypes?.length ?? 0) > 0
-    if (def.functional_by !== 'object_type' || def.functional === true || literal || !concepts) {
+    const known = def.functional_by === 'object_type' || def.functional_by === 'object_kind'
+    if (!known || def.functional === true || literal || !concepts) {
       throw errors.constraintViolation(
-        `predicate ${name}: functional_by must be "object_type", never with functional: true, ` +
-          'and its object must be declared as Concepts (§20.15)',
+        `predicate ${name}: functional_by must be "object_type" or "object_kind", never with ` +
+          'functional: true, and its object must be declared as Concepts (§20.15)',
       )
     }
   }
@@ -524,8 +526,8 @@ export const predicateDef = (
  */
 export interface PredicateRules {
   functional: boolean
-  /** `functional_by: "object_type"` (§20.15). */
-  functional_by: boolean
+  /** What partitions the slot (§20.15); `null` when nothing does. */
+  functional_by: 'object_type' | 'object_kind' | null
   open_world: boolean
   complete: boolean
   boolean_completeness: boolean
@@ -535,7 +537,8 @@ export interface PredicateRules {
 export function predicateRules(def: PredicateDef | undefined): PredicateRules {
   return {
     functional: def?.functional === true,
-    functional_by: def?.functional_by === 'object_type',
+    functional_by:
+      def?.functional_by === 'object_type' || def?.functional_by === 'object_kind' ? def.functional_by : null,
     open_world: def?.open_world !== false,
     complete: def?.complete === true,
     boolean_completeness: def?.boolean_completeness === true,

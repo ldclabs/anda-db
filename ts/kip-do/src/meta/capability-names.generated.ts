@@ -15,6 +15,8 @@
 export const CAPABILITY_REGISTRY_NAMES: readonly string[] = [
   'serializable_isolation',
   'atomic_batch',
+  'exec_ast',
+  'control_operations',
   'idempotency_retention',
   'historical_reads',
   'historical_search',

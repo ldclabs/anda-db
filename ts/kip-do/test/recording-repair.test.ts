@@ -5,7 +5,7 @@ import { COGNITIVE_MEMORY } from '../src/schema/index.js'
 import { SYSTEM_PRINCIPAL, principalAuth } from '../src/governance/index.js'
 import { KipError } from '../src/errors.js'
 import type { RecordingRepair } from '../src/repair.js'
-import type { Json, JsonMap } from '../src/json.js'
+import type { JsonMap } from '../src/json.js'
 import { digest } from '../src/schema/contracts.js'
 
 /**
@@ -343,11 +343,9 @@ describe('recording repair', () => {
       session.repairRecording({ ...repair(jan, wrong, current, [replacement]), source_locator: 'bytes=0-13' })
       nexus.execute('TRANSITION :late TO "retracted"', { late })
 
-      const proposition = (id: string): Json =>
-        nexus.query('FIND(?a.proposition.id) WHERE { ?a ASSERTION {id: :id} }', { id })[0]!
-      expect(slot(nexus, alice, 'prefers', '2026-02-01T00:00:00.000Z').accepted_values).toEqual([proposition(replacement)])
+      expect(slot(nexus, alice, 'prefers', '2026-02-01T00:00:00.000Z').accepted_values).toEqual([{ id: dark }])
       expect(slot(nexus, alice, 'prefers', '2026-09-25T00:00:00.000Z').accepted_values).toEqual([
-        proposition(handles.right_light!),
+        { id: handles.light! },
       ])
     })
   })

@@ -25,6 +25,8 @@ pub const COMMON_SCHEMA: &str = include_str!("../schemas/kip-common.schema.json"
 pub const MEMORY_SCHEMA: &str = include_str!("../schemas/kip-memory.schema.json");
 /// The request envelope schema; the Memory Interface reuses its `SpaceSelector`.
 pub const REQUEST_SCHEMA: &str = include_str!("../schemas/kip-request.schema.json");
+/// The executable AST a request's `Operation.ast` carries (Spec §73.2).
+pub const EXEC_AST_SCHEMA: &str = include_str!("../schemas/kip-exec-ast.schema.json");
 /// The response envelope schema; the Memory Interface reuses its `Error`.
 pub const RESPONSE_SCHEMA: &str = include_str!("../schemas/kip-response.schema.json");
 pub const PROJECTION_SCHEMA: &str = include_str!("../schemas/kip-projection.schema.json");
@@ -55,6 +57,7 @@ pub fn vendored_schemas() -> &'static BTreeMap<String, Json> {
             COMMON_SCHEMA,
             MEMORY_SCHEMA,
             REQUEST_SCHEMA,
+            EXEC_AST_SCHEMA,
             RESPONSE_SCHEMA,
             PROJECTION_SCHEMA,
             COGNITIVE_RECORDS_SCHEMA,

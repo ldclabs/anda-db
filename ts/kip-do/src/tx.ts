@@ -242,6 +242,8 @@ export class Transaction {
   readonly staged = new Map<string, Staged>()
   readonly controlEffects: Omit<ControlRecord, 'id'>[] = []
   runtimeResult: JsonMap | null = null
+  /** What a protected operation answers with, journaled so that a resend gets it. */
+  result: JsonMap | null = null
   readonly attentionLeases: {
     reference: string
     version: number
@@ -1218,6 +1220,7 @@ export class Transaction {
       result_digest: '',
       schema_environment_version: this.env.version,
       result: {
+        ...this.result,
         ...(this.runtimeResult ? { runtime: this.runtimeResult } : {}),
         handles: this.handles(),
         actor_binding_id: this.actorBinding,

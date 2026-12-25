@@ -14,6 +14,16 @@ const PROFILE = 'kip://profiles/cognitive-memory'
 const PACKAGE = `${PROFILE}@2.0.0`
 const QUERY = 'FIND(?p.name) WHERE { ?p CONCEPT {type: "Human"} }'
 
+/** Applies a JSON Merge Patch (RFC 7396): what differed in a released `definitions`. */
+function mergePatch(target: Record<string, unknown>, patch: Record<string, unknown>): void {
+  for (const [name, value] of Object.entries(patch)) {
+    if (value === null) delete target[name]
+    else if (typeof value === 'object' && !Array.isArray(value)) {
+      mergePatch((target[name] ??= {}) as Record<string, unknown>, value as Record<string, unknown>)
+    } else target[name] = value
+  }
+}
+
 describe('immutable Schema Environments', () => {
   it('keeps caller edits out of cached queries until the lock is activated', async () => {
     await runInDurableObject(env.KIP_DB.getByName('schema-lock-ownership'), (_instance, state) => {
@@ -79,9 +89,7 @@ describe('immutable Schema Environments', () => {
   it.each(releasedBundles)('upgrades the bundled packages from KIP $kip', async (release) => {
     const GENERAL = BUNDLED_PACKAGES.find((p) => p.manifest?.package_id === 'kip://domains/general')!
     const releasedProfile = structuredClone(COGNITIVE_MEMORY)
-    for (const name of release.omit_temporal_conflict) {
-      delete releasedProfile.definitions!.predicates![name]!.temporal_conflict
-    }
+    mergePatch(releasedProfile.definitions as unknown as Record<string, unknown>, release.definitions)
     const pins: Record<string, string | undefined> = release.schema_pins
     for (const pin of releasedProfile.manifest!.validation_schemas as { id: string; content_digest: string }[]) {
       pin.content_digest = pins[pin.id] ?? pin.content_digest

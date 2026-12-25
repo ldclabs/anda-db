@@ -74,12 +74,13 @@ export function checkDraftDefinition(kind: DraftKind, definition: Json): void {
       reject('a draft Predicate cannot declare complete: true; exclusive-value completeness is authority only an installed package claims')
     }
     if (definition.functional_by !== undefined) {
-      if (definition.functional_by !== 'object_type') {
-        reject(`functional_by is "object_type", got ${JSON.stringify(definition.functional_by)}`)
+      if (definition.functional_by !== 'object_type' && definition.functional_by !== 'object_kind') {
+        reject(`functional_by is "object_type" or "object_kind", got ${JSON.stringify(definition.functional_by)}`)
       }
       if (definition.functional === true) reject('functional_by cannot be combined with functional: true')
-      // The partition is the object's Concept Type, so the object is declared
-      // as Concepts; an omitted one is unconstrained.
+      // The partition is the object's Concept Type (and its immutable
+      // `kind`), so the object is declared as Concepts; an omitted one is
+      // unconstrained.
       const object = definition.object
       const conceptsOnly = isJsonMap(object) && !('literal_types' in object) &&
         (!Array.isArray(object.kinds) || object.kinds.every((k) => k === 'Concept'))

@@ -1351,9 +1351,16 @@ impl<'a> Context<'a> {
                     variable,
                     subject,
                     predicate,
+                    partition,
                 } => {
                     let table = self
-                        .match_belief_slot(variable, subject, predicate, &solutions)
+                        .match_belief_slot(
+                            variable,
+                            subject,
+                            predicate,
+                            partition.as_ref(),
+                            &solutions,
+                        )
                         .await?;
                     self.join(solutions, table)?
                 }

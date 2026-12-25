@@ -2,8 +2,8 @@
 
 [![npm](https://img.shields.io/npm/v/@ldclabs/kip-do.svg)](https://www.npmjs.com/package/@ldclabs/kip-do)
 
-Tracks KIP at `70ba8f8`, with the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`). See the
+Tracks KIP at `2c6f42d`, with the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [Anda Brain host-contract guide](../../docs/anda-brain-nexus-contracts.zh.md) for implemented contracts and capability boundaries.
 
 A [KIP](https://github.com/ldclabs/KIP) Cognitive Nexus running inside a
@@ -20,9 +20,9 @@ grammar's behaviour by a differential test.
 npm install @ldclabs/kip-do
 ```
 
-Version 0.15.0 implements KIP `2.0`. On first open, it upgrades the bundled
-schema packages and rebuilds the Proposition keyword index. Reopen upgraded
-objects with 0.15.0 or later. Queries now return literal `?p.object` and
+Version 0.16.0 implements KIP `2.0`. On first open, it upgrades the bundled
+schema packages. Objects last opened before 0.15.0 also rebuild the Proposition
+keyword index. Reopen upgraded objects with 0.16.0 or later. Queries now return literal `?p.object` and
 `?p.canonical_object` as their JSON values.
 
 ## Timestamp inputs
@@ -122,6 +122,14 @@ store. The engine still claims `KIP-Core` only — GradingState and the lineage
 fields are refused on write but not computed on read. A Brain that serves the
 Memory Interface declares it with `CognitiveNexus.setHostCapabilities`; a raw
 Nexus answers `memory_interface: false`.
+
+An operation carries exactly one of `command`, `ast` and `control` (§73.2).
+`ast` is the tree `@ldclabs/kip-lang` lowers a command to; it is admitted only if
+some text lowers to it. `control` runs `repair_recording`, `read_exposures`,
+`promote_draft` or `set_quarantine` under the caller's permissions, with
+idempotency keys and Receipts; `erasure_plan` is not served. Only host code may
+build a `control` payload. `executeKip` accepts `{ ast }` and `{ control }` in
+place of text.
 
 A multi-tenant host authenticates its callers by overriding
 `KipDatabase.authenticate`, which returns the identity the *host observed* about

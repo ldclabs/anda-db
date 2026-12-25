@@ -8,7 +8,7 @@ use anda_db::{
     unix_ms,
 };
 use anda_db_schema::{AndaDBSchema, BoxError, Fv, Json};
-use anda_kip::{CommandType, Operation, PreparedRequest, Request, Response};
+use anda_kip::{Command, CommandType, Operation, PreparedRequest, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{borrow::Cow, io, sync::Arc};
@@ -87,13 +87,20 @@ pub struct Nexus {
 
 /// Command families from the same prepared ASTs that execution consumes.
 #[derive(Clone, Debug)]
-pub struct RequestLanguages(Vec<CommandType>);
+pub struct RequestLanguages {
+    seen: Vec<CommandType>,
+    mutation: bool,
+}
 
 impl RequestLanguages {
     /// Classifies every operation, in first-seen order.
     pub fn of(request: &PreparedRequest) -> Self {
         let mut seen: Vec<CommandType> = Vec::new();
+        let mut mutation = false;
         for operation in request.operations() {
+            // A CONTROL operation may read or write, so the family alone does
+            // not say (§73.2).
+            mutation |= operation.as_ref().is_ok_and(Command::is_mutation);
             let language = operation
                 .as_ref()
                 .map_or(CommandType::Unknown, CommandType::from);
@@ -104,18 +111,18 @@ impl RequestLanguages {
         if seen.is_empty() {
             seen.push(CommandType::Unknown);
         }
-        Self(seen)
+        Self { seen, mutation }
     }
 
     /// Whether any operation is a state-changing one.
     pub fn has_mutation(&self) -> bool {
-        self.0.contains(&CommandType::Kml)
+        self.mutation
     }
 }
 
 impl std::fmt::Display for RequestLanguages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (index, language) in self.0.iter().enumerate() {
+        for (index, language) in self.seen.iter().enumerate() {
             if index > 0 {
                 f.write_str(",")?;
             }
@@ -776,6 +783,26 @@ mod tests {
             )
             .has_mutation()
         );
+
+        // A lost response to a CONTROL write is as unknown as one to a KML
+        // write; reading the exposure log is not one.
+        for (control, writes) in [
+            (
+                serde_json::json!({
+                    "action": "set_quarantine", "target_ref": {"id": "C:1"}, "quarantined": true,
+                }),
+                true,
+            ),
+            (serde_json::json!({"action": "read_exposures"}), false),
+        ] {
+            let request = PreparedRequest::from_value(serde_json::json!({
+                "kip": "2.0", "operations": [{"control": control}],
+            }))
+            .unwrap();
+            let languages = RequestLanguages::of(&request);
+            assert_eq!(languages.to_string(), "CONTROL");
+            assert_eq!(languages.has_mutation(), writes);
+        }
     }
 
     /// The cap is enforced end to end: an oversized request is readable

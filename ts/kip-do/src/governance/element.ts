@@ -100,6 +100,8 @@ export interface ElementGovernanceContext {
   space: string
   authority: EffectiveAuthority
   auth: AuthContext
+  /** What the commit is journaled under when a request can be resent (§34). */
+  journal?: { idempotencyKey: string; requestDigest: string; result: JsonMap }
 }
 
 /**
@@ -205,7 +207,7 @@ export function quarantine(
   cx: ElementGovernanceContext,
   id: ElementId,
   reason: string,
-): void {
+): string {
   const element = readable(cx, id)
   // §31.6: quarantine holds an *active* element out of ordinary use and
   // leaves its lifecycle status alone; releasing a held archived element
@@ -221,7 +223,7 @@ export function quarantine(
   }
   const resource = resourceOfElement(element)
   const approved = decide(cx, resource, 'quarantine')
-  apply(cx, element, 'quarantine', 'quarantine', State.QUARANTINED,
+  return apply(cx, element, 'quarantine', 'quarantine', State.QUARANTINED,
     (block) => setMember(block, QUARANTINE_KEY, reason),
     (version) => ({ reason, version }),
     approved,
@@ -229,7 +231,7 @@ export function quarantine(
 }
 
 /** Returns a quarantined element to ordinary use. */
-export function release(cx: ElementGovernanceContext, id: ElementId): void {
+export function release(cx: ElementGovernanceContext, id: ElementId): string {
   const element = readable(cx, id)
   if (element.row.state !== State.QUARANTINED) {
     throw errors.invalidLifecycleTransition(
@@ -242,7 +244,7 @@ export function release(cx: ElementGovernanceContext, id: ElementId): void {
   const approved = decide(cx, resource, 'quarantine')
   // `release`, matching the reference engine: `HISTORY ELEMENT` returns this
   // verb, so a name only one engine uses is a wire divergence.
-  apply(cx, element, 'release', 'release_quarantine', State.ACTIVE,
+  return apply(cx, element, 'release', 'release_quarantine', State.ACTIVE,
     (block) => setMember(block, QUARANTINE_KEY, null),
     (version) => ({ version }),
     approved,
@@ -273,7 +275,8 @@ function decide(
  *
  * In that order, and in one place, because the order is the rule: an approval
  * buys a completed operation, not an attempt at one. Every governed element
- * operation ends here so that a fifth one cannot end differently.
+ * operation ends here so that a fifth one cannot end differently. Returns the
+ * transaction it committed as.
  */
 function apply(
   cx: ElementGovernanceContext,
@@ -284,12 +287,12 @@ function apply(
   patch: (block: JsonMap) => JsonMap,
   record: (version: number) => Record<string, Json>,
   approved: Approved,
-): number {
+): string {
   const id: ElementId = { kind: element.kind, seq: element.row.id }
-  const version = commit(cx, element, op as ChangeVerb, newState, patch)
+  const { version, txId } = commit(cx, element, op as ChangeVerb, newState, patch)
   audit(cx, id, auditOp, record(version))
   approved.spend(cx.store)
-  return version
+  return txId
 }
 
 /**
@@ -346,7 +349,7 @@ function commit(
   verb: ChangeVerb,
   state: string | null,
   patch: (block: JsonMap) => JsonMap,
-): number {
+): { version: number; txId: string } {
   const seq = cx.store.nextSeq(cx.space)
   const at = nowTime()
   const txId = `tx-${cx.space}-${seq}-${at}`
@@ -391,10 +394,12 @@ function commit(
     snapshot_seq: seq - 1,
     committed_at: at,
     schema_environment_version: cx.authority.space.schema_environment_version,
-    result: { element: formatElementId({ kind: element.kind, seq: row.id }), op: verb },
+    result: cx.journal?.result ?? { element: formatElementId({ kind: element.kind, seq: row.id }), op: verb },
     changes: [change],
+    idempotency_key: cx.journal?.idempotencyKey,
+    request_digest: cx.journal?.requestDigest,
   })
-  return row.version
+  return { version: row.version, txId }
 }
 
 /**

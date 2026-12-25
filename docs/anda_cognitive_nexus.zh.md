@@ -14,11 +14,11 @@ KQL/HISTORY 分页保留首个快照；cursor 按 Principal 记录在当前 Stor
 
 百万级优化新增了精确 lineage 和绑定下推、受限的索引分页/覆盖 COUNT、NOT 存在性执行、STRUCTURAL 反向索引及历史版本定位。首次打开旧库会升级可选索引列并回填索引，不改变认知内容。SEARCH 的 top-k 使用一致的同分排序，语料缓存按数据、Schema 与授权状态失效，返回视图仍重新加载和脱敏。具体适用条件与测量见[百万级优化报告](query-performance-million.zh.md)。
 
-追踪 KIP 提交 `70ba8f8`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d9ac14b9…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
+追踪 KIP 提交 `2c6f42d`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
 
 两个引擎的 Proposition 关键词检索都会匹配谓词引用、可发现的谓词描述和可见的字符串宾语。当前谓词的描述也能命中按旧包版本写入的 Proposition，以及该谓词在草稿晋升前写入的 Proposition。端点的显示名称可通过 Concept 检索查询。META 与 KQL 检索使用相同字段。
 
-世界时间与信念遵循该提交的 2.0 草案：没有 `from` 的主张按 `{latest: asserted_at}` 起算；`valid_time` 端点可以是 `{earliest, latest}` 区间，无法定位的主张投影为 `uncertain`，原因为 `temporal_indeterminate`。同一 actor 后续 stated/observed 的值在其起点结束先前开放的值（时序继承，§25.4），因此世界变化只需一次 `ASSERT`，`SUPERSEDING` 仅用于纠正错误的主张。`functional` 槽位形成冲突集，`functional_by: "object_type"` 按对象的 Concept Type 分区，`WITH EPISTEMIC {policy: "kip:memory-default"}` 依次按上下文特异性、第一人称证言与时间就近解决冲突。`expired` 为计算状态，从不存储。`?x SEARCH <KIND> "term" LIMIT k` 把关键词检索并入 `FIND`。投影只在 `basis` 中报告策略、`valid_at` 与快照；结构化策略（`kip:memory-default` 与引擎私有的 `kip:policy:structural`）输出 `score: null`。修正（supersession）必须保持同一 actor、同一上下文集合与同一槽位，否则报 `SupersessionMismatch`。`MnemonicState.effective_strength` 在读取时按 `kip:strength-half-life-30d` 策略计算，未钉住策略时为 `null`。
+世界时间与信念遵循该提交的 2.0 草案：没有 `from` 的主张按 `{latest: asserted_at}` 起算；`valid_time` 端点可以是 `{earliest, latest}` 区间，无法定位的主张投影为 `uncertain`，原因为 `temporal_indeterminate`。同一 actor 后续 stated/observed 的值在其起点结束先前开放的值（时序继承，§25.4），因此世界变化只需一次 `ASSERT`，`SUPERSEDING` 仅用于纠正错误的主张。`functional` 槽位形成冲突集，`functional_by: "object_type"` 按对象的 Concept Type 分区，`functional_by: "object_kind"`（`prefers` 的声明）还会按其 Concept Type 声明为不可变的 `attributes.kind` 分区，`WITH EPISTEMIC {policy: "kip:memory-default"}` 依次按上下文特异性、第一人称证言与时间就近解决冲突。`expired` 为计算状态，从不存储。`?x SEARCH <KIND> "term" LIMIT k` 把关键词检索并入 `FIND`。投影只在 `basis` 中报告策略、`valid_at` 与快照；结构化策略（`kip:memory-default` 与引擎私有的 `kip:policy:structural`）输出 `score: null`。修正（supersession）必须保持同一 actor、同一上下文集合与同一槽位，否则报 `SupersessionMismatch`。`MnemonicState.effective_strength` 在读取时按 `kip:strength-half-life-30d` 策略计算，未钉住策略时为 `null`。
 
 `DEFINE PREDICATE` / `DEFINE CONCEPT TYPE` 在 `propose_schema` 权限下向本 Space 的草稿词汇 `kip://local/draft@0.0.0`（§20.16）添加符号：每次都是独立的治理事务，草稿包由 Schema Lock 合成，之后的激活都会保留它；`Session::promote_draft_symbol`（`manage_schema`）把草稿符号映射到已安装包的同类符号，两者按同一血缘读取——匹配与身份都是如此，在草稿下写入的元组、逻辑键或 `CLIENT KEY` 之后仍解析到同一个元素。`Session::repair_recording` 修复记录者抽取错的主张（§57.8）：核对来源摘要与定位器，并对错误断言做版本 CAS，然后追加一个终态的 `recording_repair` Activity，在断言受保护的治理块里标记失效（载荷与生命周期不变，`_system.recording_validity` 显示修复记录），投影不再采纳它。`Session::record_exposures` 在认知存储之外维护 §66.8 曝光日志，`read_exposures` 需要 `read_audit`。引擎仍只声明 `KIP-Core`、不声明 `KIP-CognitiveMemory`：GradingState 与血缘字段只拒写、读时不计算，选择依赖（§57.7）也未评估。`CognitiveNexus::set_host_capabilities` 用于 Brain 声明它提供的 Memory Interface 与 Brain Runtime 能力。
 
@@ -262,11 +262,34 @@ EXPECT VERSION 5 OF FACET "MnemonicState" 针对指定符号的单个 Facet
 - **重复不等于印证** —— 断言按印证分组（corroboration group）进行归属划分，每个印证组仅贡献一次权重；
 - **共享证据合并印证组** —— 两人复述同一份原始观察凭据，在逻辑上仅构成单一观察源；若第三条断言同时引用了这两份复述，原本看似独立的两个印证组会立即塌缩合并为一组。这精准防范了虚假的伪造印证。
 
+有两条默认规则决定哪些主张参与计算。`imported` 主张默认不参与，读取时写 `include_imported: true` 才纳入（§49），并由 `basis.include` 说明。这条规则对 `kip:memory-default` 始终生效；对 baseline 只在 0.18 及以后创建的 Space 中生效：更早的 Space 沿用创建时记录的 baseline（会纳入 `imported`），直到宿主用 `set_projection_policy` 发布新的策略。`kip:memory-default` 用逐条淘汰的方式解决冲突：每条规则去掉被其他候选压过的候选，剩下的交给下一条规则。
+
+`BELIEF SLOT` 每个主语返回一行。`accepted_values` 是被接受的宾语，形式与 KQL 返回值一致：字面值，或 Concept 的 `{id}`。所有候选都被否定时，槽位为 `uncertain`。第三个参数把 `functional_by` 槽位限定到一个分区：`BELIEF SLOT (:alice, "prefers", "color_scheme")`。
+
 单值谓词（functional predicate）会触发冲突集扩展：即使没有任何人声称“非健康”，只要有人主张“降级”，而 Schema 规定该谓词只能存在单一事实，则冲突直接成立。
 
 投影判定策略带有明确的命名与版本号，并随结果一同返回。阈值的任何修改都会导致返回的策略 ID 变更 —— 否则系统的审计链条将失真。
 
 受保护的行动者信任权重参与投影计算，并按 Space 序列号进行版本锁定。系统不自动进行凭据质量评分；返回的警告会显式声明此能力边界。可通过 `DESCRIBE TRUST` 查看受保护的信任配置。
+
+---
+
+## 结构化操作
+
+每个 operation 只能携带 `command`、`ast`、`control` 之一（§73.2）。
+
+`ast` 是 `parse_kip` 产出的可执行 AST，遵守与文本相同的规则：任何文本都写不出的语法树，会得到该文本应得的错误；同一幂等键的重发可以换用另一种形式。
+
+`control` 执行 KIP 文本无法表达的宿主操作：
+
+| `action` | 权限 | 返回 |
+| --- | --- | --- |
+| `repair_recording` | 对每个作废 Assertion 的 `repair_recording` | `{repair_ref, invalidated_refs, replacement_refs}` |
+| `read_exposures` | `read_audit` | `{entries, next_cursor, cursor}` |
+| `promote_draft` | `manage_schema` | `{kind, from, to, schema_environment_version}` |
+| `set_quarantine` | 对该元素的 `quarantine` | `{target_ref, quarantined}` |
+
+写操作先鉴权，再按幂等键重放，最后检查请求的前置条件。它独立提交，Receipt 的类别为 `governance`；已经处于目标状态时返回 `no_effect`。只读入口只接受 `read_exposures`。`DESCRIBE CAPABILITIES` 在 `control_operations` 中列出可用的 action；`erasure_plan` 以及任何 action 的 dry run 都返回 `UnsupportedCapability`。不要让模型填写 `control`。
 
 ---
 

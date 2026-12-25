@@ -280,12 +280,10 @@ impl Store {
             if settings.contains_key("material") {
                 policy.material = requested.material;
             }
-            if ["modes", "include_predicted", "include_hypothetical"]
-                .iter()
-                .any(|k| settings.contains_key(*k))
-            {
+            if settings.contains_key("modes") {
                 policy.modes = requested.modes;
             }
+            policy.include = requested.include;
             if settings.contains_key("explanation") {
                 policy.explanation = requested.explanation;
             }
@@ -754,6 +752,13 @@ impl Session {
         settings.insert("policy".into(), Json::String(name.into()));
         let mut policy = Policy::from_settings(&settings)?;
         policy.explicit_selection = false;
+        // `include` is what one read turned on (§49); in a published policy the
+        // admitted modes are simply the policy's own.
+        for mode in std::mem::take(&mut policy.include) {
+            if !policy.modes.contains(&mode) {
+                policy.modes.push(mode);
+            }
+        }
         self.governed(space, Permission::ManagePolicy, async || {
             let store = &self.nexus.store;
             let mut config = store

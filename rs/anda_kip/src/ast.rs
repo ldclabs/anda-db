@@ -206,6 +206,7 @@ pub enum ElementRef {
 
 /// `?var` plus a resolved path, e.g. `?x.facets["MnemonicState"].salience`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct DotPathVar {
     /// The bare variable name, without the `?` sigil.
     pub var: String,
@@ -252,6 +253,7 @@ pub enum PredAtom {
 
 /// A hop range written as `{n}` / `{n,}` / `{n,m}`.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct HopRange {
     /// Minimum hop count.
     pub min: u32,
@@ -261,6 +263,7 @@ pub struct HopRange {
 
 /// One atom of a raw predicate path, with its optional quantifier.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 pub struct PredPathAtom {
     /// The predicate to traverse.
     pub predicate: PredAtom,
@@ -322,6 +325,7 @@ pub enum MatchValue {
 
 /// A `(subject, predicate, object)` tuple.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PropositionTriple {
     /// The subject endpoint, always an Element reference.
     pub subject: Term,
@@ -360,6 +364,13 @@ pub enum Command {
     Kml(KmlStatement),
     /// A META introspection command.
     Meta(MetaCommand),
+    /// A structured CONTROL operation (Spec §73.2).
+    ///
+    /// It has no textual form and is no executable AST: it arrives only as an
+    /// [`Operation`](crate::Operation)'s `control` payload, so serde skips the
+    /// variant and an `ast` can never carry one.
+    #[serde(skip)]
+    Control(crate::ControlOperation),
 }
 
 impl Command {
@@ -368,7 +379,11 @@ impl Command {
     /// The runtime classifies actual semantics rather than trusting a
     /// caller-supplied language label (Spec §73.1).
     pub fn is_mutation(&self) -> bool {
-        matches!(self, Command::Kml(_))
+        match self {
+            Command::Kml(_) => true,
+            Command::Control(control) => control.is_mutation(),
+            Command::Kql(_) | Command::Meta(_) => false,
+        }
     }
 
     /// Whether executing this command opens a memory write transaction: a KML
@@ -389,6 +404,8 @@ pub enum CommandType {
     Kml,
     /// META — introspection, grounding, verification, history, export.
     Meta,
+    /// CONTROL — a structured control-plane or audit operation, never text.
+    Control,
     /// The command failed to parse, so its family is unknown.
     Unknown,
 }
@@ -400,16 +417,18 @@ impl From<&Command> for CommandType {
             Command::Kql(_) => CommandType::Kql,
             Command::Kml(_) => CommandType::Kml,
             Command::Meta(_) => CommandType::Meta,
+            Command::Control(_) => CommandType::Control,
         }
     }
 }
 
 impl CommandType {
-    /// The three language labels, in their wire spelling.
-    const LANGUAGES: [(&'static str, CommandType); 3] = [
+    /// The four language labels, in their wire spelling.
+    const LANGUAGES: [(&'static str, CommandType); 4] = [
         ("KQL", CommandType::Kql),
         ("KML", CommandType::Kml),
         ("META", CommandType::Meta),
+        ("CONTROL", CommandType::Control),
     ];
 }
 
@@ -419,6 +438,7 @@ impl fmt::Display for CommandType {
             CommandType::Kql => write!(f, "KQL"),
             CommandType::Kml => write!(f, "KML"),
             CommandType::Meta => write!(f, "META"),
+            CommandType::Control => write!(f, "CONTROL"),
             CommandType::Unknown => write!(f, "UNKNOWN"),
         }
     }
@@ -434,7 +454,7 @@ impl FromStr for CommandType {
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(s))
             .map(|(_, language)| *language)
-            .ok_or_else(|| format!("{s:?} is not one of KQL | KML | META"))
+            .ok_or_else(|| format!("{s:?} is not one of KQL | KML | META | CONTROL"))
     }
 }
 
@@ -447,7 +467,8 @@ impl Serialize for CommandType {
     }
 }
 
-/// The wire label is exactly `KQL`, `KML` or `META` (`kip-request.schema.json`):
+/// The wire label is exactly `KQL`, `KML`, `META` or `CONTROL`
+/// (`kip-request.schema.json`):
 /// a label the schema refuses is a malformed envelope, not a language that
 /// happens to mismatch the command.
 impl<'de> Deserialize<'de> for CommandType {
@@ -460,7 +481,9 @@ impl<'de> Deserialize<'de> for CommandType {
             .iter()
             .find(|(name, _)| *name == label)
             .map(|(_, language)| *language)
-            .ok_or_else(|| serde::de::Error::unknown_variant(&label, &["KQL", "KML", "META"]))
+            .ok_or_else(|| {
+                serde::de::Error::unknown_variant(&label, &["KQL", "KML", "META", "CONTROL"])
+            })
     }
 }
 
@@ -470,6 +493,7 @@ impl<'de> Deserialize<'de> for CommandType {
 
 /// A `FIND ... WHERE ...` query.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct KqlQuery {
     /// The projection list.
     pub find_clause: FindClause,
@@ -503,6 +527,7 @@ pub enum AsOf {
 
 /// The projection list of a query.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct FindClause {
     /// One entry per projected column.
     pub expressions: Vec<FindExpression>,
@@ -510,6 +535,7 @@ pub struct FindClause {
 
 /// One projected column.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum FindExpression {
     /// A variable or dot path.
     Variable(DotPathVar),
@@ -541,6 +567,7 @@ pub enum AggregationFunction {
 
 /// One `ORDER BY` key.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OrderByItem {
     /// The sorted variable or dot path.
     pub variable: DotPathVar,
@@ -569,6 +596,7 @@ pub enum OrderDirection {
 
 /// One pattern inside a `WHERE` block.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum WhereClause {
     /// `?c CONCEPT {...}` — a Concept by its fields.
     Concept {
@@ -627,6 +655,9 @@ pub enum WhereClause {
         target: BeliefTarget,
     },
     /// `?slot BELIEF SLOT (?s, "pred")` — candidates and conflicts for one slot.
+    ///
+    /// A third argument, `(?s, "pred", "partition")`, selects one partition of a
+    /// Predicate that declares `functional_by` (Spec §47.1).
     BeliefSlot {
         /// The bound variable.
         variable: String,
@@ -634,6 +665,11 @@ pub enum WhereClause {
         subject: Term,
         /// The slot predicate.
         predicate: PredAtom,
+        /// The partition selected, when one was written: the object's Concept
+        /// Type, or the `kind` that partitions it (§20.15). Absent and `null`
+        /// both mean the whole slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<SymbolRef>,
     },
     /// `?x SEARCH <KIND> <term> ... LIMIT <k>` — a Search Pattern (Spec §43.8).
     ///
@@ -660,6 +696,7 @@ pub enum WhereClause {
 /// `limit` bounds the candidate set and is always present; paging and `AS OF`
 /// belong to the enclosing `FIND`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SearchPattern {
     /// The variable each hit binds.
     pub variable: String,
@@ -697,6 +734,7 @@ pub enum BeliefTarget {
 
 /// A `FILTER` expression.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum FilterExpression {
     /// A binary comparison.
     Comparison {
@@ -829,6 +867,7 @@ impl FilterFunction {
 /// on its own is still a one-clause transaction. `explicit_transaction` records
 /// which spelling the source used without changing that meaning.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct KmlStatement {
     /// Whether the source wrote `MUTATE { ... }`.
     pub explicit_transaction: bool,
@@ -880,6 +919,7 @@ pub enum MutationClause {
 
 /// What a `DEFINE` adds to the draft vocabulary (Spec §20.16).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DefineCommand {
     /// Which kind of symbol is defined.
     pub kind: DefineKind,
@@ -916,6 +956,7 @@ impl MutationClause {
 
 /// `CREATE CONCEPT` — a new Concept with engine-minted identity.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConceptCreate {
     /// The block-local handle this clause binds.
     pub handle: String,
@@ -937,6 +978,7 @@ pub struct ConceptCreate {
 
 /// `UPSERT CONCEPT` — resolve-or-create against a stable identity.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConceptUpsert {
     /// The block-local handle this clause binds.
     pub handle: String,
@@ -962,6 +1004,7 @@ pub struct ConceptUpsert {
 
 /// `CREATE EVIDENCE` / `ASSERTION` / `ACTIVITY` share one shape.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RecordCreate {
     /// The block-local handle this clause binds.
     pub handle: String,
@@ -977,6 +1020,7 @@ pub struct RecordCreate {
 
 /// `ENSURE PROPOSITION` — resolve-or-create a truth-neutral tuple.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct EnsureProposition {
     /// The block-local handle, when one was written.
     pub handle: Option<String>,
@@ -999,6 +1043,7 @@ pub struct EnsureProposition {
 /// A statement carries at most one guard per plane, and every mutation carries
 /// them in the same place: last (§52.8).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectVersion {
     /// The version the caller believes the element (or plane) is at.
     pub version: Scalar,
@@ -1044,6 +1089,7 @@ pub enum VersionPlane {
 
 /// One `SET FACET` clause.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct FacetAssignment {
     /// The facet symbol.
     pub facet: SymbolRef,
@@ -1053,6 +1099,7 @@ pub struct FacetAssignment {
 
 /// One `UNSET FACET` clause.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct FacetUnset {
     /// The facet symbol.
     pub facet: SymbolRef,
@@ -1065,6 +1112,7 @@ pub struct FacetUnset {
 /// The options object carries edge options; `index` is meaningful only on a
 /// field declared ordered, and index order is never causality (Spec §17.4).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct StructuralEdge {
     /// The structural field.
     pub field: SymbolRef,
@@ -1079,6 +1127,7 @@ pub struct StructuralEdge {
 /// The `SET STRUCTURAL` edge without options: removal is per reference, ordered
 /// fields re-densify, cardinality is validated at commit (Spec §17.5).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct StructuralRemoval {
     /// The structural field.
     pub field: SymbolRef,
@@ -1124,6 +1173,7 @@ impl From<BoundValue> for MutationValue {
 
 /// A deterministic arithmetic expression over the target's own fields.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum UpdateExpr {
     /// A read of the target element's own field.
     Variable(DotPathVar),
@@ -1169,6 +1219,7 @@ impl UpdateFunction {
 /// Activity topology, `_system` and Governance are all out of reach; the parser
 /// rejects those targets rather than letting an engine discover them.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateStatement {
     /// The element to update.
     pub target: ElementRef,
@@ -1252,6 +1303,7 @@ pub mod transition_state {
 /// carries the replacing element for `superseded` / `corrected`; `set_fields`
 /// and `set_structural` finalize a pending Activity in the same transition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Transition {
     /// The element whose lifecycle moves.
     pub target: ElementRef,
@@ -1290,6 +1342,7 @@ impl Transition {
 
 /// `SET RETENTION` — storage lifecycle, never valid time (Spec §19).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SetRetention {
     /// The element whose retention changes.
     pub target: ElementRef,
@@ -1305,6 +1358,7 @@ pub struct SetRetention {
 
 /// `PURGE` — physical erasure. The grammar freezes the confirmation spelling.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PurgeStatement {
     /// The element to erase.
     pub target: ElementRef,
@@ -1326,6 +1380,7 @@ pub struct PurgeStatement {
 /// dangle. The confirmation literal is the same `CONFIRM "PURGE"` element purge
 /// takes, because the byte destruction is just as irreversible.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PurgePayloadStatement {
     /// The Evidence whose payload is erased.
     pub target: ElementRef,
@@ -1342,6 +1397,7 @@ pub struct PurgePayloadStatement {
 /// `MERGE CONCEPT` — non-destructive: the source stays addressable as merged
 /// history (Spec §11.1).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MergeConcept {
     /// The merged-away Concept.
     pub source: ElementRef,
@@ -1359,6 +1415,7 @@ pub struct MergeConcept {
 
 /// A META command. META is semantically read-only (Spec §63.2).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum MetaCommand {
     /// `DESCRIBE ...`
     Describe(DescribeTarget),
@@ -1387,6 +1444,7 @@ pub enum MetaCommand {
 
 /// What a `DESCRIBE` introspects.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum DescribeTarget {
     /// `DESCRIBE PRIMER [MODE ...]`
     Primer {
@@ -1459,6 +1517,7 @@ pub enum DescribeTarget {
 
 /// `LIST ...`
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ListCommand {
     /// What is listed.
     pub target: ListTarget,
@@ -1500,6 +1559,7 @@ pub enum ListTarget {
 /// Grounding only: a SEARCH score is not confidence, and a miss is not absence.
 /// The golden path is SEARCH → exact id → BELIEF/FIND.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SearchCommand {
     /// What kind of element is searched.
     pub target: SearchTarget,
@@ -1549,6 +1609,7 @@ pub enum VerifyTarget {
 
 /// `VALIDATE ...`
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ValidateCommand {
     /// What kind of input is validated.
     pub target: ValidateTarget,
@@ -1575,6 +1636,7 @@ pub enum ValidateTarget {
 
 /// `PREVIEW ...` — computes an effect plan without committing (Spec §69.3).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum PreviewCommand {
     /// `PREVIEW KML ...`
     Kml(Scalar),
@@ -1589,6 +1651,7 @@ pub enum PreviewCommand {
 
 /// `HISTORY ...`
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum HistoryCommand {
     /// `HISTORY ELEMENT ...`
     Element {
@@ -1618,6 +1681,7 @@ pub enum HistoryCommand {
 
 /// `CHANGES ...`
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub enum ChangesCommand {
     /// `CHANGES SINCE ...`
     Since {
@@ -1637,6 +1701,7 @@ pub enum ChangesCommand {
 
 /// `EXPORT CAPSULE ...`
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ExportCapsuleCommand {
     /// The capsule target reference.
     pub target: ElementRef,

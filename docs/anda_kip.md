@@ -2,8 +2,8 @@
 
 [中文版](anda_kip.zh.md)
 
-Tracks KIP at `70ba8f8`, including the draft memory package
-`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`) and the strict
+Tracks KIP at `2c6f42d`, including the draft memory package
+`kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`) and the strict
 UTC millisecond timestamp contract (§6.5). See the
 [Cognitive Nexus documentation](anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
@@ -153,6 +153,9 @@ Raw reads and belief are different questions:
 // what is believed now, and how contested it is
 ?b BELIEF (:alice, "timezone", ?tz)
 ?slot BELIEF SLOT (:alice, "timezone")
+
+// one partition of a functional_by Predicate
+?slot BELIEF SLOT (:alice, "prefers", "color_scheme")
 ```
 
 `BELIEF` never walks a raw path: alternation and hop quantifiers are traversal
@@ -499,7 +502,7 @@ request.validate()?;
 protocol version, a non-empty and bounded `operations[]`, a declared
 `execution.mode` whenever there is more than one operation, `atomic` never
 paired with `on_error: continue`, unique `op_id`s, exactly one of
-`command`/`ast` per operation, well-formed parameter and ingest binding names.
+`command`/`ast`/`control` per operation, well-formed parameter and ingest binding names.
 
 ### 8.2 Execution modes
 
@@ -576,6 +579,7 @@ impl Executor for MyNexus {
             Command::Kql(_query) => todo!("run the read"),
             Command::Kml(_statement) => todo!("run the transaction"),
             Command::Meta(_command) => todo!("answer the introspection"),
+            Command::Control(_operation) => todo!("run or refuse the control operation"),
         }
     }
 }
@@ -602,6 +606,11 @@ paths, META operands, exact mutation/export patterns, and duplicate bound
 object keys. Mutation handles must resolve to an output of the same plan or
 the clause's own WHERE; variables introduced inside NOT remain local. Assertion
 registries do not constrain fields inside package-defined attributes or Facets.
+
+A structured CONTROL payload (§73.2) reaches the executor as
+`Command::Control(ControlOperation)`. It exists only as `Operation.control`:
+no text parses to it and an `ast` cannot carry it. An executor that serves none
+returns `UnsupportedCapability`. AST types refuse unknown members.
 
 Use `Request::from_json` at raw transport boundaries to reject duplicate keys
 and lossy numeric tokens. `Request::parse_operations` and `execute_request`

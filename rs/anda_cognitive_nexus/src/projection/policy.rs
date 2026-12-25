@@ -27,11 +27,14 @@ pub const BASELINE_ID: &str = "kip:policy:baseline";
 /// 3: an unstated confidence is weighed by its stance alone (§13.6 — missing
 /// confidence is not 0.5), and world time follows temporal succession and
 /// time bounds (§25.4, §25.5).
-pub const BASELINE_VERSION: u64 = 3;
+///
+/// 4: `imported` is no longer eligible by default; `include_imported: true`
+/// admits it (§49).
+pub const BASELINE_VERSION: u64 = 4;
 /// The structural projection baseline (§21.10): no weights, no precedence.
 pub const STRUCTURAL_ID: &str = "kip:policy:structural";
-/// Its version.
-pub const STRUCTURAL_VERSION: u64 = 1;
+/// Its version. 2: `imported` needs `include_imported` (§49).
+pub const STRUCTURAL_VERSION: u64 = 2;
 /// The standard memory policy (§21.13, `profiles/policy-memory-default.json`).
 pub const MEMORY_DEFAULT_ID: &str = "kip:memory-default";
 /// Its version, as the artifact states it.
@@ -58,6 +61,11 @@ pub struct Policy {
     pub version: u64,
     /// The modes eligible for this projection.
     pub modes: Vec<AssertionMode>,
+    /// The modes the query's own `include_*` options admitted beside them
+    /// (§49), reported as `basis.include`. They widen one read and leave the
+    /// policy's identity alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<AssertionMode>,
     /// The score at or above which one side is sufficient on its own.
     pub accept: f64,
     /// The score at or above which a side is *material* — enough to contest,
@@ -121,10 +129,11 @@ impl Default for Policy {
 impl Policy {
     /// The policy a projection uses when the query names none.
     ///
-    /// Ordinary factual recall: what somebody observed, said, inferred or
-    /// imported. `hypothetical` is entertained without commitment and
-    /// `predicted` is about the future, so neither is an answer to "what is
-    /// the case" (§38, §39).
+    /// Ordinary factual recall: what somebody observed, said or inferred.
+    /// `hypothetical` is entertained without commitment and `predicted` is
+    /// about the future, so neither is an answer to "what is the case" (§38,
+    /// §39); `imported` is another Brain's claim nobody here has reviewed, so
+    /// it becomes local belief only when the read asks for it (§49).
     pub fn baseline() -> Self {
         Self {
             id: BASELINE_ID.to_string(),
@@ -141,8 +150,8 @@ impl Policy {
                 AssertionMode::Observed,
                 AssertionMode::Stated,
                 AssertionMode::Inferred,
-                AssertionMode::Imported,
             ],
+            include: Vec::new(),
             accept: 0.7,
             material: 0.3,
             unstated_confidence: 1.0,
@@ -174,11 +183,6 @@ impl Policy {
         Self {
             id: MEMORY_DEFAULT_ID.to_string(),
             version: MEMORY_DEFAULT_VERSION,
-            modes: vec![
-                AssertionMode::Observed,
-                AssertionMode::Stated,
-                AssertionMode::Inferred,
-            ],
             structural: true,
             precedence: true,
             ..Self::baseline()
@@ -245,15 +249,13 @@ impl Policy {
             overridden = true;
         }
         // §49's own vocabulary. These name eligibility, not weighting: a
-        // hypothetical admitted here is still a hypothetical, and the answer
-        // still says which policy it ran under.
-        if let Some(include) = flag(settings, "include_hypothetical")? {
-            set_mode(&mut policy.modes, AssertionMode::Hypothetical, include);
-            overridden = true;
-        }
-        if let Some(include) = flag(settings, "include_predicted")? {
-            set_mode(&mut policy.modes, AssertionMode::Predicted, include);
-            overridden = true;
+        // hypothetical admitted here is still a hypothetical. The policy keeps
+        // its name, and `basis.include` says what the read turned on; `false`
+        // is the default, so writing it changes nothing.
+        for (option, mode) in INCLUDE_OPTIONS {
+            if flag(settings, option)? == Some(true) {
+                policy.include.push(*mode);
+            }
         }
         if let Some(include) = flag(settings, "include_historical")? {
             // Retracted and superseded Assertions are history, and history is
@@ -328,8 +330,18 @@ impl Policy {
             // arrived at. Admitting it would let unclassified claims decide
             // beliefs; the exclusion is reported rather than silent.
             None => false,
-            Some(mode) => self.modes.contains(&mode),
+            Some(mode) => self.modes.contains(&mode) || self.include.contains(&mode),
         }
+    }
+
+    /// The `include_*` options this read turned on, without the prefix and
+    /// sorted: `basis.include` (§21.12).
+    pub fn include_names(&self) -> Vec<String> {
+        INCLUDE_OPTIONS
+            .iter()
+            .filter(|(_, mode)| self.include.contains(mode))
+            .map(|(option, _)| option.trim_start_matches("include_").to_string())
+            .collect()
     }
 
     /// The exclusion reason a rejected mode carries (§26.1).
@@ -351,6 +363,13 @@ impl Policy {
     }
 }
 
+/// The `include_*` options that admit an Assertion mode, in name order.
+const INCLUDE_OPTIONS: &[(&str, AssertionMode)] = &[
+    ("include_hypothetical", AssertionMode::Hypothetical),
+    ("include_imported", AssertionMode::Imported),
+    ("include_predicted", AssertionMode::Predicted),
+];
+
 /// Every member `WITH EPISTEMIC` accepts.
 ///
 /// Checked exhaustively, because the alternative is what this block used to
@@ -363,6 +382,7 @@ const EPISTEMIC_SETTINGS: &[&str] = &[
     "material",
     "modes",
     "include_hypothetical",
+    "include_imported",
     "include_predicted",
     "include_historical",
     "explanation",
@@ -378,15 +398,6 @@ fn flag(settings: &Map<String, Json>, key: &str) -> Result<Option<bool>, KipErro
         Some(other) => Err(KipError::type_mismatch(format!(
             "`{key}` is a boolean, got {other}"
         ))),
-    }
-}
-
-fn set_mode(modes: &mut Vec<AssertionMode>, mode: AssertionMode, include: bool) {
-    let present = modes.contains(&mode);
-    match (include, present) {
-        (true, false) => modes.push(mode),
-        (false, true) => modes.retain(|existing| *existing != mode),
-        _ => {}
     }
 }
 
@@ -441,7 +452,10 @@ mod tests {
         let policy = Policy::baseline();
         assert!(policy.admits(Some(AssertionMode::Observed)));
         assert!(policy.admits(Some(AssertionMode::Stated)));
-        assert!(policy.admits(Some(AssertionMode::Imported)));
+        assert!(policy.admits(Some(AssertionMode::Inferred)));
+        // Spec §49: another Brain's claim is not this one's belief until a
+        // read asks for it.
+        assert!(!policy.admits(Some(AssertionMode::Imported)));
         assert!(!policy.admits(Some(AssertionMode::Hypothetical)));
         assert!(!policy.admits(Some(AssertionMode::Predicted)));
         assert_eq!(

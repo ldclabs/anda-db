@@ -75,8 +75,9 @@ pub fn content_digest(artifact: &Json) -> String {
 }
 
 /// Refuses a `functional_by` declaration §20.15 does not admit: any value but
-/// `"object_type"`, together with `functional: true`, or over an object that
-/// is not declared as Concepts — a Literal has no Concept Type to partition by.
+/// `"object_type"` and `"object_kind"`, together with `functional: true`, or
+/// over an object that is not declared as Concepts — a Literal has no Concept
+/// Type to partition by.
 pub(crate) fn check_functional_by(package: &SchemaPackage) -> Result<(), KipError> {
     for (name, def) in &package.definitions.predicates {
         let Some(by) = &def.functional_by else {
@@ -84,14 +85,15 @@ pub(crate) fn check_functional_by(package: &SchemaPackage) -> Result<(), KipErro
         };
         let concepts = !def.object.concept_types.is_empty()
             || (!def.object.kinds.is_empty() && def.object.kinds.iter().all(|k| k == "Concept"));
-        if by != "object_type"
+        if !matches!(by.as_str(), "object_type" | "object_kind")
             || def.functional
             || !def.object.literal_datatypes().is_empty()
             || !concepts
         {
             return Err(KipError::constraint_violation(format!(
-                "predicate {name}: functional_by must be \"object_type\", never with \
-                 functional: true, and its object must be declared as Concepts (§20.15)"
+                "predicate {name}: functional_by must be \"object_type\" or \"object_kind\", \
+                 never with functional: true, and its object must be declared as Concepts \
+                 (§20.15)"
             )));
         }
     }
@@ -521,7 +523,7 @@ impl Store {
         kind: crate::schema::symbol::SymbolKind,
         from: &str,
         to: &str,
-        origin: Json,
+        entry: super::space::JournalEntry,
     ) -> impl Future<Output = Result<TransactionRow, KipError>> + Send {
         Box::pin(async move {
             use crate::schema::symbol::SymbolKind;
@@ -612,12 +614,11 @@ impl Store {
             self.commit_environment(
                 space_id,
                 lock,
-                super::space::JournalEntry {
-                    origin,
-                    ..Default::default()
-                },
+                entry,
                 serde_json::json!({
-                    "promoted": {"kind": kind_name, "from": from_lineage, "to": lineage_of(&target.to_string())},
+                    "kind": kind_name,
+                    "from": from_lineage,
+                    "to": lineage_of(&target.to_string()),
                     "schema_environment_version": version,
                 }),
             )

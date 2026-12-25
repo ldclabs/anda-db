@@ -2,7 +2,7 @@
 
 [中文版](anda-brain-nexus-contracts.zh.md)
 
-This implementation corresponds to KIP commit `70ba8f8`. The protocol version remains KIP 2.0, with standard package `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d9ac14b9…`; the draft rewrote 2.0.0 in place, so Spaces activated under the earlier 2.1.0 draft are not migrated). Both the Rust and SQLite/Durable Object engines provide the interfaces below. Retrieval policies, scheduling loops, tool adapters, and the 5-intent Memory Interface are integrated by Anda Brain; the database enforces permissions, references, versions, transactions, and record validity.
+This implementation corresponds to KIP commit `2c6f42d`. The protocol version remains KIP 2.0, with standard package `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`; the draft rewrote 2.0.0 in place, so Spaces activated under the earlier 2.1.0 draft are not migrated). Both the Rust and SQLite/Durable Object engines provide the interfaces below. Retrieval policies, scheduling loops, tool adapters, and the 5-intent Memory Interface are integrated by Anda Brain; the database enforces permissions, references, versions, transactions, and record validity.
 
 All protocol timestamp inputs must adhere strictly to `YYYY-MM-DDTHH:mm:ss.SSSZ`, where whole seconds must include `.000Z`. Non-canonical strings (including timezone offsets and invalid calendar dates) yield `ConstraintViolation`; non-string values like numbers return `TypeMismatch`. Omission or `null` is allowed only when permitted by the field contract. Host interfaces, profile fields, and query time arguments follow the exact same rules. Engine-generated timestamps are truncated to milliseconds and never coerce client input; commit ordering is governed by `space_seq` and must not rely on timestamp uniqueness.
 
@@ -33,6 +33,8 @@ The Rust `anda_kip::cognitive` module and TypeScript package root export `Artifa
 | Reconcile dispatch with outcome | `reconcile_dispatch(space, attempt_id, expected, outcome_ref)` | `reconcileDispatch(attemptId, expected, outcomeRef, space?)` |
 | Promote a draft symbol (`manage_schema`) | `promote_draft_symbol(space, kind, from, to)` | `promoteDraftSymbol(kind, from, to, space?)` |
 | Import a Capsule mapping source draft symbols (Rust only) | `import_capsule_mapped(space, capsule, isolate, symbols)` | — |
+
+`repair_recording`, `read_exposures`, `promote_draft` and quarantine can also be sent as `{"language": "CONTROL", "control": {"action": …}}` operations (§73.2), with idempotency keys and Receipts. `DESCRIBE CAPABILITIES` lists the served actions under `control_operations`. Such payloads come from host code, never from a model.
 
 Draft vocabulary (§20.16): grant the Brain's agent Principal `propose_schema` and it can run `DEFINE PREDICATE` / `DEFINE CONCEPT TYPE` as standalone commands; each answers `{ref, schema_environment_version}` and a taken name fails `SchemaSymbolConflict` (retry with an idempotency key, never by redefining). `propose_schema` confers no `manage_schema`: queue a `review_schema` SleepTask keyed `review_schema:<kind>:<exact ref>`, and let the owner promote through the host API above. The draft package survives every `ensure_schema` / `activatePackages` call.
 

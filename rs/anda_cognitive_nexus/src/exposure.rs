@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// The most entries one call records or returns.
-pub const MAX_EXPOSURES: usize = 1000;
+pub const MAX_EXPOSURES: usize = anda_kip::MAX_CONTROL_EXPOSURES;
 const READ_BATCH: usize = 256;
 
 /// One exposure a host records. The Space, the time and the Principal are the
@@ -63,10 +63,14 @@ pub struct ExposureQuery {
     /// Only this element's entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_id: Option<String>,
+    /// Only entries whose `snapshot_seq` is greater. Many entries share one,
+    /// so a page is resumed with `cursor`, never with this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
     /// The `next_cursor` of an earlier page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
-    /// `1..=1000`; default 100.
+    /// `1..=1024`; default 100.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -186,6 +190,20 @@ impl Session {
         query: ExposureQuery,
     ) -> impl Future<Output = Result<Json, KipError>> + Send {
         Box::pin(async move {
+            let _guard = self.nexus.read_guard(space).await?;
+            let authority = self.effective_authority(space).await?;
+            self.exposure_page(&authority, space, query).await
+        })
+    }
+
+    /// The same page, for a caller that holds the guard and the authority.
+    pub(crate) fn exposure_page(
+        &self,
+        authority: &EffectiveAuthority,
+        space: &str,
+        query: ExposureQuery,
+    ) -> impl Future<Output = Result<Json, KipError>> + Send {
+        Box::pin(async move {
             let limit = query.limit.unwrap_or(100);
             if limit == 0 || limit > MAX_EXPOSURES {
                 return Err(KipError::constraint_violation(format!(
@@ -204,8 +222,6 @@ impl Session {
                         )
                     })?,
             };
-            let _guard = self.nexus.read_guard(space).await?;
-            let authority = self.effective_authority(space).await?;
             authority
                 .authorize(
                     Permission::ReadAudit,
@@ -243,6 +259,9 @@ impl Session {
                 for id in ids {
                     scanned = id;
                     let row: ExposureRow = table.get_as(id).await.map_err(db_error)?;
+                    if query.after_seq.is_some_and(|seq| row.snapshot_seq <= seq) {
+                        continue;
+                    }
                     let discoverable = match row.element.parse::<ElementId>() {
                         Ok(element) => {
                             store

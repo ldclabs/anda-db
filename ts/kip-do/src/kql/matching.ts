@@ -36,6 +36,7 @@ import type {
   PropositionMatcher,
   PropositionTriple,
   SearchPatternClause,
+  SymbolSlot,
   Term,
   WhereClause,
 } from '../kip/ast.js'
@@ -51,7 +52,9 @@ import type { Element, ElementRow } from '../store/index.js'
 import { endpointFromJson, endpointKey } from '../term.js'
 import { readPath } from '../view.js'
 import {
+  acceptedValues,
   beliefToJson,
+  partitionSelector,
   project,
   projectSlot,
   slotPropositions,
@@ -1202,16 +1205,20 @@ function belief(
         // an unbound end asked about a family of slots, and "no Proposition"
         // there is an empty match, not one belief about nothing.
         if (!tupleIsGrounded(clause.target.Tuple, solution, b)) continue
-        const value = beliefToJson(ungroundedBelief(cx, b.policy, cx.validAt))
         const tuple = clause.target.Tuple
         const atom = 'Atom' in tuple.predicate ? tuple.predicate.Atom : null
         if (atom === null || 'Variable' in atom) throw errors.internalError('ungrounded BELIEF target has no exact predicate')
         const name = 'Literal' in atom ? atom.Literal : parameterValue(b, atom.Param)
         if (typeof name !== 'string') throw errors.typeMismatch('a predicate must be a symbol string')
+        const subject = termEndpoint(tuple.subject, solution, b)
+        const object = termEndpoint(tuple.object, solution, b)
+        const predicateLineage = resolveSymbol(cx, 'predicate', name)
+        const members = slotPropositions(cx, canonicalKeys(cx, endpointFromJson(subject)), predicateLineage)
+        const value = beliefToJson(ungroundedBelief(cx, members, object, b.policy, cx.validAt))
         const target = [
-          endpointKey(endpointFromJson(cx.canonicalEndpoint(termEndpoint(tuple.subject, solution, b)))),
-          resolveSymbol(cx, 'predicate', name),
-          endpointKey(endpointFromJson(cx.canonicalEndpoint(termEndpoint(tuple.object, solution, b)))),
+          endpointKey(endpointFromJson(cx.canonicalEndpoint(subject))),
+          predicateLineage,
+          endpointKey(endpointFromJson(cx.canonicalEndpoint(object))),
         ]
         const next = extend(solution, clause.variable, virtualBinding(value, ['belief', target, value.basis ?? null]))
         if (next !== null) out.push(next)
@@ -1297,7 +1304,8 @@ function tupleIsGrounded(
 }
 
 /**
- * `?slot BELIEF SLOT (?subject, "predicate")` — the conflict set of one slot.
+ * `?slot BELIEF SLOT (?subject, "predicate"[, "partition"])` — the conflict set
+ * of one slot.
  *
  * Reports every candidate rather than a winner: a functional slot holding two
  * accepted values is a real state, and naming one of them would be taking a
@@ -1305,7 +1313,7 @@ function tupleIsGrounded(
  */
 function beliefSlot(
   cx: Context,
-  clause: { variable: string; subject: Term; predicate: PredAtom },
+  clause: { variable: string; subject: Term; predicate: PredAtom; partition?: SymbolSlot | null },
   incoming: readonly Solution[],
   b: ReadBindings,
 ): Solution[] {
@@ -1333,15 +1341,19 @@ function beliefSlot(
       throw errors.typeMismatch('a predicate must be a symbol string')
     }
     const predicateLineage = resolveSymbol(cx, 'predicate', name)
+    const selector = clause.partition == null ? null : partitionSelector(cx, name, partitionText(clause.partition, b))
     const keys = canonicalKeys(cx, endpointFromJson(subject))
     const validAt = cx.validAt
     checkProjectionHistory(cx, b.policy)
+    // §12.3: the slot sees every Assertion in it, whichever version its
+    // Proposition was created under and whichever merged spelling of the
+    // subject it was recorded on.
+    const candidates = projectSlot(cx, slotPropositions(cx, keys, predicateLineage), b.policy, validAt, selector)
     const slot: Slot = {
       basis: projectionBasis(cx, b.policy, validAt),
-      // §12.3: the slot sees every Assertion in it, whichever version its
-      // Proposition was created under and whichever merged spelling of the
-      // subject it was recorded on.
-      candidates: projectSlot(cx, slotPropositions(cx, keys, predicateLineage), b.policy, validAt),
+      partition: selector?.text ?? null,
+      acceptedValues: acceptedValues(cx, candidates),
+      candidates,
       warnings: [
         'protected actor trust weights are applied; evidence quality is not automatically graded',
         'no evidence-quality evaluation is applied: a cited Evidence record is ' +
@@ -1349,10 +1361,17 @@ function beliefSlot(
       ],
     }
     const value = slotToJson(subject, predicateLineage, slot)
-    const next = extend(solution, clause.variable, virtualBinding(value, ['belief-slot', endpointKey(endpointFromJson(cx.canonicalEndpoint(subject))), predicateLineage, value.basis ?? null]))
+    const next = extend(solution, clause.variable, virtualBinding(value, ['belief-slot', endpointKey(endpointFromJson(cx.canonicalEndpoint(subject))), predicateLineage, slot.partition, value.basis ?? null]))
     if (next !== null) out.push(next)
   }
   return out
+}
+
+/** The partition a third `BELIEF SLOT` argument names (§47.1). */
+export function partitionText(slot: SymbolSlot, b: ReadBindings): string {
+  const text = 'Name' in slot ? slot.Name : parameterValue(b, slot.Param)
+  if (typeof text !== 'string') throw errors.typeMismatch('a BELIEF SLOT partition must be a string')
+  return text
 }
 
 /** Reads a dot path off a bound variable, for filters and projections. */

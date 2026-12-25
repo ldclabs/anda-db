@@ -125,6 +125,7 @@ macro_rules! cognitive_memory {
 pub mod attention;
 pub mod capsule;
 pub mod control;
+mod control_operation;
 pub mod error;
 pub mod evaluation;
 pub mod exposure;

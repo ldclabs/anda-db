@@ -54,15 +54,27 @@ export interface Expectation {
 
 export interface Case {
   name: string
-  /** The one command; absent for a batch case. */
+  /** The one command; absent for a structured or a batch case. */
   command?: string
+  /** An executable AST in place of \`command\` (§73.2). */
+  ast?: unknown
+  /** A structured CONTROL payload in place of \`command\` (§73.2). */
+  control?: unknown
+  /** The language the operation declares. */
+  language?: string
   /**
    * A batch sent as one multi-operation request, in place of \`command\`; its
    * \`envelope\` declares the execution mode §75 requires. The harness flattens
    * the answer as KIP's runner does: the first operation error in order, else
    * the first result.
    */
-  operations?: { command: string; params?: Record<string, unknown> }[]
+  operations?: {
+    command?: string
+    ast?: unknown
+    control?: unknown
+    language?: string
+    params?: Record<string, unknown>
+  }[]
   params?: Record<string, unknown>
   expect: Expectation
   /** Whether the order of a top-level result array is part of the contract. */

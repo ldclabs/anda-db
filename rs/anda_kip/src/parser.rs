@@ -136,6 +136,8 @@ pub(crate) fn validate_shape(command: &Command) -> Result<(), KipError> {
         Command::Kql(query) => validate_query(query),
         Command::Kml(statement) => validate_statement(statement),
         Command::Meta(meta) => validate_meta_command(meta),
+        // Not an executable tree: `Operation::validate` checks its shape.
+        Command::Control(control) => control.validate(),
     }
 }
 

@@ -33,6 +33,10 @@ export {
   receiptOf,
   type ExecutionMode,
   type KipDatabaseEnv,
+  type KipLanguage,
+  type KipOperation,
+  type KipPayload,
+  type KipRequestEnvelope,
   type KipOperationStatus,
   type KipReceipt,
   type KipReceiptOrigin,
@@ -41,6 +45,7 @@ export {
   type KipResultContext,
   type OnError,
 } from './durable-object.js'
+export type { ControlOperation, ControlTarget } from './control-operation.js'
 
 // --- The engine that object owns --------------------------------------------
 

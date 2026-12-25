@@ -147,6 +147,7 @@ pub mod capsule;
 /// Protected cognitive runtime host contracts.
 pub mod cognitive;
 pub mod conformance;
+pub mod control;
 pub mod draft;
 pub mod error;
 pub mod executor;
@@ -161,6 +162,7 @@ pub mod types;
 pub use ast::*;
 pub use capsule::*;
 pub use conformance::*;
+pub use control::*;
 pub use draft::*;
 pub use error::*;
 pub use executor::*;

@@ -6,7 +6,7 @@ import {
 } from '../vendor/anda_kip_wasm/anda_kip_wasm.js'
 import wasmModule from '../vendor/anda_kip_wasm/anda_kip_wasm_bg.wasm'
 import CORPUS from './oracle/corpus.generated.js'
-import { parseKip } from '../src/kip/parser.js'
+import { parseAst, parseKip } from '../src/kip/parser.js'
 import {
   KIP_ERROR_CODES,
   KIP_ERROR_REGISTRY,
@@ -127,6 +127,55 @@ describe('parser oracle', () => {
       { astDiffers, overAccepted, overRejected },
       'the two KIP engines disagree about what these commands mean',
     ).toEqual({ astDiffers: [], overAccepted: [], overRejected: [] })
+  })
+
+  it('admits every executable AST the corpus lowers to, meaning what its text means', () => {
+    // §73.2: `Operation.ast` is the tree a command lowers to. It is admitted by
+    // spelling it as text again, so a construct the renderer cannot spell — or
+    // spells as something else — shows up here.
+    const differs: string[] = []
+    let admitted = 0
+    for (const source of CORPUS) {
+      const parsed = engine(source)
+      if (!('ok' in parsed)) continue
+      // As it arrives over the wire: plain JSON.
+      const supplied = JSON.parse(JSON.stringify(parsed.ok)) as unknown
+      try {
+        const again = parseAst(supplied)
+        if (sameShape(again, supplied)) admitted += 1
+        else differs.push(`${source}\n  supplied: ${canonical(supplied)}\n  admitted: ${canonical(again)}`)
+      } catch (err) {
+        differs.push(`${source}\n  refused: ${(err as Error).message}`)
+      }
+    }
+    expect(differs).toEqual([])
+    expect(admitted).toBeGreaterThan(350)
+  })
+
+  it('refuses an executable AST no text could have produced', () => {
+    const kql = (over: object) => ({
+      Kql: {
+        ...(parseKip('FIND(?a) WHERE { ?a {type: "Person"} }') as { Kql: object }).Kql,
+        ...over,
+      },
+    })
+    const variable = (name: string) => ({ find_clause: { expressions: [{ Variable: { var: name, path: [] } }] } })
+    for (const [what, ast] of Object.entries({
+      'a name that closes the clause': kql(variable('a) WHERE { } TRANSITION')),
+      'an unknown member': kql({ surprise: true }),
+      'a missing member': { Kql: {} },
+      'two commands': { ...kql({}), Meta: 'Protocol' },
+      'a CONTROL operation': { Control: { action: 'read_exposures' } },
+      'no command': null,
+    })) {
+      expect(() => parseAst(ast), what).toThrowError()
+      try {
+        parseAst(ast)
+      } catch (err) {
+        expect(KIP_ERROR_CODES, what).toContain((err as { code: string }).code)
+        expect((err as { code: string }).code, what).not.toBe('InternalError')
+      }
+    }
   })
 
   it('rejects a parse failure with a KIP code, not a bare throw', () => {

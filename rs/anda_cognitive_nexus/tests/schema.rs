@@ -398,6 +398,20 @@ async fn the_schema_registries_survive_a_reopen() {
     assert!(store.install_package(&tampered, "test").await.is_err());
 }
 
+fn merge_patch(target: &mut Json, patch: &Json) {
+    let (Json::Object(target), Json::Object(patch)) = (&mut *target, patch) else {
+        *target = patch.clone();
+        return;
+    };
+    for (name, value) in patch {
+        if value.is_null() {
+            target.remove(name).expect("a removed definition exists");
+        } else {
+            merge_patch(target.entry(name.clone()).or_insert(Json::Null), value);
+        }
+    }
+}
+
 /// Reconstruct the released bytes from their recorded differences. Installation
 /// checks the digest of each reconstructed package before the upgrade runs.
 #[derive(serde::Deserialize)]
@@ -405,7 +419,8 @@ struct ReleasedBundle {
     kip: String,
     memory: String,
     general: String,
-    omit_temporal_conflict: Vec<String>,
+    /// What differed in `definitions`, as a JSON Merge Patch (RFC 7396).
+    definitions: Json,
     schema_pins: BTreeMap<String, String>,
 }
 
@@ -420,13 +435,7 @@ async fn opening_upgrades_the_bundled_revisions_an_earlier_release_installed() {
 
 async fn check_bundled_upgrade(released: ReleasedBundle) {
     let mut profile: Json = serde_json::from_str(COGNITIVE_MEMORY).unwrap();
-    for predicate in released.omit_temporal_conflict {
-        profile["definitions"]["predicates"][predicate]
-            .as_object_mut()
-            .unwrap()
-            .remove("temporal_conflict")
-            .unwrap();
-    }
+    merge_patch(&mut profile["definitions"], &released.definitions);
     for pin in profile["manifest"]["validation_schemas"]
         .as_array_mut()
         .unwrap()
@@ -498,7 +507,7 @@ async fn check_bundled_upgrade(released: ReleasedBundle) {
     );
     assert_eq!(
         digest("kip://domains/general@1.0.0"),
-        "sha256:fb3b3d9f4dc043515f4f327c7a459548bafd5854c7fee8bee11b9fdd2eac2c04"
+        "sha256:79c1958c9374f4f960b82f15c45421e998ff2204ba2606f7180f37e7985b121e"
     );
 }
 
