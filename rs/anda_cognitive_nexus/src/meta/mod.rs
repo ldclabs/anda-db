@@ -339,8 +339,8 @@ pub fn capabilities(
                 // is the contract rather than a sample.
                 "settings": [
                     "policy", "accept", "material", "modes",
-                    "include_hypothetical", "include_predicted", "explanation",
-                    "purpose", "risk", "include_historical"
+                    "include_hypothetical", "include_imported", "include_predicted",
+                    "include_historical", "explanation", "purpose", "risk", "context_refs"
                 ],
                 "settings_note": "`purpose` and `risk` are the caller's own non-authoritative \
                                   context and do not move a verdict; `include_historical` is \
@@ -560,7 +560,10 @@ pub fn capabilities(
             // §21.10, §27.2: the projection capability, folded in here from
             // the statement that used to answer it on its own.
             "projection": {
-                "policies": ["kip:policy:baseline", "kip:policy:forecast"],
+                "policies": [
+                    "kip:policy:baseline", "kip:policy:forecast",
+                    "kip:policy:structural", "kip:memory-default"
+                ],
                 "statuses": ["accepted", "rejected", "contested", "uncertain", "insufficient"],
                 "leading": ["support", "opposition", "none"],
                 "score_semantics": "normalized_support_not_probability",
@@ -641,7 +644,7 @@ pub fn capabilities(
         })),
         extensions: as_map(serde_json::json!({
             "kip": anda_kip::KIP_VERSION,
-            "languages": ["KQL", "KML", "META"],
+            "languages": ["KQL", "KML", "META", "CONTROL"],
             "unsupported": unsupported_prose(),
         })),
     };

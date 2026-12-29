@@ -4,7 +4,7 @@ All notable changes to this workspace are documented in this file.
 
 ## [anda_kip 0.17.0 / anda_cognitive_nexus 0.18.0 / kip-do 0.16.0] — 2026-12-25
 
-Both KIP engines follow KIP `2c6f42d`: preferences partitioned by kind, belief
+Both KIP engines follow KIP `1120547`: preferences partitioned by kind, belief
 slots that answer with values, `Operation.ast` and structured CONTROL
 operations. Storage formats are unchanged.
 

@@ -2956,6 +2956,160 @@ export const FIXTURES: readonly Fixture[] = [
     ]
   },
   {
+    "name": "merged-value-precedence",
+    "description": "Value-grouped kip:memory-default precedence (§21.13): merged Propositions resolving to the same canonical object pool eligible support so a losing rival never marks an older same-value Proposition outranked, BELIEF SLOT accepted_values deduplicates merged Propositions to their canonical surviving Concept (§47.3), and prevailed_over records only rivals eliminated at the deciding rule.",
+    "packages": [
+      {
+        "format": "KIP-Schema-Package",
+        "manifest": {
+          "package_id": "kip://test/merged-precedence",
+          "version": "1.0.0"
+        },
+        "definitions": {
+          "concept_types": {
+            "Scope": {
+              "kind": "ConceptType",
+              "description": "A task or environment context."
+            }
+          },
+          "predicates": {
+            "log_level": {
+              "kind": "PredicateType",
+              "description": "Configured log verbosity.",
+              "subject": {
+                "kinds": [
+                  "Concept"
+                ]
+              },
+              "object": {
+                "literal_types": [
+                  "string"
+                ]
+              },
+              "functional": true
+            }
+          }
+        }
+      }
+    ],
+    "setup": [
+      "MUTATE {\n  CREATE CONCEPT ?alice { TYPE \"Person\" NAME \"Alice\" SET FIELDS { key: \"alice\" } }\n  CREATE CONCEPT ?bob { TYPE \"Person\" NAME \"Bob\" SET FIELDS { key: \"bob\" } }\n  CREATE CONCEPT ?work { TYPE \"Scope\" NAME \"Work\" SET FIELDS { key: \"work\" } }\n  CREATE CONCEPT ?prod { TYPE \"Scope\" NAME \"Prod\" SET FIELDS { key: \"prod\" } }\n  CREATE CONCEPT ?vi { TYPE \"Choice\" NAME \"Vi\" SET FIELDS { key: \"editor:vi\" } SET ATTRIBUTES { kind: \"editor\" } }\n  CREATE CONCEPT ?vim { TYPE \"Choice\" NAME \"Vim\" SET FIELDS { key: \"editor:vim\" } SET ATTRIBUTES { kind: \"editor\" } }\n  CREATE CONCEPT ?emacs { TYPE \"Choice\" NAME \"Emacs\" SET FIELDS { key: \"editor:emacs\" } SET ATTRIBUTES { kind: \"editor\" } }\n  CREATE EVIDENCE ?e { SET FIELDS { evidence_class: \"user_statement\", payload: \"prefs\", observed_at: \"2026-09-01T00:00:00.000Z\" } }\n  ASSERT (?alice, \"prefers\", ?vi) { by: ?alice, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\", evidence: ?e }\n  ASSERT (?alice, \"prefers\", ?vim) { by: ?alice, mode: \"stated\", at: \"2026-09-03T00:00:00.000Z\", context: [?work], evidence: ?e }\n  ASSERT (?alice, \"prefers\", ?emacs) { by: ?bob, mode: \"stated\", at: \"2026-09-02T00:00:00.000Z\", context: [?work], evidence: ?e }\n  ASSERT (?alice, \"log_level\", \"debug\") { by: ?alice, mode: \"stated\", at: \"2026-09-01T00:00:00.000Z\", context: [?work], evidence: ?e }\n  ASSERT (?alice, \"log_level\", \"warn\") { by: ?alice, mode: \"stated\", at: \"2026-09-02T00:00:00.000Z\", context: [?prod], evidence: ?e }\n  ASSERT (?alice, \"log_level\", \"info\") { by: ?alice, mode: \"stated\", at: \"2026-09-10T00:00:00.000Z\", evidence: ?e }\n}",
+      {
+        "command": "FIND(?a.id) WHERE { ?a CONCEPT {type: \"Person\", key: \"alice\"} }",
+        "capture": {
+          "alice": "/0"
+        }
+      },
+      {
+        "command": "FIND(?c.id) WHERE { ?c CONCEPT {type: \"Scope\", key: \"work\"} }",
+        "capture": {
+          "ctx_work": "/0"
+        }
+      },
+      {
+        "command": "FIND(?c.id) WHERE { ?c CONCEPT {type: \"Scope\", key: \"prod\"} }",
+        "capture": {
+          "ctx_prod": "/0"
+        }
+      },
+      {
+        "command": "FIND(?p.id) WHERE { ?v CONCEPT {type: \"Choice\", key: \"editor:vi\"} ?p (:alice, \"prefers\", ?v) }",
+        "capture": {
+          "p_vi": "/0"
+        }
+      },
+      {
+        "command": "FIND(?p.id) WHERE { ?v CONCEPT {type: \"Choice\", key: \"editor:vim\"} ?p (:alice, \"prefers\", ?v) }",
+        "capture": {
+          "p_vim": "/0"
+        }
+      },
+      "MERGE CONCEPT ?src INTO ?tgt WHERE { ?src CONCEPT {type: \"Choice\", key: \"editor:vi\"} ?tgt CONCEPT {type: \"Choice\", key: \"editor:vim\"} }"
+    ],
+    "cases": [
+      {
+        "name": "a merged global Proposition holding the winning canonical value stays accepted instead of being outranked by a losing scoped rival",
+        "command": "FIND(?b.status, ?b.precedence.rule, ?b.precedence.prevailed_over) WHERE { ?b BELIEF (id: :p_vi) } FOR TIME \"2026-09-20T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", context_refs: [:ctx_work]}",
+        "expect": {
+          "result": [
+            [
+              "accepted",
+              "first_person_testimony",
+              [
+                "P:<1>"
+              ]
+            ]
+          ]
+        },
+        "vectors": [
+          "CORE-020",
+          "EPI-033",
+          "MEM-029"
+        ]
+      },
+      {
+        "name": "the scoped Proposition holding the winning canonical value lists only the rival value in prevailed_over, never its merged sibling",
+        "command": "FIND(?b.status, ?b.precedence.rule, ?b.precedence.prevailed_over) WHERE { ?b BELIEF (id: :p_vim) } FOR TIME \"2026-09-20T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", context_refs: [:ctx_work]}",
+        "expect": {
+          "result": [
+            [
+              "accepted",
+              "first_person_testimony",
+              [
+                "P:<1>"
+              ]
+            ]
+          ]
+        },
+        "vectors": [
+          "CORE-020",
+          "EPI-033",
+          "MEM-029"
+        ]
+      },
+      {
+        "name": "BELIEF SLOT accepted_values deduplicates merged Propositions to their canonical surviving Concept",
+        "command": "FIND(?slot.status, ?slot.accepted_values, ?v.id) WHERE { ?slot BELIEF SLOT (:alice, \"prefers\", \"editor\") ?v CONCEPT {type: \"Choice\", key: \"editor:vim\"} } FOR TIME \"2026-09-20T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", context_refs: [:ctx_work]}",
+        "expect": {
+          "result": [
+            [
+              "accepted",
+              [
+                {
+                  "id": "C:<1>"
+                }
+              ],
+              "C:<1>"
+            ]
+          ]
+        },
+        "vectors": [
+          "CORE-020",
+          "MEM-028",
+          "MEM-029"
+        ]
+      },
+      {
+        "name": "multi-rule frontier winner records only rivals eliminated at its deciding rule in prevailed_over",
+        "command": "FIND(?b.precedence.rule, ?b.precedence.prevailed_over) WHERE { ?b BELIEF (:alice, \"log_level\", \"warn\") } FOR TIME \"2026-09-20T00:00:00.000Z\" WITH EPISTEMIC {policy: \"kip:memory-default\", purpose: \"answer_user\", context_refs: [:ctx_work, :ctx_prod]}",
+        "expect": {
+          "result": [
+            [
+              "recency",
+              [
+                "P:<1>"
+              ]
+            ]
+          ]
+        },
+        "vectors": [
+          "EPI-033",
+          "MEM-029"
+        ]
+      }
+    ]
+  },
+  {
     "name": "meta-shapes",
     "description": "The shape a META read answers in, which is a contract and not an engine choice. A client that talks to both engines parses one answer, and a divergence here is the most expensive kind to find: a reader written for one shape gets an empty result from the other, and an empty result reads as an empty Space rather than as a wrong shape — no error, no clue. So the `LIST` families pin their row shape and their order here rather than in either engine's own tests, which is where the two drifted apart in the first place. The Primer is not pinned whole here: most of it is deployment fact — a Space's name, its sequence, how many packages a host installed — and the fixtures are for behaviour, not for one engine's bootstrap. Its key structure is asserted in each engine's own tests instead.",
     "packages": [
@@ -7420,4 +7574,4 @@ export const FIXTURES: readonly Fixture[] = [
 ] as unknown as Fixture[]
 
 /** The total number of cases, so a silent shrink is visible. */
-export const CASE_COUNT = 491
+export const CASE_COUNT = 495

@@ -2,7 +2,7 @@
 
 [中文版](anda_kip.zh.md)
 
-Tracks KIP at `2c6f42d`, including the draft memory package
+Tracks KIP at `1120547`, including the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`) and the strict
 UTC millisecond timestamp contract (§6.5). See the
 [Cognitive Nexus documentation](anda_cognitive_nexus.md) for implemented contracts and capability boundaries.

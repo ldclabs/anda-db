@@ -14,7 +14,7 @@ KQL/HISTORY 分页保留首个快照；cursor 按 Principal 记录在当前 Stor
 
 百万级优化新增了精确 lineage 和绑定下推、受限的索引分页/覆盖 COUNT、NOT 存在性执行、STRUCTURAL 反向索引及历史版本定位。首次打开旧库会升级可选索引列并回填索引，不改变认知内容。SEARCH 的 top-k 使用一致的同分排序，语料缓存按数据、Schema 与授权状态失效，返回视图仍重新加载和脱敏。具体适用条件与测量见[百万级优化报告](query-performance-million.zh.md)。
 
-追踪 KIP 提交 `2c6f42d`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
+追踪 KIP 提交 `1120547`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
 
 两个引擎的 Proposition 关键词检索都会匹配谓词引用、可发现的谓词描述和可见的字符串宾语。当前谓词的描述也能命中按旧包版本写入的 Proposition，以及该谓词在草稿晋升前写入的 Proposition。端点的显示名称可通过 Concept 检索查询。META 与 KQL 检索使用相同字段。
 

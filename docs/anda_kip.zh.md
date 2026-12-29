@@ -2,7 +2,7 @@
 
 [English](anda_kip.md)
 
-追踪 KIP 提交 `2c6f42d`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）以及严格的 UTC 毫秒时间戳契约（§6.5）。有关已实现的契约和能力边界，请参阅 [Cognitive Nexus 文档](anda_cognitive_nexus.zh.md)。
+追踪 KIP 提交 `1120547`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）以及严格的 UTC 毫秒时间戳契约（§6.5）。有关已实现的契约和能力边界，请参阅 [Cognitive Nexus 文档](anda_cognitive_nexus.zh.md)。
 
 `MemoryBundle.symbols` 给出每个层级累积允许的符号。`KIP_BASIC_VOCABULARY_CARD` 提供[基础层词汇卡](../rs/anda_kip/brain/KIPVocabulary-basic.md)。
 

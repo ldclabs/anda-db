@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/@ldclabs/kip-do.svg)](https://www.npmjs.com/package/@ldclabs/kip-do)
 
-Tracks KIP at `2c6f42d`, with the draft memory package
+Tracks KIP at `1120547`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [Anda Brain host-contract guide](../../docs/anda-brain-nexus-contracts.zh.md) for implemented contracts and capability boundaries.
 
@@ -170,7 +170,7 @@ The oracle currently reports no divergences in either direction across the
 whole corpus. The four it found on the way — the worst of which rounded an
 out-of-range integer instead of refusing it, so a command executed with a
 different number than it said — were fixed upstream in
-`@ldclabs/kip-lang@2.0.1`. The package now depends on `@ldclabs/kip-lang@^2.5.0` for KIP 2.0.
+`@ldclabs/kip-lang@2.0.1`. The package now depends on `@ldclabs/kip-lang@^2.6.0` for KIP 2.0.
 
 ### The error registry
 

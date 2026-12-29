@@ -170,6 +170,7 @@ fn summarize(statuses: impl IntoIterator<Item = BeliefStatus>) -> BeliefStatus {
 }
 
 /// One eligible, inside support of a candidate, as §21.13's rules read it.
+#[derive(Clone, Copy)]
 struct Support<'a> {
     contexts: &'a [String],
     /// Stated or observed by the slot's subject itself.
@@ -185,74 +186,126 @@ struct Resolution {
     /// The rule that left one value standing, when one did; the frontier is
     /// then the candidates holding it.
     decided_by: Option<&'static str>,
+    /// The rival candidates eliminated at `decided_by` (§21.13).
+    prevailed_over: Vec<usize>,
     /// The candidates no rule eliminated.
     frontier: Vec<usize>,
     /// Each eliminated candidate, with the rule and what prevailed over it.
     eliminated: BTreeMap<usize, (&'static str, Vec<usize>)>,
 }
 
-/// `kip:memory-default` precedence (§21.13): each rule in turn eliminates
-/// every surviving candidate strictly prevailed over by another survivor, and
-/// only the undominated frontier meets the next rule. Once the frontier holds
-/// one value it prevails; a frontier of two or more after the last rule stays
-/// in conflict.
+/// `kip:memory-default` precedence (§21.13): materially supported candidates
+/// sharing a canonical object value pool their eligible support as one value
+/// group; each rule in turn eliminates every surviving value group strictly
+/// prevailed over by another surviving value group, and only the undominated
+/// value frontier meets the next rule. Once the frontier holds one value it
+/// prevails, recording only the rivals eliminated at that deciding rule in
+/// `prevailed_over`; two or more values surviving the last rule stay in
+/// conflict.
 fn precedence<'a>(
     set: &[usize],
     value_of: impl Fn(usize) -> String,
     support_of: impl Fn(usize) -> Vec<Support<'a>>,
 ) -> Resolution {
+    struct ValueGroup<'s> {
+        key: String,
+        members: Vec<usize>,
+        supports: Vec<Support<'s>>,
+    }
+
     let supports: BTreeMap<usize, Vec<Support<'a>>> =
         set.iter().map(|&i| (i, support_of(i))).collect();
+    let mut groups: Vec<ValueGroup<'a>> = Vec::new();
+    for &i in set {
+        let key = value_of(i);
+        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+            group.members.push(i);
+            group.supports.extend_from_slice(&supports[&i]);
+        } else {
+            groups.push(ValueGroup {
+                key,
+                members: vec![i],
+                supports: supports[&i].clone(),
+            });
+        }
+    }
     let strict_superset =
         |a: &[String], b: &[String]| a.len() > b.len() && b.iter().all(|value| a.contains(value));
-    let values: BTreeMap<usize, String> = set.iter().map(|&i| (i, value_of(i))).collect();
-    let specificity = |a: usize, b: usize| {
-        supports[&a].iter().any(|x| {
-            supports[&b]
-                .iter()
-                .all(|y| strict_superset(x.contexts, y.contexts))
-        })
+    let specificity = |a: &[Support<'a>], b: &[Support<'a>]| {
+        a.iter()
+            .any(|x| b.iter().all(|y| strict_superset(x.contexts, y.contexts)))
     };
-    let testimony = |a: usize, b: usize| {
-        supports[&a].iter().any(|x| x.first_person)
-            && !supports[&b].iter().any(|y| y.by_subject || y.observed)
+    let testimony = |a: &[Support<'a>], b: &[Support<'a>]| {
+        a.iter().any(|x| x.first_person) && !b.iter().any(|y| y.by_subject || y.observed)
     };
     // Recency compares start keys — when values were claimed to hold, never
     // when they were recorded (§13.2).
-    let newest = |i: usize| supports[&i].iter().map(|s| s.start_key).max();
-    let recency = |a: usize, b: usize| newest(a) > newest(b);
-    type Rule<'r> = (&'static str, &'r dyn Fn(usize, usize) -> bool);
-    let rules: [Rule<'_>; 3] = [
+    let newest = |s: &[Support<'a>]| s.iter().map(|row| row.start_key).max();
+    let recency = |a: &[Support<'a>], b: &[Support<'a>]| newest(a) > newest(b);
+    type Rule<'r, 's> = (
+        &'static str,
+        &'r dyn Fn(&[Support<'s>], &[Support<'s>]) -> bool,
+    );
+    let rules: [Rule<'_, 'a>; 3] = [
         ("context_specificity", &specificity),
         ("first_person_testimony", &testimony),
         ("recency", &recency),
     ];
-    let mut resolution = Resolution {
-        frontier: set.to_vec(),
-        ..Default::default()
-    };
+
+    let mut frontier_groups: Vec<usize> = (0..groups.len()).collect();
+    let mut eliminated = BTreeMap::new();
     for (rule, prevails) in rules {
-        let standing = std::mem::take(&mut resolution.frontier);
-        for &candidate in &standing {
-            let dominators: Vec<usize> = standing
+        let standing = std::mem::take(&mut frontier_groups);
+        let mut eliminated_here = Vec::new();
+        for &g in &standing {
+            let target = &groups[g];
+            let dominator_groups: Vec<usize> = standing
                 .iter()
                 .copied()
-                .filter(|&rival| values[&rival] != values[&candidate] && prevails(rival, candidate))
+                .filter(|&other| other != g && prevails(&groups[other].supports, &target.supports))
                 .collect();
-            if dominators.is_empty() {
-                resolution.frontier.push(candidate);
+            if dominator_groups.is_empty() {
+                frontier_groups.push(g);
             } else {
-                resolution.eliminated.insert(candidate, (rule, dominators));
+                let mut dominators = Vec::new();
+                for d in dominator_groups {
+                    let group = &groups[d];
+                    let direct: Vec<usize> = group
+                        .members
+                        .iter()
+                        .copied()
+                        .filter(|&member| prevails(&supports[&member], &target.supports))
+                        .collect();
+                    if direct.is_empty() {
+                        dominators.extend_from_slice(&group.members);
+                    } else {
+                        dominators.extend(direct);
+                    }
+                }
+                for &member in &target.members {
+                    eliminated.insert(member, (rule, dominators.clone()));
+                }
+                eliminated_here.extend_from_slice(&target.members);
             }
         }
-        let mut left = resolution.frontier.iter().map(|i| &values[i]);
-        let first = left.next();
-        if left.all(|value| Some(value) == first) {
-            resolution.decided_by = Some(rule);
-            break;
+        if let [winner] = frontier_groups[..] {
+            return Resolution {
+                decided_by: Some(rule),
+                prevailed_over: eliminated_here,
+                frontier: groups[winner].members.clone(),
+                eliminated,
+            };
         }
     }
-    resolution
+    Resolution {
+        decided_by: None,
+        prevailed_over: Vec::new(),
+        frontier: frontier_groups
+            .into_iter()
+            .flat_map(|g| groups[g].members.iter().copied())
+            .collect(),
+        eliminated,
+    }
 }
 
 /// A structural policy counts each eligible root group once (§21.10): no
@@ -882,18 +935,24 @@ impl Context<'_> {
                 }
                 candidates = selected;
             }
-            // §47.3: the object of each accepted candidate — the value itself
-            // for a Literal, a reference for a Concept, never the Proposition.
+            // §47.3: the canonical object of each accepted candidate,
+            // deduplicated across merged Propositions — the value itself for a
+            // Literal, a reference for a Concept, never the Proposition.
             let mut accepted_values = Vec::new();
+            let mut seen_accepted = std::collections::BTreeSet::new();
             for candidate in &candidates {
                 if candidate.status == BeliefStatus::Accepted
                     && let Some(member) = candidate.proposition
                     && let Some(Element::Proposition(row)) = self.load(member).await?.as_deref()
                 {
-                    accepted_values.push(match Endpoint::from_json(&row.object)? {
-                        Endpoint::Literal(literal) => literal.value,
-                        endpoint => endpoint.to_json(),
-                    });
+                    let canonical = self.canonical_endpoint(&row.object).await?;
+                    let endpoint = Endpoint::from_json(&canonical)?;
+                    if seen_accepted.insert(endpoint.key()) {
+                        accepted_values.push(match endpoint {
+                            Endpoint::Literal(literal) => literal.value,
+                            endpoint => endpoint.to_json(),
+                        });
+                    }
                 }
             }
             let next = candidates
@@ -1329,9 +1388,9 @@ impl Context<'_> {
                             // candidate holding it keeps its own status.
                             beliefs[i].precedence = Some(serde_json::json!({
                                 "rule": rule,
-                                "prevailed_over": supported
+                                "prevailed_over": resolution
+                                    .prevailed_over
                                     .iter()
-                                    .filter(|&&j| !resolution.frontier.contains(&j))
                                     .map(|&j| id_of(j))
                                     .collect::<Vec<_>>(),
                             }));

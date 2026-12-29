@@ -213,6 +213,7 @@ memory/binding.rs: enum Operation
 memory/binding.rs: enum Phase
 memory/binding.rs: enum RecallDetail
 memory/binding.rs: enum RecallMode
+memory/binding.rs: enum SourceKind
 memory/binding.rs: enum Standing
 memory/binding.rs: enum Status
 memory/binding.rs: struct AttentionItem
@@ -238,6 +239,11 @@ memory/binding.rs: struct Request
 memory/binding.rs: struct Response
 memory/binding.rs: struct ReviseInput
 memory/binding.rs: struct Scope
+memory/binding.rs: struct SourceOrder
+memory/binding.rs: struct StageInput
+memory/binding.rs: struct StageResult
+memory/binding.rs: struct StatusInput
+memory/binding.rs: struct StatusResult
 memory/binding.rs: use validate::{validate_descriptor, validate_request, validate_response};
 parser.rs: const MAX_KIP_BATCH_COMMANDS
 parser.rs: const MAX_KIP_INPUT_LEN

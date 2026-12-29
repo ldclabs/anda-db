@@ -168,6 +168,8 @@ describe('structured CONTROL operations', () => {
       { control: { action: 'grant_everything' } },
       { control: { ...read, limit: 0 } },
       { control: { ...read, surprise: 1 } },
+      { control: { action: 'erasure_plan', plan: 'all' } },
+      { control: { action: 'erasure_plan', plan: {}, surprise: 1 } },
       { control: { ...quarantine('alice', true), target_ref: { type: 'Person' } } },
       { language: 'SQL', command: 'DESCRIBE PRIMER' },
     ]) {

@@ -114,22 +114,144 @@ impl Bundle {
 }
 
 wire_enum! {
-    /// One of the five intents.
+    /// One of the five Agent intents, plus host-side `stage` and `status`.
     pub enum Operation {
         Observe = "observe",
         Recall = "recall",
         Revise = "revise",
         Feedback = "feedback",
         Forget = "forget",
+        Stage = "stage",
+        Status = "status",
     }
 }
 
 impl Operation {
-    /// Whether the intent mutates memory, and so needs an idempotency key and
-    /// answers with a receipt (§3, §5).
+    /// Whether the operation mutates state, and so needs an idempotency key
+    /// (§3, §5). `recall` and `status` are read-only.
     pub fn is_mutation(self) -> bool {
-        self != Self::Recall
+        !matches!(self, Self::Recall | Self::Status)
     }
+}
+
+wire_enum! {
+    /// The kind of raw material `stage` captures (§3).
+    #[derive(Default)]
+    pub enum SourceKind {
+        #[default]
+        Message = "message",
+        ToolTrace = "tool_trace",
+        Document = "document",
+        Artifact = "artifact",
+    }
+}
+
+/// Deterministic event ordering for staged source material
+/// (`kip-cognitive-records.schema.json#/$defs/SourceOrder`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceOrder {
+    pub stream_ref: String,
+    pub event_ref: String,
+    pub ordinal: u64,
+    pub predecessor_receipts: Vec<String>,
+}
+
+impl SourceOrder {
+    fn validate(&self) -> Result<(), KipError> {
+        check_ref(&self.stream_ref)?;
+        check_ref(&self.event_ref)?;
+        if self.ordinal > MAX_SAFE_INTEGER {
+            return Err(KipError::invalid_request_envelope(
+                "source_order.ordinal must be a non-negative safe integer",
+            ));
+        }
+        for (index, receipt) in self.predecessor_receipts.iter().enumerate() {
+            check_ref(receipt)?;
+            if self.predecessor_receipts[..index].contains(receipt) {
+                return Err(KipError::invalid_request_envelope(format!(
+                    "source_order.predecessor_receipts names {receipt:?} twice"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `stage`: host-to-Brain immutable source capture (§3).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageInput {
+    pub content: Json,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order: Option<SourceOrder>,
+}
+
+impl StageInput {
+    /// The input rules the schema cannot say with types alone.
+    pub fn validate(&self) -> Result<(), KipError> {
+        match &self.content {
+            Json::String(text) if !text.is_empty() => {}
+            Json::Object(_) | Json::Array(_) => {}
+            _ => {
+                return Err(KipError::invalid_request_envelope(
+                    "stage content must be a non-empty string, object or array",
+                ));
+            }
+        }
+        crate::validate_json(&self.content)?;
+        if let Some(media_type) = &self.media_type
+            && (media_type.is_empty()
+                || media_type.chars().count() > crate::request::limits::SHORT_LABEL)
+        {
+            return Err(KipError::invalid_request_envelope(format!(
+                "stage media_type must be 1..={} characters",
+                crate::request::limits::SHORT_LABEL
+            )));
+        }
+        if let Some(observed_at) = &self.observed_at {
+            crate::timestamp::parse(observed_at, "observed_at")?;
+        }
+        if let Some(source_actor) = &self.source_actor {
+            check_ref(source_actor)?;
+        }
+        if let Some(source_order) = &self.source_order {
+            source_order.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// What `stage` answers: the immutable handle and content digest (§3).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageResult {
+    pub source_ref: String,
+    pub source_digest: String,
+    pub captured_at: String,
+}
+
+/// `status`: read-only inspection of one processing receipt (§5).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusInput {
+    pub receipt_ref: String,
+}
+
+/// What `status` answers: the intake acknowledgement and its current progress.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusResult {
+    pub receipt: Receipt,
+    pub progress: Progress,
 }
 
 /// `observe`: capture or resolve a host-issued source.
@@ -304,6 +426,8 @@ pub enum Intent {
     Revise(ReviseInput),
     Feedback(FeedbackInput),
     Forget(ForgetInput),
+    Stage(StageInput),
+    Status(StatusInput),
 }
 
 /// One intent, one request (§1, §3).
@@ -348,9 +472,10 @@ impl Request {
                 )));
             }
             (Some(_), false) => {
-                return Err(KipError::invalid_request_envelope(
-                    "recall is read-only and takes no idempotency_key",
-                ));
+                return Err(KipError::invalid_request_envelope(format!(
+                    "{} is read-only and takes no idempotency_key",
+                    self.operation.as_str()
+                )));
             }
             (Some(key), true) => check_ref(key)?,
             (None, false) => {}
@@ -415,6 +540,16 @@ impl Request {
                 let input: ForgetInput = Deserialize::deserialize(input).map_err(parse)?;
                 check_ref(&input.target_ref)?;
                 Intent::Forget(input)
+            }
+            Operation::Stage => {
+                let input: StageInput = Deserialize::deserialize(input).map_err(parse)?;
+                input.validate()?;
+                Intent::Stage(input)
+            }
+            Operation::Status => {
+                let input: StatusInput = Deserialize::deserialize(input).map_err(parse)?;
+                check_ref(&input.receipt_ref)?;
+                Intent::Status(input)
             }
         };
         Ok(intent)
@@ -916,6 +1051,10 @@ pub struct MemorySessionSnapshot {
     /// The cursor of the last attention the host consumed (§4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_cursor: Option<String>,
+    /// Unanswered inline-staging capture times keyed by intent digest, kept
+    /// across restarts so retries stage with the same `observed_at` (§3).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub open_captures: std::collections::BTreeMap<String, String>,
 }
 
 /// Host-side receipt bookkeeping (§5.1), the Rust counterpart of
@@ -943,6 +1082,10 @@ impl MemorySession {
                 .attention_cursor
                 .as_ref()
                 .is_some_and(|c| check_ref(c).is_err())
+            || snapshot.open_captures.len() > MAX_AFTER
+            || snapshot.open_captures.iter().any(|(key, ts)| {
+                check_ref(key).is_err() || crate::timestamp::parse(ts, "open_captures").is_err()
+            })
         {
             return Err(KipError::constraint_violation(
                 "invalid memory session snapshot",
@@ -960,8 +1103,38 @@ impl MemorySession {
                 scope,
                 outstanding,
                 attention_cursor: snapshot.attention_cursor,
+                open_captures: snapshot.open_captures,
             },
         })
+    }
+
+    /// Retains or reuses the capture timestamp for an unanswered inline-content
+    /// mutation (bounded to [`MAX_AFTER`] open entries).
+    pub fn retain_open_capture(
+        &mut self,
+        capture_key: &str,
+        captured_at: &str,
+    ) -> Result<String, KipError> {
+        check_ref(capture_key)?;
+        crate::timestamp::parse(captured_at, "captured_at")?;
+        if let Some(existing) = self.state.open_captures.get(capture_key) {
+            return Ok(existing.clone());
+        }
+        if self.state.open_captures.len() >= MAX_AFTER
+            && let Some(first) = self.state.open_captures.keys().next().cloned()
+        {
+            self.state.open_captures.remove(&first);
+        }
+        self.state
+            .open_captures
+            .insert(capture_key.to_string(), captured_at.to_string());
+        Ok(captured_at.to_string())
+    }
+
+    /// Clears a retained inline-content capture timestamp once the mutation
+    /// outcome is answered.
+    pub fn clear_open_capture(&mut self, capture_key: &str) {
+        self.state.open_captures.remove(capture_key);
     }
 
     /// Keeps a receipt acknowledged by this session's Space as a barrier.
@@ -980,6 +1153,118 @@ impl MemorySession {
         }
         self.state.outstanding.push(receipt_ref.to_string());
         Ok(())
+    }
+
+    fn mutation<T: Serialize>(
+        &self,
+        operation: Operation,
+        input: T,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Request, KipError> {
+        let idempotency_key = idempotency_key.into();
+        check_ref(&idempotency_key)?;
+        Ok(Request {
+            kip_memory: KIP_MEMORY_VERSION.into(),
+            request_id: None,
+            operation,
+            space: Some(SpaceSelector {
+                id: Some(self.state.space_id.clone()),
+                uri: None,
+            }),
+            scope: Some(self.state.scope.clone()),
+            budget: None,
+            idempotency_key: Some(idempotency_key),
+            requires: Vec::new(),
+            input: serde_json::to_value(input)
+                .map_err(|e| KipError::internal_error(e.to_string()))?,
+        })
+    }
+
+    /// Builds a scoped `stage` request to capture immutable source material.
+    pub fn stage(
+        &self,
+        mut input: StageInput,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Request, KipError> {
+        if let Some(order) = &mut input.source_order {
+            let mut unique = Vec::with_capacity(order.predecessor_receipts.len());
+            for receipt in std::mem::take(&mut order.predecessor_receipts) {
+                if !unique.contains(&receipt) {
+                    unique.push(receipt);
+                }
+            }
+            order.predecessor_receipts = unique;
+        }
+        input.validate()?;
+        self.mutation(Operation::Stage, input, idempotency_key)
+    }
+
+    /// Builds a read-only `status` request to inspect one processing receipt.
+    pub fn status(&self, input: StatusInput) -> Result<Request, KipError> {
+        check_ref(&input.receipt_ref)?;
+        Ok(Request {
+            kip_memory: KIP_MEMORY_VERSION.into(),
+            request_id: None,
+            operation: Operation::Status,
+            space: Some(SpaceSelector {
+                id: Some(self.state.space_id.clone()),
+                uri: None,
+            }),
+            scope: Some(self.state.scope.clone()),
+            budget: None,
+            idempotency_key: None,
+            requires: Vec::new(),
+            input: serde_json::to_value(input)
+                .map_err(|e| KipError::internal_error(e.to_string()))?,
+        })
+    }
+
+    /// Builds a scoped `observe` mutation request.
+    pub fn observe(
+        &self,
+        input: ObserveInput,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Request, KipError> {
+        check_ref(&input.source_ref)?;
+        self.mutation(Operation::Observe, input, idempotency_key)
+    }
+
+    /// Builds a scoped `revise` mutation request.
+    pub fn revise(
+        &self,
+        input: ReviseInput,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Request, KipError> {
+        check_ref(&input.source_ref)?;
+        if let Some(target_ref) = &input.target_ref {
+            check_ref(target_ref)?;
+        }
+        self.mutation(Operation::Revise, input, idempotency_key)
+    }
+
+    /// Builds a scoped `feedback` mutation request.
+    pub fn feedback(
+        &self,
+        input: FeedbackInput,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Request, KipError> {
+        for reference in std::iter::once(&input.source_ref)
+            .chain(&input.decision_ref)
+            .chain(&input.attempt_ref)
+        {
+            check_ref(reference)?;
+        }
+        self.mutation(Operation::Feedback, input, idempotency_key)
+    }
+
+    /// Builds a scoped `forget` mutation request.
+    pub fn forget(
+        &self,
+        input: ForgetInput,
+        idempotency_key: impl Into<String>,
+    ) -> Result<Request, KipError> {
+        check_ref(&input.target_ref)?;
+        self.mutation(Operation::Forget, input, idempotency_key)
     }
 
     /// Builds a scoped recall. Every outstanding receipt joins `after`;
@@ -1186,6 +1471,58 @@ mod tests {
         }));
         assert!(bad_time.intent().is_err());
         assert_eq!(keyed.required_bundles(), vec![Bundle::MemoryBasic]);
+
+        // `stage` is a mutation (requires `idempotency_key`); `status` is read-only.
+        let stage = request(json!({
+            "kip_memory": "2.0", "operation": "stage", "idempotency_key": "stage:1",
+            "input": {
+                "kind": "message",
+                "content": "Alice prefers Vim.",
+                "observed_at": "2026-09-01T00:00:00.000Z",
+                "source_order": {
+                    "stream_ref": "conv-1",
+                    "event_ref": "msg-1",
+                    "ordinal": 0,
+                    "predecessor_receipts": ["r-0"]
+                }
+            }
+        }));
+        assert!(matches!(stage.intent().unwrap(), Intent::Stage(_)));
+        assert!(
+            request(json!({
+                "kip_memory": "2.0", "operation": "stage",
+                "input": {"content": "Alice prefers Vim."}
+            }))
+            .intent()
+            .is_err()
+        );
+        assert!(
+            request(json!({
+                "kip_memory": "2.0", "operation": "stage", "idempotency_key": "stage:empty",
+                "input": {"content": ""}
+            }))
+            .intent()
+            .is_err()
+        );
+
+        let status = request(json!({
+            "kip_memory": "2.0", "operation": "status",
+            "input": {"receipt_ref": "r-77"}
+        }));
+        assert_eq!(
+            status.intent().unwrap(),
+            Intent::Status(StatusInput {
+                receipt_ref: "r-77".into()
+            })
+        );
+        assert!(
+            request(json!({
+                "kip_memory": "2.0", "operation": "status", "idempotency_key": "k",
+                "input": {"receipt_ref": "r-77"}
+            }))
+            .intent()
+            .is_err()
+        );
     }
 
     /// An Adapter that reads a request by [`Request::intent`] alone refuses
@@ -1401,9 +1738,44 @@ mod tests {
             .unwrap();
         assert!(answer.input.get("attention_cursor").is_none());
 
-        // A restart restores the same barriers and cursor.
-        let restored = MemorySession::new(session.snapshot()).unwrap();
+        // Open inline-staging captures survive a restart alongside barriers and cursor,
+        // and omit `open_captures` on the wire once cleared.
+        assert_eq!(
+            session
+                .retain_open_capture("observe:sha256:abc", "2026-09-01T00:00:00.000Z")
+                .unwrap(),
+            "2026-09-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            session
+                .retain_open_capture("observe:sha256:abc", "2026-09-02T00:00:00.000Z")
+                .unwrap(),
+            "2026-09-01T00:00:00.000Z"
+        );
+        let serialized = serde_json::to_value(session.snapshot()).unwrap();
+        assert_eq!(
+            serialized["open_captures"]["observe:sha256:abc"],
+            "2026-09-01T00:00:00.000Z"
+        );
+        let restored: MemorySessionSnapshot = serde_json::from_value(serialized).unwrap();
+        let mut restored = MemorySession::new(restored).unwrap();
         assert_eq!(restored, session);
+        restored.clear_open_capture("observe:sha256:abc");
+        session.clear_open_capture("observe:sha256:abc");
+        assert!(
+            serde_json::to_value(session.snapshot())
+                .unwrap()
+                .get("open_captures")
+                .is_none()
+        );
+        assert!(
+            MemorySession::new(MemorySessionSnapshot {
+                space_id: "space".into(),
+                open_captures: [("k".into(), "not-a-timestamp".into())].into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
 
         for n in 0..(MAX_AFTER - 1) {
             session.record_receipt("space", &format!("r-{n}")).unwrap();
@@ -1432,6 +1804,83 @@ mod tests {
             })
             .unwrap();
         validate_request(&serde_json::to_value(&recall).unwrap()).unwrap();
+        let staged = session
+            .stage(
+                StageInput {
+                    content: json!("Alice prefers Vim."),
+                    kind: Some(SourceKind::Message),
+                    media_type: Some("text/plain".into()),
+                    observed_at: Some("2026-09-01T00:00:00.000Z".into()),
+                    source_actor: Some("C-1".into()),
+                    source_order: Some(SourceOrder {
+                        stream_ref: "conv-1".into(),
+                        event_ref: "msg-1".into(),
+                        ordinal: 1,
+                        predecessor_receipts: vec!["r-0".into(), "r-0".into()],
+                    }),
+                },
+                "stage:msg-1",
+            )
+            .unwrap();
+        validate_request(&serde_json::to_value(&staged).unwrap()).unwrap();
+        let status_req = session
+            .status(StatusInput {
+                receipt_ref: "r-1".into(),
+            })
+            .unwrap();
+        validate_request(&serde_json::to_value(&status_req).unwrap()).unwrap();
+
+        let stage_resp = Response {
+            kip_memory: "2.0".into(),
+            request_id: None,
+            operation: Operation::Stage,
+            status: Status::Succeeded,
+            receipt: None,
+            progress: None,
+            result: Some(
+                serde_json::to_value(StageResult {
+                    source_ref: "src-1".into(),
+                    source_digest: format!("sha256:{}", "a".repeat(64)),
+                    captured_at: "2026-09-01T00:00:00.000Z".into(),
+                })
+                .unwrap(),
+            ),
+            error: None,
+            warnings: vec![],
+        };
+        validate_response(&serde_json::to_value(&stage_resp).unwrap()).unwrap();
+
+        let status_resp = Response {
+            kip_memory: "2.0".into(),
+            request_id: None,
+            operation: Operation::Status,
+            status: Status::Succeeded,
+            receipt: None,
+            progress: None,
+            result: Some(
+                serde_json::to_value(StatusResult {
+                    receipt: Receipt {
+                        receipt_ref: "r-1".into(),
+                        operation: Operation::Observe,
+                        space_id: "space".into(),
+                        accepted_seq: 2,
+                    },
+                    progress: Progress {
+                        receipt_ref: "r-1".into(),
+                        phase: Phase::Recorded,
+                        disposition: None,
+                        resolved_seq: None,
+                        available_seq: None,
+                        reason: None,
+                        error: None,
+                    },
+                })
+                .unwrap(),
+            ),
+            error: None,
+            warnings: vec![],
+        };
+        validate_response(&serde_json::to_value(&status_resp).unwrap()).unwrap();
         assert!(
             validate_request(
                 &json!({"kip_memory": "2.0", "operation": "observe", "input": {"source_ref": "s"}})

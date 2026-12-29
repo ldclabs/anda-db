@@ -223,7 +223,7 @@ export function capabilities(host: HostCapabilities = {}): Json {
     // §21.9, §27: what the old DESCRIBE PROJECTION CAPABILITY reported, now a
     // member here (§68).
     projection: {
-      policies: [BASELINE_ID, 'kip:policy:forecast', 'kip:memory-default'],
+      policies: [BASELINE_ID, 'kip:policy:forecast', 'kip:policy:structural', 'kip:memory-default'],
       statuses: [...BELIEF_STATUSES],
       leading: ['support', 'opposition', 'none'],
       score_semantics: 'normalized_support_not_probability',
@@ -401,11 +401,13 @@ export function capabilities(host: HostCapabilities = {}): Json {
           'material',
           'modes',
           'include_hypothetical',
+          'include_imported',
           'include_predicted',
+          'include_historical',
           'explanation',
           'purpose',
           'risk',
-          'include_historical',
+          'context_refs',
         ],
         settings_note:
           '`purpose` and `risk` are the caller’s own non-authoritative context ' +
@@ -606,7 +608,7 @@ export function capabilities(host: HostCapabilities = {}): Json {
         'VERIFY CAPSULE',
       ],
       projection: {
-        policies: [BASELINE_ID, 'kip:policy:forecast'],
+        policies: [BASELINE_ID, 'kip:policy:forecast', 'kip:policy:structural', 'kip:memory-default'],
         statuses: [...BELIEF_STATUSES],
         score_semantics: 'normalized_support_not_probability',
       },

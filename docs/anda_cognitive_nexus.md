@@ -31,7 +31,7 @@ no ORDER BY or aggregate; any other LIMIT does not bypass the budget. Historical
 lookups, charge the visited versions/candidates, and reuse reconstruction per
 kind within one query. See the [paired benchmarks](benchmarks/anda_nexus_2026-09-23/README.md).
 
-Tracks KIP at `2c6f42d`, with the draft memory package
+Tracks KIP at `1120547`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [KIP reference](anda_kip.md) and the
 [Anda Brain host-contract guide](anda-brain-nexus-contracts.zh.md).

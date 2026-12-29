@@ -455,11 +455,39 @@ async fn run_case(
         "{}: check_requires needs a true request requirement",
         case.name
     );
-    let missing = required.any(|(name, _)| {
+    let missing_requires = required.any(|(name, _)| {
         capabilities
             .get(name)
             .is_none_or(|state| state.as_bool() == Some(false))
     });
+    let served_actions = capabilities
+        .get("control_operations")
+        .and_then(Json::as_object)
+        .and_then(|c| c.get("actions"))
+        .and_then(Json::as_array);
+    let control_unserved = |control: Option<&Json>| {
+        let Some(action) = control
+            .and_then(Json::as_object)
+            .and_then(|c| c.get("action"))
+            .and_then(Json::as_str)
+            .filter(|a| !a.is_empty())
+        else {
+            return false;
+        };
+        if capabilities
+            .get("control_operations")
+            .is_some_and(|state| state.as_bool() == Some(false))
+        {
+            return true;
+        }
+        served_actions.is_some_and(|actions| !actions.iter().any(|a| a.as_str() == Some(action)))
+    };
+    let missing_control = control_unserved(case.control.as_ref())
+        || case
+            .operations
+            .as_deref()
+            .is_some_and(|ops| ops.iter().any(|op| control_unserved(op.control.as_ref())));
+    let missing = missing_requires || missing_control;
     let expected_error = if case.expect.check_requires && missing {
         Some("UnsupportedCapability")
     } else {
@@ -677,11 +705,14 @@ async fn kip_2_conformance() {
         }
 
         let mut capabilities = Map::new();
-        if fixture
-            .cases
-            .iter()
-            .any(|case| case.envelope.contains_key("requires"))
-        {
+        if fixture.cases.iter().any(|case| {
+            case.envelope.contains_key("requires")
+                || case.control.is_some()
+                || case
+                    .operations
+                    .as_deref()
+                    .is_some_and(|ops| ops.iter().any(|op| op.control.is_some()))
+        }) {
             let describe = operation("DESCRIBE CAPABILITIES", &Map::new());
             let about = execute(&nexus, vec![describe], &Map::new())
                 .await

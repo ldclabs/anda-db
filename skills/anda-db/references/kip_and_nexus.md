@@ -2,7 +2,7 @@
 
 Use this reference for KIP/Brain work, not ordinary document CRUD. KIP protocol
 versions and Cargo package versions are different: the Rust SDK and Nexus
-implement KIP 2.0 (KIP `2c6f42d`) with the vendored
+implement KIP 2.0 (KIP `1120547`) with the vendored
 `cognitive-memory@2.0.0` draft package. Check the checked-out specifications and runtime capabilities
 rather than inferring support from a package version.
 

@@ -4,7 +4,7 @@
 
 The Cognitive Consistency contracts were folded into the documents that own their subjects, so that Core semantics live in the Specification and optional machinery lives beside the Brain. Every requirement survives. The headings below keep the former section anchors so existing links resolve.
 
-Two contracts changed while moving: `DerivationState` and `TrialState` were removed in favor of computed dependency validity and the Skill's `current_trial` pointer, GradingState became a computed view, and the four lineage fields became computed views of Activity provenance. See the [revision record](https://github.com/ldclabs/KIP/blob/main/KIP-2.0-Memory-Brain-Resolution.md).
+Two contracts changed while moving: `DerivationState` and `TrialState` were removed in favor of computed dependency validity and the Skill's `current_trial` pointer, GradingState became a computed view, and the four lineage fields became computed views of Activity provenance. See the [revision record](https://github.com/ldclabs/KIP/blob/main/archive/resolutions/KIP-2.0-Memory-Brain-Resolution.md).
 
 ## 1. Conflict-complete belief
 

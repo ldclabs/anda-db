@@ -3909,6 +3909,62 @@
      ]
     }
    }
+  },
+  {
+   "command": "DEFINE PREDICATE \"favors\" { description: \"Kind-partitioned preference.\", subject: { kinds: [\"Concept\"] }, object: { kinds: [\"Concept\"] }, functional_by: \"object_kind\" }",
+   "ast": {
+    "Kml": {
+     "explicit_transaction": false,
+     "clauses": [
+      {
+       "Define": {
+        "kind": "Predicate",
+        "name": {
+         "Name": "favors"
+        },
+        "definition": {
+         "description": {
+          "Value": {
+           "String": "Kind-partitioned preference."
+          }
+         },
+         "subject": {
+          "Value": {
+           "Object": {
+            "kinds": {
+             "Array": [
+              {
+               "String": "Concept"
+              }
+             ]
+            }
+           }
+          }
+         },
+         "object": {
+          "Value": {
+           "Object": {
+            "kinds": {
+             "Array": [
+              {
+               "String": "Concept"
+              }
+             ]
+            }
+           }
+          }
+         },
+         "functional_by": {
+          "Value": {
+           "String": "object_kind"
+          }
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
   }
  ]
 }

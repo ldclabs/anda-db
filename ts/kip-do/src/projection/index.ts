@@ -358,6 +358,8 @@ interface Resolution {
    * the candidates holding it.
    */
   decidedBy: string | null
+  /** The rival candidates eliminated at `decidedBy` (§21.13). */
+  prevailedOver: number[]
   /** The candidates no rule eliminated. */
   frontier: number[]
   /** Each eliminated candidate, with the rule and what prevailed over it. */
@@ -365,10 +367,14 @@ interface Resolution {
 }
 
 /**
- * `kip:memory-default` precedence (§21.13): each rule in turn eliminates every
- * surviving candidate strictly prevailed over by another survivor, and only the
- * undominated frontier meets the next rule. Once the frontier holds one value it
- * prevails; a frontier of two or more after the last rule stays in conflict.
+ * `kip:memory-default` precedence (§21.13): materially supported candidates
+ * sharing a canonical object value pool their eligible support as one value
+ * group; each rule in turn eliminates every surviving value group strictly
+ * prevailed over by another surviving value group, and only the undominated
+ * value frontier meets the next rule. Once the frontier holds one value it
+ * prevails, recording only the rivals eliminated at that deciding rule in
+ * `prevailed_over`; two or more values surviving the last rule stay in
+ * conflict.
  */
 function precedence(
   set: number[],
@@ -376,33 +382,71 @@ function precedence(
   supportOf: (i: number) => Support[],
 ): Resolution {
   const supports = new Map(set.map((i) => [i, supportOf(i)]))
+  interface ValueGroup {
+    key: string
+    members: number[]
+    supports: Support[]
+  }
+  const groupMap = new Map<string, ValueGroup>()
+  for (const i of set) {
+    const key = valueOf(i)
+    let group = groupMap.get(key)
+    if (group === undefined) {
+      group = { key, members: [], supports: [] }
+      groupMap.set(key, group)
+    }
+    group.members.push(i)
+    group.supports.push(...supports.get(i)!)
+  }
   const strictSuperset = (a: string[], b: string[]): boolean =>
     a.length > b.length && b.every((value) => a.includes(value))
-  const newest = (i: number): string =>
-    supports.get(i)!.map((s) => s.startKey).reduce((a, b) => (a > b ? a : b), '')
-  const rules: [string, (a: number, b: number) => boolean][] = [
+  const newest = (rows: readonly Support[]): string =>
+    rows.map((s) => s.startKey).reduce((a, b) => (a > b ? a : b), '')
+  const rules: [string, (a: readonly Support[], b: readonly Support[]) => boolean][] = [
     ['context_specificity', (a, b) =>
-      supports.get(a)!.some((x) => supports.get(b)!.every((y) => strictSuperset(x.contexts, y.contexts)))],
+      a.some((x) => b.every((y) => strictSuperset(x.contexts, y.contexts)))],
     ['first_person_testimony', (a, b) =>
-      supports.get(a)!.some((x) => x.firstPerson) &&
-      !supports.get(b)!.some((y) => y.bySubject || y.observed)],
+      a.some((x) => x.firstPerson) && !b.some((y) => y.bySubject || y.observed)],
     // Recency compares start keys — when values were claimed to hold, never
     // when they were recorded (§13.2).
     ['recency', (a, b) => newest(a) > newest(b)],
   ]
   const eliminated: Resolution['eliminated'] = new Map()
-  let frontier = set
+  let frontierGroups = [...groupMap.values()]
   for (const [rule, prevails] of rules) {
-    const standing = frontier
-    frontier = []
-    for (const candidate of standing) {
-      const by = standing.filter((rival) => valueOf(rival) !== valueOf(candidate) && prevails(rival, candidate))
-      if (by.length === 0) frontier.push(candidate)
-      else eliminated.set(candidate, { rule, by })
+    const standing = frontierGroups
+    frontierGroups = []
+    const eliminatedHere: number[] = []
+    for (const target of standing) {
+      const dominatorGroups = standing.filter(
+        (other) => other !== target && prevails(other.supports, target.supports),
+      )
+      if (dominatorGroups.length === 0) {
+        frontierGroups.push(target)
+      } else {
+        const by = dominatorGroups.flatMap((other) => {
+          const direct = other.members.filter((m) => prevails(supports.get(m)!, target.supports))
+          return direct.length > 0 ? direct : other.members
+        })
+        for (const member of target.members) eliminated.set(member, { rule, by })
+        eliminatedHere.push(...target.members)
+      }
     }
-    if (new Set(frontier.map(valueOf)).size === 1) return { decidedBy: rule, frontier, eliminated }
+    if (frontierGroups.length === 1) {
+      return {
+        decidedBy: rule,
+        prevailedOver: eliminatedHere,
+        frontier: frontierGroups[0]!.members,
+        eliminated,
+      }
+    }
   }
-  return { decidedBy: null, frontier, eliminated }
+  return {
+    decidedBy: null,
+    prevailedOver: [],
+    frontier: frontierGroups.flatMap((g) => g.members),
+    eliminated,
+  }
 }
 
 /** Projects the belief about one Proposition, together with its slot. */
@@ -621,7 +665,7 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
       }
       const resolution: Resolution = policy.precedence === true
         ? precedence(supported, valueOf, supportRows)
-        : { decidedBy: null, frontier: supported, eliminated: new Map() }
+        : { decidedBy: null, prevailedOver: [], frontier: supported, eliminated: new Map() }
       const idOf = (i: number): string => formatElementId(frame.members[i]!)
       // Leading compares eligible independent roots (§27.2), never the numeric
       // support a structural policy does not have.
@@ -639,7 +683,7 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
           // keeps its own status.
           belief.precedence = {
             rule: resolution.decidedBy,
-            prevailed_over: supported.filter((j) => !resolution.frontier.includes(j)).map(idOf),
+            prevailed_over: resolution.prevailedOver.map(idOf),
           }
         } else {
           // Leading over the final conflict set: a tie between the values is
@@ -1092,17 +1136,24 @@ export interface Slot {
 }
 
 /**
- * §47.3: the object of each accepted candidate — the value itself for a
- * Literal, a reference for a Concept, never the Proposition.
+ * §47.3: the canonical object of each accepted candidate, deduplicated across
+ * merged Propositions — the value itself for a Literal, a reference for a
+ * Concept, never the Proposition.
  */
 export function acceptedValues(cx: Context, beliefs: readonly Belief[]): Json[] {
-  return beliefs.flatMap((belief) => {
-    if (belief.status !== 'accepted' || belief.proposition === null) return []
+  const seen = new Set<string>()
+  const values: Json[] = []
+  for (const belief of beliefs) {
+    if (belief.status !== 'accepted' || belief.proposition === null) continue
     const element = cx.load(belief.proposition)
-    if (element === null || element.kind !== 'Proposition') return []
-    const object = endpointFromJson(element.row.object as Json)
-    return [object.kind === 'literal' ? object.literal.value : endpointToJson(object)]
-  })
+    if (element === null || element.kind !== 'Proposition') continue
+    const object = endpointFromJson(cx.canonicalEndpoint(element.row.object as Json))
+    const key = endpointKey(object)
+    if (seen.has(key)) continue
+    seen.add(key)
+    values.push(object.kind === 'literal' ? object.literal.value : endpointToJson(object))
+  }
+  return values
 }
 
 // --- reads ------------------------------------------------------------------

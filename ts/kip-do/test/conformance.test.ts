@@ -60,7 +60,14 @@ async function runFixture(fixture: Fixture): Promise<Outcome[]> {
   }
 
   let capabilities: JsonMap = {}
-  if (fixture.cases.some(c => c.envelope?.requires !== undefined)) {
+  if (
+    fixture.cases.some(
+      (c) =>
+        c.envelope?.requires !== undefined ||
+        c.control !== undefined ||
+        c.operations?.some((op) => op.control !== undefined) === true,
+    )
+  ) {
     const about = await post(stub, 'DESCRIBE CAPABILITIES', {})
     if ('error' in about || !isJsonMap(about.result) || !isJsonMap(about.result.supported) ||
         !isJsonMap(about.result.supported.registry)) throw new Error('missing capability declaration')
@@ -198,7 +205,19 @@ async function runCase(
   const required = Object.entries(isJsonMap(requires) ? requires : {}).filter(([, value]) => value === true)
   if (testCase.expect.check_requires && required.length === 0)
     throw new Error('check_requires needs a true request requirement')
-  const missing = required.some(([name]) => !Object.hasOwn(capabilities, name) || capabilities[name] === false)
+  const missingRequires = required.some(([name]) => !Object.hasOwn(capabilities, name) || capabilities[name] === false)
+  const servedControl = isJsonMap(capabilities.control_operations) && Array.isArray(capabilities.control_operations.actions)
+    ? capabilities.control_operations.actions
+    : null
+  const controlUnserved = (payload: unknown): boolean => {
+    const action = isJsonMap(payload) && typeof payload.action === 'string' && payload.action.length > 0 ? payload.action : null
+    if (action === null) return false
+    if (capabilities.control_operations === false) return true
+    return servedControl !== null && !servedControl.includes(action)
+  }
+  const missingControl =
+    controlUnserved(control) || (testCase.operations?.some((op) => controlUnserved(op.control)) ?? false)
+  const missing = missingRequires || missingControl
   const expectedError = testCase.expect.check_requires && missing ? 'UnsupportedCapability' : testCase.expect.error
   const alternatives = testCase.expect.alternative_errors ?? []
   if (testCase.expect.alternative_errors !== undefined &&

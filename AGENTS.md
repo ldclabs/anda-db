@@ -8,8 +8,14 @@ TypeScript engine in `ts/kip-do` uses SQLite-backed Cloudflare Durable Objects.
 
 ## Agent Workflow
 
-- Work independently as the current agent. Do not spawn or delegate work to
-  subagents.
+- For routine, self-contained edits, work directly as the current agent without
+  unnecessary delegation. Multi-agent workflows and subagents (`/boost`,
+  `/teamwork`, `/swarm`, `run_workflow`, or explicit user authorization) are
+  encouraged for complex architecture reviews, cross-engine or cross-repository
+  workstreams (`KIP` / `anda-db` / `anda-brain`), independent read-only
+  verification, and iterative evaluation loops. Prevent concurrent overlapping
+  edits to shared files, and serialize code generation (`pnpm run codegen`,
+  `pnpm run build:oracle-wasm`) in a single coordinating agent.
 - Before editing, run `git status --short`, confirm the current branch, and
   inspect existing diffs in the files you intend to change. Preserve the user's
   existing work; do not overwrite or revert unrelated files or changes.
@@ -114,7 +120,7 @@ version or dependency changes.
 ## KIP and Brain boundaries
 
 KIP protocol versions are distinct from Cargo package versions. The repository
-implements KIP 2.0 (KIP `2c6f42d`) with the vendored `cognitive-memory@2.0.0`
+implements KIP 2.0 (KIP `1120547`) with the vendored `cognitive-memory@2.0.0`
 draft package; use the
 [vendored specification](rs/anda_kip/SPECIFICATION.md) and
 [syntax reference](rs/anda_kip/KIPSyntax.md).

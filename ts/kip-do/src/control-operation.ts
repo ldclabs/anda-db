@@ -16,7 +16,7 @@
  * `rs/anda_cognitive_nexus/src/control_operation.rs`.
  */
 import { KipError } from './errors.js'
-import { isJsonMap, type Json, type JsonMap } from './json.js'
+import { canonicalJson, isJsonMap, type Json, type JsonMap } from './json.js'
 import type { RecordingRepair } from './repair.js'
 import { validateValue } from './schema/contracts.js'
 import type { Outcome } from './tx.js'
@@ -49,9 +49,17 @@ export type ControlAnswer =
 
 /** Checks a payload against its schema. */
 export function parseControl(value: unknown): ControlOperation {
-  // An action this engine does not serve is an unsupported capability whatever
-  // its plan looks like, so its shape is not examined past the action.
-  if (isJsonMap(value) && value.action === 'erasure_plan' && isJsonMap(value.plan)) {
+  // An action this engine does not serve is an unsupported capability once its
+  // outer envelope members (`action` and `plan` object) are structurally valid.
+  if (isJsonMap(value) && value.action === 'erasure_plan') {
+    if (Object.keys(value).length !== 2 || !isJsonMap(value.plan)) {
+      throw new KipError('InvalidRequestEnvelope', 'invalid control payload: control.plan is an ErasurePlan object')
+    }
+    try {
+      canonicalJson(value.plan)
+    } catch (error) {
+      throw new KipError('InvalidRequestEnvelope', `invalid control payload: ${String(error)}`)
+    }
     return value as unknown as ControlOperation
   }
   try {
