@@ -43,7 +43,7 @@ import {
   type ReadBindings,
 } from './matching.js'
 import { bindingKey, compareSolutions, type Solution } from './solution.js'
-import { policyFromSettings } from '../projection/index.js'
+import { policyFromSettings, type Policy } from '../projection/index.js'
 import { placeWritten } from '../projection/world.js'
 import { boundValue } from '../kml/value.js'
 
@@ -102,6 +102,125 @@ export interface KqlAnswer {
 /** Runs one KQL query and returns the result array. */
 export function executeKql(query: KqlQuery, cx: KqlContext): Json[] {
   return executeKqlPage(query, cx).rows
+}
+
+/**
+ * Re-evaluates a `DependencyBasis.queries` selector at the enclosing read's
+ * coordinate, policy, world time, and authorization view (Spec §57.7).
+ */
+export function evaluateSelector(
+  parent: Context,
+  query: KqlQuery,
+  parameters: JsonMap | undefined,
+  policy: Policy,
+  at: string,
+): KqlAnswer {
+  if (parent.selectorDepth >= 16) {
+    throw errors.constraintViolation(
+      'query dependency evaluation exceeded recursion depth',
+    )
+  }
+  if (query.cursor !== null || query.as_of !== null) {
+    throw errors.constraintViolation(
+      'query dependency selector must evaluate at the current read basis without CURSOR or AS OF',
+    )
+  }
+  const sub = new Context(
+    parent.store,
+    parent.env,
+    parent.space,
+    parent.authority,
+    parent.auth,
+    parent.asOf,
+    parent.selectorDepth + 1,
+    parent.budget,
+  )
+  const settings = query.epistemic
+    ? epistemicSettings(query.epistemic, {
+        store: parent.store,
+        space: parent.space,
+        env: parent.env,
+        request: parameters,
+        authority: parent.authority,
+        auth: parent.auth,
+        environmentAt: () => parent.env,
+      })
+    : {}
+  const activePolicy = Object.keys(settings).length
+    ? projectionPolicyAt(parent.store, parent.space, parent.snapshotSeq, settings)
+    : structuredClone(policy)
+  const b: ReadBindings = {
+    request: parameters ?? {},
+    operation: {},
+    policy: activePolicy,
+  }
+  const validAt = query.for_time === null ? null : time(query.for_time, b)
+  sub.validAt = validAt ?? at
+  sub.projectionPolicy = b.policy
+  if (Object.keys(settings).length) {
+    b.policy.context_refs = [
+      ...new Set(
+        b.policy.context_refs.map((id) => {
+          const parsed = parseElementId(id)
+          if (parsed.kind !== 'Concept' || sub.load(parsed, false) === null)
+            throw errors.notFoundOrNotVisible('projection context is unavailable')
+          const ref = sub.canonicalEndpoint({ id }) as JsonMap
+          return String(ref.id)
+        }),
+      ),
+    ].sort()
+  }
+  validateQuery(sub, query, b)
+  const solutions =
+    validAt === null
+      ? solveAll(sub, query.where_clauses, [new Map()], b)
+      : restrictToValidTime(
+          sub,
+          solveAll(sub, query.where_clauses, [new Map()], b),
+          validAt,
+        )
+  const expressions = query.find_clause.expressions
+  const grouped =
+    expressions.some((e) => 'Aggregation' in e) ||
+    (query.order_by ?? []).some((item) => item.aggregation !== null)
+  const kqlCx: KqlContext = {
+    store: parent.store,
+    space: parent.space,
+    env: parent.env,
+    request: parameters,
+    authority: parent.authority,
+    auth: parent.auth,
+    environmentAt: () => parent.env,
+  }
+  return grouped
+    ? answer(
+        kqlCx,
+        '',
+        parent.snapshotSeq,
+        validAt,
+        page(
+          aggregate(sub, expressions, solutions, query.order_by),
+          query,
+          b,
+          sub.resultLimit(),
+          null,
+        ),
+        (group) => group,
+      )
+    : answer(
+        kqlCx,
+        '',
+        parent.snapshotSeq,
+        validAt,
+        page(
+          sort(sub, solutions, query.order_by),
+          query,
+          b,
+          sub.resultLimit(),
+          null,
+        ),
+        (solution) => project(sub, expressions, solution),
+      )
 }
 
 /** Runs one KQL query, reporting its coordinates and page cursor. */

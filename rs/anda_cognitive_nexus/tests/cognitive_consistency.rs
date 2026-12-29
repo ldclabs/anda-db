@@ -225,3 +225,186 @@ async fn terminal_audits_cannot_acquire_a_retrospective_read_contract() {
     let response = run(&nexus, r#"UPDATE "X-1" SET FACET "DependencyBasis" {basis_seq: :seq, policy_basis: :basis, groups: [{role:"all_of",pins:[{id:"E-1",version:1}]}]}"#, serde_json::json!({"seq":basis["snapshot_seq"],"basis":basis})).await;
     assert_eq!(response.error.unwrap().code.as_str(), "ImmutableField");
 }
+
+#[tokio::test]
+async fn selection_dependencies_invalidate_on_new_opposition_and_new_blocker() {
+    let nexus = fresh("selection_dependency_queries").await;
+    ok(
+        &nexus,
+        r#"MUTATE {
+            CREATE CONCEPT ?svc { TYPE "Person" NAME "ReleaseLead" }
+            CREATE CONCEPT ?ok_val { TYPE "Option" NAME "healthy" }
+            CREATE CONCEPT ?ops { TYPE "Person" NAME "Ops" }
+            CREATE CONCEPT ?sec { TYPE "Person" NAME "Sec" }
+            ENSURE PROPOSITION ?health (?svc, "prefers", ?ok_val)
+            CREATE EVIDENCE ?ev1 { SET FIELDS {evidence_class: "observation", payload: "health green", observed_at: "2026-09-07T00:00:00.000Z"} }
+            CREATE ASSERTION ?a1 { SET FIELDS {proposition: ?health, asserted_by: ?ops, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev1) {role: "support"}} }
+        }"#,
+        Json::Null,
+    )
+    .await;
+
+    let health_cmd = r#"FIND(?b.status) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }"#;
+    let blocker_cmd = r#"FIND(?c.id) WHERE { ?c CONCEPT {type: "Commitment"} FILTER(?c.attributes.status == "blocked") }"#;
+    let health_rows = ok(&nexus, health_cmd, Json::Null).await;
+    assert_eq!(health_rows, serde_json::json!(["accepted"]));
+    let blocker_rows = ok(&nexus, blocker_cmd, Json::Null).await;
+    assert_eq!(blocker_rows, serde_json::json!([]));
+    let basis = ok(
+        &nexus,
+        r#"FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }"#,
+        Json::Null,
+    )
+    .await[0]["basis"]
+        .clone();
+
+    let health_selector = nexus
+        .system_session()
+        .put_artifact(
+            DEFAULT_SPACE,
+            serde_json::json!({"command": health_cmd}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let blocker_selector = nexus
+        .system_session()
+        .put_artifact(
+            DEFAULT_SPACE,
+            serde_json::json!({"command": blocker_cmd}),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let basis_after = ok(
+        &nexus,
+        r#"FIND(?b) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }"#,
+        Json::Null,
+    )
+    .await[0]["basis"]
+        .clone();
+    let auth_view = basis_after["authorization_view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let queries = serde_json::json!([
+        {
+            "kind": "belief",
+            "selector": health_selector,
+            "result_digest": contracts::digest(&health_rows).unwrap(),
+            "change_token": format!("seq:{}", basis_after["snapshot_seq"]),
+            "expectation": "accepted",
+            "authorization_view": auth_view,
+        },
+        {
+            "kind": "query",
+            "selector": blocker_selector,
+            "result_digest": contracts::digest(&blocker_rows).unwrap(),
+            "change_token": format!("seq:{}", basis_after["snapshot_seq"]),
+            "expectation": "empty",
+            "authorization_view": auth_view,
+        }
+    ]);
+    let mut policy_basis = basis_after.clone();
+    policy_basis["next_invalid_at"] = serde_json::json!("2030-01-01T00:00:00.000Z");
+
+    ok(
+        &nexus,
+        r#"MUTATE {
+            CREATE CONCEPT ?rec { TYPE "Insight" NAME "deploy-ok" SET ATTRIBUTES {summary: "Safe to deploy release-42"} }
+            CREATE ACTIVITY ?derive {
+                SET FIELDS {activity_class: "semantic_consolidation", status: "completed"}
+                SET FACET "DependencyBasis" {
+                    basis_seq: :seq,
+                    groups: [{role: "all_of", pins: [{id: "A-1", version: 1}]}],
+                    queries: :queries,
+                    policy_basis: :basis
+                }
+                SET STRUCTURAL {("inputs", "A-1") ("outputs", ?rec)}
+            }
+        }"#,
+        serde_json::json!({
+            "seq": basis_after["snapshot_seq"],
+            "basis": policy_basis,
+            "queries": queries,
+        }),
+    )
+    .await;
+
+    // Initially current (both query dependencies hold and before next_invalid_at).
+    let initial = ok(
+        &nexus,
+        r#"FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }"#,
+        Json::Null,
+    )
+    .await;
+    assert_eq!(initial, serde_json::json!(["current"]));
+
+    // At or past next_invalid_at -> needs_review.
+    let after_boundary = ok(
+        &nexus,
+        r#"FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} } FOR TIME "2030-01-01T00:00:00.000Z""#,
+        Json::Null,
+    )
+    .await;
+    assert_eq!(after_boundary, serde_json::json!(["needs_review"]));
+
+    // Add a new blocker Commitment without touching A-1.
+    ok(
+        &nexus,
+        r#"CREATE CONCEPT ?blk { TYPE "Commitment" NAME "security-hold" SET ATTRIBUTES {summary: "CVE open", status: "blocked"} }"#,
+        Json::Null,
+    )
+    .await;
+    let after_blocker = ok(
+        &nexus,
+        r#"FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }"#,
+        Json::Null,
+    )
+    .await;
+    assert_eq!(after_blocker, serde_json::json!(["needs_review"]));
+
+    // Clear the blocker so the recommendation becomes current again, then add a new opposing Assertion on P-1.
+    ok(
+        &nexus,
+        r#"UPDATE ?blk SET ATTRIBUTES {status: "fulfilled"} WHERE { ?blk CONCEPT {name: "security-hold"} }"#,
+        Json::Null,
+    )
+    .await;
+    assert_eq!(
+        ok(
+            &nexus,
+            r#"FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }"#,
+            Json::Null,
+        )
+        .await,
+        serde_json::json!(["current"])
+    );
+
+    ok(
+        &nexus,
+        r#"MUTATE {
+            CREATE EVIDENCE ?ev2 { SET FIELDS {evidence_class: "observation", payload: "canary failed", observed_at: "2026-09-07T01:00:00.000Z"} }
+            CREATE ASSERTION ?opp { SET FIELDS {proposition: "P-1", asserted_by: "C-4", stance: "reject", mode: "stated", confidence: 0.95, asserted_at: "2026-09-07T01:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev2) {role: "support"}} }
+        }"#,
+        Json::Null,
+    )
+    .await;
+    let after_opposition = ok(
+        &nexus,
+        r#"FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }"#,
+        Json::Null,
+    )
+    .await;
+    assert_eq!(after_opposition, serde_json::json!(["needs_review"]));
+
+    // Pinned positive Assertion A-1 itself stayed unchanged at version 1.
+    let a1_version = ok(
+        &nexus,
+        r#"FIND(?a._system.version, ?a.lifecycle.status) WHERE { ?a ASSERTION {id: "A-1"} }"#,
+        Json::Null,
+    )
+    .await;
+    assert_eq!(a1_version, serde_json::json!([[1, "active"]]));
+    let _ = basis;
+}

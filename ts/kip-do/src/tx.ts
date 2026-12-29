@@ -937,22 +937,32 @@ export class Transaction {
       throw errors.constraintViolation(
         'revalidation must complete and name its exact outputs',
       )
-    const premises = (basis: JsonMap): string =>
-      canonicalJson(
-        (basis.groups as JsonMap[])
-          .map((g) => ({
-            role: g.role,
-            pins: (g.pins as JsonMap[])
-              .map((p) => ({
-                id: p.id,
-                planes: isJsonMap(p.planes)
-                  ? Object.keys(p.planes).sort()
-                  : null,
-              }))
-              .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))),
+    const premises = (basis: JsonMap): string => {
+      const groups = (basis.groups as JsonMap[])
+        .map((g) => ({
+          role: g.role,
+          pins: (g.pins as JsonMap[])
+            .map((p) => ({
+              id: p.id,
+              planes: isJsonMap(p.planes)
+                ? Object.keys(p.planes).sort()
+                : null,
+            }))
+            .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))),
+        }))
+        .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)))
+      if (Array.isArray(basis.queries) && basis.queries.length > 0) {
+        const queries = (basis.queries as JsonMap[])
+          .map((q) => ({
+            kind: q.kind,
+            selector: q.selector,
+            expectation: q.expectation,
           }))
-          .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b))),
-      )
+          .sort((a, b) => canonicalJson(a).localeCompare(canonicalJson(b)))
+        return canonicalJson({ groups, queries })
+      }
+      return canonicalJson(groups)
+    }
     for (const output of row.outputs) {
       const id = tryParseElementId(referenceText(output))
       const target = id && this.store.load(id)

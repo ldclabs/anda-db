@@ -2,7 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test'
 import { describe, it, expect } from 'vitest'
 import { CognitiveNexus } from '../src/nexus.js'
 import { COGNITIVE_MEMORY, type SchemaPackage } from '../src/schema/index.js'
-import { validatePackageContracts, validateValue } from '../src/schema/contracts.js'
+import { digest, validatePackageContracts, validateValue } from '../src/schema/contracts.js'
 import { parseCanonicalJson, canonicalJson, type JsonMap } from '../src/json.js'
 import { parseElementId } from '../src/id.js'
 import { OPTIONS } from './support/options.js'
@@ -96,5 +96,69 @@ describe('Cognitive Consistency d6e3a45', () => {
   it('uses strict JSON before source digits and duplicate keys are lost', () => {
     for (const raw of ['9007199254740992', '9007199254740993.0', '1e-400', '{"a":1,"\\u0061":2}', '"\\ud800"', '\ufeffnull']) expect(() => parseCanonicalJson(raw)).toThrow()
     expect(canonicalJson(parseCanonicalJson('[-0,1.0,0.000001,1e-7]'))).toBe('[0,1,0.000001,1e-7]')
+  })
+  it('invalidates selection query dependencies on new opposition, new blocker, and next_invalid_at', async () => {
+    await runInDurableObject(env.KIP_DB.getByName('selection-dependency-queries'), (_instance, state) => {
+      const nexus = CognitiveNexus.connect(state.storage)
+      nexus.activatePackages([COGNITIVE_MEMORY, OPTIONS])
+      nexus.execute(`MUTATE {
+        CREATE CONCEPT ?lead { TYPE "Person" NAME "ReleaseLead" }
+        CREATE CONCEPT ?ok_val { TYPE "Option" NAME "healthy" }
+        CREATE CONCEPT ?ops { TYPE "Person" NAME "Ops" }
+        CREATE CONCEPT ?sec { TYPE "Person" NAME "Sec" }
+        ENSURE PROPOSITION ?health (?lead, "prefers", ?ok_val)
+        CREATE EVIDENCE ?ev1 { SET FIELDS {evidence_class: "observation", payload: "health green", observed_at: "2026-09-07T00:00:00.000Z"} }
+        CREATE ASSERTION ?a1 { SET FIELDS {proposition: ?health, asserted_by: ?ops, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev1) {role: "support"}} }
+      }`)
+      const healthCmd = 'FIND(?b.status) WHERE { ?p PROPOSITION (id: "P-1") ?b BELIEF (?p) }'
+      const blockerCmd = 'FIND(?c.id) WHERE { ?c CONCEPT {type: "Commitment"} FILTER(?c.attributes.status == "blocked") }'
+      const healthRows = nexus.query(healthCmd)
+      const blockerRows = nexus.query(blockerCmd)
+      expect(healthRows).toEqual(['accepted'])
+      expect(blockerRows).toEqual([])
+      const session = nexus.systemSession()
+      const healthSelector = session.putArtifact({ command: healthCmd }, [])
+      const blockerSelector = session.putArtifact({ command: blockerCmd }, [])
+      const basis = (nexus.query(BELIEF) as JsonMap[])[0]!.basis as JsonMap
+      const policyBasis = { ...basis, next_invalid_at: '2030-01-01T00:00:00.000Z' }
+      const queries: JsonMap[] = [
+        {
+          kind: 'belief',
+          selector: { ...healthSelector },
+          result_digest: digest(healthRows),
+          change_token: `seq:${basis.snapshot_seq}`,
+          expectation: 'accepted',
+          authorization_view: basis.authorization_view!,
+        },
+        {
+          kind: 'query',
+          selector: { ...blockerSelector },
+          result_digest: digest(blockerRows),
+          change_token: `seq:${basis.snapshot_seq}`,
+          expectation: 'empty',
+          authorization_view: basis.authorization_view!,
+        },
+      ]
+      nexus.execute(`MUTATE {
+        CREATE CONCEPT ?rec { TYPE "Insight" NAME "deploy-ok" SET ATTRIBUTES {summary: "Safe to deploy"} }
+        CREATE ACTIVITY ?derive {
+          SET FIELDS {activity_class: "semantic_consolidation", status: "completed"}
+          SET FACET "DependencyBasis" {basis_seq: :seq, groups: [{role: "all_of", pins: [{id: "A-1", version: 1}]}], queries: :queries, policy_basis: :basis}
+          SET STRUCTURAL {("inputs", "A-1") ("outputs", ?rec)}
+        }
+      }`, { seq: basis.snapshot_seq!, basis: policyBasis, queries })
+      expect(nexus.query('FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }')).toEqual(['current'])
+      expect(nexus.query('FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} } FOR TIME "2030-01-01T00:00:00.000Z"')).toEqual(['needs_review'])
+      nexus.execute('CREATE CONCEPT ?blk { TYPE "Commitment" NAME "security-hold" SET ATTRIBUTES {summary: "CVE open", status: "blocked"} }')
+      expect(nexus.query('FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }')).toEqual(['needs_review'])
+      nexus.execute('UPDATE ?blk SET ATTRIBUTES {status: "fulfilled"} WHERE { ?blk CONCEPT {name: "security-hold"} }')
+      expect(nexus.query('FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }')).toEqual(['current'])
+      nexus.execute(`MUTATE {
+        CREATE EVIDENCE ?ev2 { SET FIELDS {evidence_class: "observation", payload: "canary failed", observed_at: "2026-09-07T01:00:00.000Z"} }
+        CREATE ASSERTION ?opp { SET FIELDS {proposition: "P-1", asserted_by: "C-4", stance: "reject", mode: "stated", confidence: 0.95, asserted_at: "2026-09-07T01:00:00.000Z"} SET STRUCTURAL {("evidence", ?ev2) {role: "support"}} }
+      }`)
+      expect(nexus.query('FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "deploy-ok"} }')).toEqual(['needs_review'])
+      expect(nexus.query('FIND(?a._system.version, ?a.lifecycle.status) WHERE { ?a ASSERTION {id: "A-1"} }')).toEqual([[1, 'active']])
+    })
   })
 })

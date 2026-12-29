@@ -26,6 +26,20 @@ fn premises(contract: &Json) -> Json {
         })
         .collect();
     groups.sort_by_key(anda_kip::canonical_json);
+    if let Some(raw_queries) = contract["queries"].as_array().filter(|q| !q.is_empty()) {
+        let mut queries: Vec<Json> = raw_queries
+            .iter()
+            .map(|q| {
+                serde_json::json!({
+                    "kind": q["kind"],
+                    "selector": q["selector"],
+                    "expectation": q["expectation"],
+                })
+            })
+            .collect();
+        queries.sort_by_key(anda_kip::canonical_json);
+        return serde_json::json!({"groups": groups, "queries": queries});
+    }
     Json::Array(groups)
 }
 

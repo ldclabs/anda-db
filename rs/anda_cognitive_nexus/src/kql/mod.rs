@@ -157,6 +157,7 @@ pub struct Context<'a> {
     pub(crate) belief_cache: FxHashMap<(String, ElementId), crate::projection::Belief>,
     pub(crate) frame_cache:
         BTreeMap<(String, crate::projection::Frame), Arc<Vec<crate::projection::Belief>>>,
+    selector_depth: u8,
 }
 
 /// The leading elements the next pattern reads instead of every candidate.
@@ -249,6 +250,7 @@ impl<'a> Context<'a> {
                 existential: false,
                 belief_cache: FxHashMap::default(),
                 frame_cache: BTreeMap::new(),
+                selector_depth: 0,
             })
         })
     }
@@ -1409,6 +1411,119 @@ impl<'a> Context<'a> {
                 rows.push(vec![binding::Binding::Element(id)]);
             }
             Ok(Solutions::table(vec![pattern.variable.clone()], rows))
+        })
+    }
+
+    /// Re-evaluates a `DependencyBasis.queries` selector at this read's exact
+    /// coordinate, policy, world time and authorization view (Spec §57.7).
+    pub(crate) fn evaluate_selector<'s>(
+        &'s mut self,
+        query: &'s KqlQuery,
+        parameters: Option<&'s Map<String, Json>>,
+        policy: &'s crate::projection::Policy,
+        at: &'s str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Projected, KipError>> + Send + 's>> {
+        Box::pin(async move {
+            const MAX_SELECTOR_DEPTH: u8 = 16;
+            if self.selector_depth >= MAX_SELECTOR_DEPTH {
+                return Err(KipError::constraint_violation(
+                    "query dependency evaluation exceeded recursion depth",
+                ));
+            }
+            if query.cursor.is_some() || query.as_of.is_some() {
+                return Err(KipError::constraint_violation(
+                    "query dependency selector must evaluate at the current read basis without CURSOR or AS OF",
+                ));
+            }
+            let mut sub = Context {
+                store: self.store,
+                space: self.space.clone(),
+                env: self.env.clone(),
+                request: parameters,
+                operation: None,
+                loaded: FxHashMap::default(),
+                views: FxHashMap::default(),
+                visibility: FxHashMap::default(),
+                attached: FxHashSet::default(),
+                audit_readable: FxHashMap::default(),
+                identity_reviews: self.identity_reviews.clone(),
+                merge_classes: FxHashMap::default(),
+                policy: policy.clone(),
+                policy_loaded: true,
+                at: at.to_string(),
+                evaluated_at: self.evaluated_at.clone(),
+                projected: false,
+                as_of: self.as_of,
+                pinned_seq: self.pinned_seq,
+                traversal: String::new(),
+                authority: self.authority,
+                auth: self.auth,
+                read_origin: self.read_origin,
+                governed_limit: self.governed_limit,
+                budget: self.budget,
+                solution_budget: self.solution_budget,
+                historical_ids: FxHashMap::default(),
+                dependency_cache: FxHashMap::default(),
+                ambient: Solutions::unit(),
+                next_internal_variable: 0,
+                authorization_view: Default::default(),
+                batch: None,
+                next_batch: None,
+                page_base: None,
+                element_hints: Vec::new(),
+                existential: false,
+                belief_cache: FxHashMap::default(),
+                frame_cache: BTreeMap::new(),
+                selector_depth: self.selector_depth + 1,
+            };
+            if let Some(block) = &query.epistemic {
+                let settings = crate::projection::settings_of(block, |name| sub.param_ref(name))?;
+                if !settings.is_empty() {
+                    let mut overridden = self
+                        .store
+                        .projection_policy_at(&self.space, self.pinned_seq, &settings)
+                        .await?;
+                    sub.resolve_projection_context(&mut overridden).await?;
+                    sub.policy = overridden;
+                }
+            }
+            let valid_at = match &query.for_time {
+                Some(for_time) => {
+                    let value = match for_time {
+                        Scalar::Literal(literal) => Json::from(literal.clone()),
+                        Scalar::Param(name) => sub.param_ref(name)?,
+                    };
+                    let Json::String(ts) = value else {
+                        return Err(KipError::type_mismatch(
+                            "FOR TIME takes an RFC 3339 timestamp",
+                        ));
+                    };
+                    sub.at = crate::time::normalize(&ts, "FOR TIME")?;
+                    Some(sub.at.clone())
+                }
+                None => None,
+            };
+            let visible =
+                validation::validate_block(&mut sub, &query.where_clauses, &Default::default())?;
+            validation::validate_projection(&sub, query, &visible)?;
+            let limit = query
+                .limit
+                .as_ref()
+                .map(|value| scalar_usize(&sub, value, "LIMIT"))
+                .transpose()?;
+            let solutions = sub.solve_at(query, valid_at.as_deref()).await?;
+            sub.warm(&solutions).await?;
+            let projected = sub.project(
+                solutions,
+                &query.find_clause,
+                query.order_by.as_ref(),
+                limit,
+                0,
+                sub.pinned_seq,
+            )?;
+            self.budget = sub.budget;
+            self.solution_budget = sub.solution_budget;
+            Ok(projected)
         })
     }
 }

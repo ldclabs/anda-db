@@ -104,6 +104,7 @@ export class Context {
    * one operation, and nothing commits while it runs.
    */
   readonly snapshotSeq: number
+  readonly selectorDepth: number
 
   private readonly elements = new Map<string, Element | null>()
   private readonly views = new Map<string, JsonMap>()
@@ -121,6 +122,8 @@ export class Context {
     authority: EffectiveAuthority,
     auth: AuthContext,
     asOf: number | null = null,
+    selectorDepth = 0,
+    sharedBudget?: Budget,
   ) {
     this.store = store
     this.env = env
@@ -129,6 +132,8 @@ export class Context {
     this.auth = auth
     this.asOf = asOf
     this.snapshotSeq = asOf ?? store.currentSeq(space)
+    this.selectorDepth = selectorDepth
+    if (sharedBudget) this.budget = sharedBudget
     try {
       this.projectionPolicy = projectionPolicyAt(store, space, this.snapshotSeq, {})
     } catch {

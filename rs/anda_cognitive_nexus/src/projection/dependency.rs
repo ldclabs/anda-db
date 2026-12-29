@@ -1,11 +1,12 @@
 //! Read-time dependency validity. Stored cognition is never rewritten by this check.
 use super::Policy;
 use crate::{
+    governance::{Permission, ResourceContext},
     id::ElementId,
     kql::Context,
     store::{Element, rows::state},
 };
-use anda_kip::{ElementKind, Json, KipError};
+use anda_kip::{Command, ElementKind, Json, KipError};
 
 #[derive(Default)]
 struct Validity {
@@ -230,6 +231,38 @@ impl Context<'_> {
         {
             result.absorb(Validity::issue(1, "dependency context mismatch"));
         }
+        if let Some(boundary) = contract["policy_basis"]["next_invalid_at"].as_str() {
+            match crate::time::normalize(boundary, "next_invalid_at") {
+                Ok(normalized) if at >= normalized.as_str() => {
+                    result.absorb(Validity::issue(1, "dependency temporal boundary passed"));
+                }
+                Ok(normalized) => {
+                    result.next = result
+                        .next
+                        .iter()
+                        .chain(std::iter::once(&normalized))
+                        .min()
+                        .cloned();
+                }
+                Err(_) => {
+                    result.absorb(Validity::issue(2, "dependency temporal boundary invalid"));
+                }
+            }
+        }
+        let has_non_context_group =
+            crate::schema::contracts::pin_groups(&contract).any(|(group, mut pins)| {
+                group["role"].as_str() != Some("context") && pins.next().is_some()
+            });
+        let queries = contract["queries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !has_non_context_group && queries.is_empty() {
+            return Ok(Validity::issue(
+                2,
+                "dependency contract has no verifiable premises",
+            ));
+        }
         path.push(id);
         for (group, pins) in crate::schema::contracts::pin_groups(&contract) {
             let mut members = Vec::new();
@@ -277,7 +310,157 @@ impl Context<'_> {
                 }
             }
         }
+        for qpin in queries {
+            result.absorb(Box::pin(self.check_query_dependency(qpin, &basis, policy, at)).await?);
+        }
         path.pop();
         Ok(result)
     }
+
+    async fn check_query_dependency(
+        &mut self,
+        qpin: &Json,
+        basis: &Json,
+        policy: &Policy,
+        at: &str,
+    ) -> Result<Validity, KipError> {
+        if qpin["authorization_view"] != basis["authorization_view"] {
+            return Ok(Validity::issue(
+                2,
+                "query dependency authorization view mismatch",
+            ));
+        }
+        let (Some(selector_ref), Some(selector_digest), Some(expected_digest), Some(expectation)) = (
+            qpin["selector"]["artifact_ref"].as_str(),
+            qpin["selector"]["content_digest"].as_str(),
+            qpin["result_digest"].as_str(),
+            qpin["expectation"].as_str(),
+        ) else {
+            return Ok(Validity::issue(2, "query dependency contract incomplete"));
+        };
+        let Some(artifact) = self
+            .store
+            .control_at(
+                &self.space,
+                &format!("artifact/{selector_ref}"),
+                self.pinned_seq,
+            )
+            .await?
+        else {
+            return Ok(Validity::issue(2, "query dependency selector unavailable"));
+        };
+        if artifact.value["state"] != "available"
+            || artifact.value["content_digest"].as_str() != Some(selector_digest)
+        {
+            return Ok(Validity::issue(2, "query dependency selector unavailable"));
+        }
+        let content = &artifact.value["content"];
+        if crate::schema::contracts::digest(content)?.as_str() != selector_digest {
+            return Ok(Validity::issue(
+                2,
+                "query dependency selector digest mismatch",
+            ));
+        }
+        let Some(sources) = artifact.value["source_refs"].as_array() else {
+            return Ok(Validity::issue(2, "query dependency selector unavailable"));
+        };
+        if sources.is_empty() {
+            if !self
+                .authority
+                .authorize(
+                    Permission::ReadGovernanceHistory,
+                    &ResourceContext::default(),
+                    self.auth,
+                )
+                .is_permitted()
+            {
+                return Ok(Validity::issue(2, "query dependency selector unavailable"));
+            }
+        } else {
+            for source_ref in sources {
+                let Some(source_id) = source_ref
+                    .as_str()
+                    .and_then(|s| s.parse::<ElementId>().ok())
+                else {
+                    return Ok(Validity::issue(2, "query dependency selector unavailable"));
+                };
+                let Some(row) = self.load_unattached(source_id).await? else {
+                    return Ok(Validity::issue(2, "query dependency selector unavailable"));
+                };
+                if !self
+                    .authority
+                    .may_read(&row, self.auth)
+                    .is_some_and(|v| v.content && v.constraints.fields.is_empty())
+                {
+                    return Ok(Validity::issue(2, "query dependency selector unavailable"));
+                }
+            }
+        }
+        let (command_str, parameters) = match content {
+            Json::String(cmd) => (cmd.as_str(), None),
+            Json::Object(map) => {
+                let Some(cmd) = map.get("command").and_then(Json::as_str) else {
+                    return Ok(Validity::issue(2, "query dependency selector invalid"));
+                };
+                let params = match map.get("parameters") {
+                    None | Some(Json::Null) => None,
+                    Some(Json::Object(params)) => Some(params),
+                    Some(_) => {
+                        return Ok(Validity::issue(2, "query dependency selector invalid"));
+                    }
+                };
+                (cmd, params)
+            }
+            _ => return Ok(Validity::issue(2, "query dependency selector invalid")),
+        };
+        let Ok(Command::Kql(query)) = anda_kip::parse_kip(command_str) else {
+            return Ok(Validity::issue(2, "query dependency selector invalid"));
+        };
+        let projected = match self.evaluate_selector(&query, parameters, policy, at).await {
+            Ok(projected) => projected,
+            Err(_) => return Ok(Validity::issue(2, "query dependency evaluation failed")),
+        };
+        if projected.next_cursor.is_some() {
+            return Ok(Validity::issue(2, "query dependency evaluation truncated"));
+        }
+        let now_digest = crate::schema::contracts::digest(&Json::Array(projected.rows.clone()))?;
+        let expectation_holds = match expectation {
+            "empty" => projected.rows.is_empty(),
+            "accepted" => !projected.rows.is_empty() && projected.rows.iter().all(row_is_accepted),
+            "snapshot" | "complete" => true,
+            _ => false,
+        };
+        if now_digest != expected_digest || !expectation_holds {
+            return Ok(Validity::issue(1, "selection dependency changed"));
+        }
+        Ok(Validity::default())
+    }
+}
+
+fn row_is_accepted(row: &Json) -> bool {
+    if row.as_str() == Some("accepted") {
+        return true;
+    }
+    if row.get("status").and_then(Json::as_str) == Some("accepted") {
+        return true;
+    }
+    if let Some(cells) = row.as_array()
+        && !cells.is_empty()
+    {
+        let has_accepted = cells.iter().any(|c| {
+            c.as_str() == Some("accepted")
+                || c.get("status").and_then(Json::as_str) == Some("accepted")
+        });
+        let has_non_accepted_status = cells.iter().any(|c| {
+            matches!(
+                c.as_str(),
+                Some("rejected" | "contested" | "uncertain" | "insufficient")
+            ) || matches!(
+                c.get("status").and_then(Json::as_str),
+                Some("rejected" | "contested" | "uncertain" | "insufficient")
+            )
+        });
+        return has_accepted && !has_non_accepted_status;
+    }
+    false
 }
