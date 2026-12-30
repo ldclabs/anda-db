@@ -102,7 +102,20 @@ pub fn merge(
             }
         }
 
+        let principal_id = if auth.principal_id.is_empty() {
+            crate::governance::SYSTEM_PRINCIPAL
+        } else {
+            auth.principal_id.as_str()
+        };
+        let channel = if auth.client.is_empty() {
+            "import"
+        } else {
+            auth.client.as_str()
+        };
         let origin = serde_json::json!({
+            "principal_id": principal_id,
+            "channel": channel,
+            "import_id": digest,
             "import": {
                 "capsule_digest": digest,
                 "source_space": capsule.payload.source.space_ref,

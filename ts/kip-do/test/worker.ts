@@ -1,12 +1,14 @@
 import {
   COGNITIVE_MEMORY,
   KipDatabase,
+  SYSTEM_PRINCIPAL,
   mergeRequestContext,
   principalAuth,
   type AuthContext,
   type RequestContext,
   type SchemaPackage,
 } from '../src/index.js'
+import type { ExposureInput } from '../src/exposure.js'
 import { OPTIONS } from './support/options.js'
 
 /**
@@ -62,6 +64,8 @@ export class TenantKipDatabase extends KipDatabase {
  * reach of anything a command could say.
  */
 export class ConformanceKipDatabase extends KipDatabase {
+  private requestPrincipal: string | null = null
+
   /**
    * Nothing on construction: the fixture's Schema Environment is activated
    * once, Profile and fixture packages together, as the reference harness
@@ -72,8 +76,62 @@ export class ConformanceKipDatabase extends KipDatabase {
     return []
   }
 
-  activateFixturePackages(packages: readonly SchemaPackage[]): void {
+  protected override authenticate(
+    context: RequestContext | undefined,
+  ): AuthContext {
+    if (this.requestPrincipal !== null) {
+      return mergeRequestContext(principalAuth(this.requestPrincipal), context)
+    }
+    return super.authenticate(context)
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const principal = request.headers.get('x-kip-principal')
+    if (principal === null || principal.length === 0) {
+      return super.fetch(request)
+    }
+    const buffered = new Request(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: await request.arrayBuffer(),
+    })
+    this.requestPrincipal = principal
+    try {
+      return await super.fetch(buffered)
+    } finally {
+      this.requestPrincipal = null
+    }
+  }
+
+  activateFixturePackages(
+    packages: readonly SchemaPackage[],
+    principals: readonly { principal_id: string; actions: string[] }[] = [],
+  ): void {
     this.nexus.activatePackages([COGNITIVE_MEMORY, ...packages])
+    const gov = this.nexus.store.governance
+    for (const p of principals) {
+      gov.ensurePrincipal({ principal_id: p.principal_id })
+      if (p.actions.length > 0) {
+        gov.createGrant(
+          {
+            space_id: this.nexus.space,
+            grantee_principal: p.principal_id,
+            actions: p.actions,
+          },
+          SYSTEM_PRINCIPAL,
+        )
+      }
+    }
+  }
+
+  recordFixtureExposures(
+    entries: readonly ExposureInput[],
+    principal?: string,
+  ): void {
+    const session = principal
+      ? this.nexus.session(principalAuth(principal))
+      : this.nexus.systemSession()
+    session.recordExposures([...entries])
   }
 }
 

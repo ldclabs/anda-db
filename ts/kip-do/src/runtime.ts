@@ -157,9 +157,12 @@ export function validateErasurePlan(
 export function validateDurable(tx: Transaction): void {
   // §57.8: a repair record is written only by the protected repair, so an
   // author-created Activity of that class, or one carrying its Facet, cannot
-  // pass for one.
+  // pass for one. A Capsule import carries another Brain's repair history; it
+  // invalidates nothing here, so it is not refused.
+  const importing = tx.cx.origin.import !== undefined
   for (const [id, s] of tx.staged) {
     if (
+      !importing &&
       s.changed &&
       s.element.kind === 'Activity' &&
       (s.element.row.activity_class === REPAIR_CLASS ||

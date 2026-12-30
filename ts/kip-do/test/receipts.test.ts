@@ -262,7 +262,7 @@ describe('receipts', () => {
         weighted_projection: true,
         semantic_search: false,
         hybrid_search: false,
-        capsule_import: false,
+        capsule_import: true,
         derive_permission: true,
         signed_receipts: false,
         streaming: false,

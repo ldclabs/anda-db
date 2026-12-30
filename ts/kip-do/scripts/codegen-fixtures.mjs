@@ -54,6 +54,8 @@ export interface Expectation {
 
 export interface Case {
   name: string
+  /** Optional authenticated Principal executing this case. */
+  principal?: string
   /** The one command; absent for a structured or a batch case. */
   command?: string
   /** An executable AST in place of \`command\` (§73.2). */
@@ -102,7 +104,17 @@ export interface Case {
  */
 export type Setup =
   | string
-  | { command: string; params?: Record<string, unknown>; capture?: Record<string, string> }
+  | { command: string; principal?: string; params?: Record<string, unknown>; capture?: Record<string, string> }
+  | {
+      record_exposures: {
+        element_id: string
+        exposure: 'retrieved' | 'used'
+        snapshot_seq: number | string
+        decision_ref?: string
+        recall_ref?: string
+      }[]
+      principal?: string
+    }
 
 export interface Fixture {
   name: string
@@ -111,6 +123,8 @@ export interface Fixture {
   status?: string
   /** Extra Schema Package artifacts to install and activate, inline. */
   packages?: unknown[]
+  /** Extra host-provisioned Principals and Space-level action grants. */
+  principals?: { principal_id: string; actions: string[] }[]
   setup?: Setup[]
   cases: Case[]
 }

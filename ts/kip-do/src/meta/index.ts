@@ -113,6 +113,8 @@ import {
 import {
   describeCapsule,
   exportCapsule,
+  importCapsule,
+  parseCapsule,
   verifyCapsule,
 } from '../capsule/index.js'
 
@@ -145,6 +147,8 @@ export interface MetaContext {
    * was in force at it rather than today's.
    */
   environmentAt: (version: number) => SchemaEnvironment
+  /** Resolves the current Schema Environment of another Space in this Nexus. */
+  environmentOf?: (space: string) => SchemaEnvironment
   /**
    * Where a paging META command leaves its continuation token (§44.8).
    *
@@ -174,13 +178,16 @@ export function executeMeta(command: MetaCommand, cx: MetaContext): Json {
   if ('List' in command) return list(command.List, cx, b)
   if ('Validate' in command) return validate(command.Validate, b)
   if ('Preview' in command) {
-    if (!('Kml' in command.Preview)) {
-      throw errors.unsupportedCapability(
-        'PREVIEW IMPORT CAPSULE needs the Capsule import path, which this ' +
-          'engine has not built; see DESCRIBE CAPABILITIES',
-      )
+    if ('Kml' in command.Preview) {
+      return previewKml(readText(command.Preview.Kml, b, 'PREVIEW KML'), cx)
     }
-    return previewKml(readText(command.Preview.Kml, b, 'PREVIEW KML'), cx)
+    const source = readText(
+      command.Preview.ImportCapsule.capsule,
+      b,
+      'PREVIEW IMPORT CAPSULE',
+    )
+    const into = readText(command.Preview.ImportCapsule.into, b, 'INTO')
+    return previewImportCapsule(source, into, cx)
   }
   if ('History' in command) return history(command.History, cx, b)
   if ('Changes' in command) return changes(command.Changes, cx, b)
@@ -1074,14 +1081,58 @@ function validate(command: ValidateCommand, b: ReadBindings): Json {
       }
     }
     case 'Capsule':
+    case 'ImportPlan': {
+      if (typeof source !== 'string') {
+        throw errors.typeMismatch(`VALIDATE ${command.target} takes the artifact text`)
+      }
+      try {
+        const { payload } = parseCapsule(source)
+        const records = Array.isArray(payload.records) ? payload.records.length : 0
+        return { valid: true, violations: [], records } as Json
+      } catch (err) {
+        const failure = KipError.from(err)
+        return {
+          valid: false,
+          violations: [{ code: failure.code, message: failure.message }],
+        } as Json
+      }
+    }
     case 'SchemaPackage':
       return verifyCapsule(source)
-    case 'ImportPlan':
-      throw errors.unsupportedCapability(
-        'VALIDATE IMPORT PLAN needs the Capsule import path, which this ' +
-          'engine has not built',
-      )
   }
+}
+
+/**
+ * `PREVIEW IMPORT CAPSULE :capsule INTO :into` — effect of a Capsule import
+ * against the destination Space's Schema Environment and held elements,
+ * without reserving ids or writing durable state (§41.2, §69.3).
+ */
+function previewImportCapsule(
+  source: string,
+  into: string,
+  cx: MetaContext,
+): Json {
+  if (cx.store.space(into) === null) {
+    throw errors.notFoundOrNotVisible(`no MemorySpace ${into}`)
+  }
+  if (into !== cx.space) {
+    const destAuthority = EffectiveAuthority.resolve(cx.store, into, cx.auth)
+    requirePermitted(destAuthority.authorize('read', spaceResource(), cx.auth))
+  }
+  const destEnv =
+    into === cx.space
+      ? cx.env
+      : cx.environmentOf !== undefined
+        ? cx.environmentOf(into)
+        : cx.env
+  return importCapsule({
+    store: cx.store,
+    env: destEnv,
+    spaceId: into,
+    capsule: source,
+    dryRun: true,
+    auth: cx.auth,
+  }) as unknown as Json
 }
 
 /**

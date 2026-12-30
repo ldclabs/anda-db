@@ -512,6 +512,18 @@ export class Store extends RowStore {
     )
   }
 
+  /** The Concept holding a cross-system `canonical_id` in this Space, if any. */
+  conceptByCanonicalId(space: string, canonicalId: string): ConceptRow | null {
+    if (canonicalId === '') return null
+    return this.one<ConceptRow>(
+      'concepts',
+      'SELECT * FROM concepts WHERE space = ? AND canonical_id = ? AND state <> ? ORDER BY id LIMIT 1',
+      space,
+      canonicalId,
+      State.PENDING,
+    )
+  }
+
   /**
    * The element a `CLIENT KEY` already created, if the caller is retrying.
    *

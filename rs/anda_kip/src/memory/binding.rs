@@ -327,10 +327,10 @@ impl RecallInput {
     pub fn validate(&self) -> Result<(), KipError> {
         if self.query.is_none()
             && self.target_ref.is_none()
-            && self.mode != Some(RecallMode::Attention)
+            && !matches!(self.mode, Some(RecallMode::Attention | RecallMode::Resume))
         {
             return Err(KipError::invalid_request_envelope(
-                "recall needs a query, a target_ref or mode \"attention\"",
+                "recall needs a query, a target_ref, or mode \"attention\" or \"resume\"",
             ));
         }
         for (name, text) in [
@@ -1459,6 +1459,13 @@ mod tests {
         }));
         assert!(
             matches!(attention.intent().unwrap(), Intent::Recall(r) if r.mode() == RecallMode::Attention)
+        );
+        let resume = request(json!({
+            "kip_memory": "2.0", "operation": "recall",
+            "input": {"mode": "resume", "attention_cursor": "attention:12:C-1"}
+        }));
+        assert!(
+            matches!(resume.intent().unwrap(), Intent::Recall(r) if r.mode() == RecallMode::Resume)
         );
         let unknown = request(json!({
             "kip_memory": "2.0", "operation": "forget", "idempotency_key": "k",

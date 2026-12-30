@@ -344,11 +344,7 @@ fn mint_ingested_evidence(
             for source in artifact_sources {
                 source_refs.push(serde_json::json!({"id":source}));
             }
-            let content_digest = if entry.payload_artifact.is_some() {
-                crate::schema::contracts::digest(&payload)?
-            } else {
-                String::new()
-            };
+            let content_digest = crate::schema::contracts::digest(&payload)?;
             let observed_at = match &entry.observed_at {
                 Some(at) => crate::time::normalize(at, "ingest.observed_at")?,
                 None => tx.cx.at.clone(),

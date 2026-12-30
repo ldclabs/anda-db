@@ -31,7 +31,7 @@ no ORDER BY or aggregate; any other LIMIT does not bypass the budget. Historical
 lookups, charge the visited versions/candidates, and reuse reconstruction per
 kind within one query. See the [paired benchmarks](benchmarks/anda_nexus_2026-09-23/README.md).
 
-Tracks KIP at `1120547`, with the draft memory package
+Tracks KIP at `3907db7`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [KIP reference](anda_kip.md) and the
 [Anda Brain host-contract guide](anda-brain-nexus-contracts.zh.md).
@@ -77,10 +77,11 @@ Assertion, it appends a terminal `recording_repair` Activity, marks the
 Assertion invalidated in its protected governance block (payload and lifecycle
 untouched, `_system.recording_validity` shows the repair) and removes it from
 projection. `Session::record_exposures` keeps the §66.8 exposure log outside
-the cognitive store; `read_exposures` needs `read_audit`. The engine still
+the cognitive store; `read_exposures` needs `read_audit`. Selection
+dependencies (`DependencyBasis.queries`) and temporal validity horizons
+(`next_invalid_at`, §57.7) are evaluated on read. The engine still
 claims `KIP-Core` and not `KIP-CognitiveMemory`: GradingState and the lineage
-fields are refused on write but not computed on read, and selection
-dependencies (§57.7) are not evaluated. `CognitiveNexus::set_host_capabilities`
+fields are refused on write but not computed on read. `CognitiveNexus::set_host_capabilities`
 is how a Brain declares the Memory Interface and Brain Runtime capabilities it
 serves.
 
@@ -90,7 +91,7 @@ serves.
 |                       |                                                                                                                                                      |
 | :-------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Crate                 | [`anda_cognitive_nexus`](../rs/anda_cognitive_nexus/)                                                                                                |
-| Version               | `0.17.x`                                                                                                                                             |
+| Version               | `0.18.x`                                                                                                                                             |
 | Implements            | KIP **2.0** [`Executor`](../rs/anda_kip/src/executor.rs) ([SPECIFICATION.md](../rs/anda_kip/SPECIFICATION.md))                                        |
 | Storage backend       | [Anda DB](../rs/anda_db/) — embedded document store with B-Tree + BM25 + HNSW indexes                                                                 |
 | Other implementations | [`anda_cognitive_nexus_server`](../rs/anda_cognitive_nexus_server/) (HTTP/JSON-RPC) |

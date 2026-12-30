@@ -663,3 +663,22 @@ async fn capsule_signatures_remain_unsupported() {
     assert!(meta.iter().any(|m| m == "EXPORT CAPSULE"));
     assert!(meta.iter().any(|m| m == "VERIFY CAPSULE"));
 }
+
+#[tokio::test]
+async fn an_imported_capsule_re_exports_and_imports_across_multiple_hops() {
+    let hop0 = seeded("hop0").await;
+    let art0 = ok(&hop0, r#"EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }"#).await;
+    let cap0 = anda_cognitive_nexus::capsule::parse(&art0.to_string()).unwrap();
+
+    let hop1 = fresh("hop1", true).await;
+    hop1.import_capsule(&cap0, DEFAULT_SPACE).await.unwrap();
+    let art1 = ok(&hop1, r#"EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }"#).await;
+    let cap1 = anda_cognitive_nexus::capsule::parse(&art1.to_string()).unwrap();
+    assert_eq!(cap1.payload.records.0.len(), cap0.payload.records.0.len());
+    assert!(cap1.payload.external_refs.is_empty());
+
+    let hop2 = fresh("hop2", true).await;
+    let rep2 = hop2.import_capsule(&cap1, DEFAULT_SPACE).await.unwrap();
+    assert_eq!(rep2.counts["assertion"], 1);
+    assert_eq!(rep2.counts["evidence"], 1);
+}

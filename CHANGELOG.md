@@ -2,11 +2,14 @@
 
 All notable changes to this workspace are documented in this file.
 
-## [anda_kip 0.17.0 / anda_cognitive_nexus 0.18.0 / kip-do 0.16.0] — 2026-12-25
+## [anda_kip 0.17.0 / anda_cognitive_nexus 0.18.0 / kip-do 0.16.0] — 2026-12-30
 
-Both KIP engines follow KIP `1120547`: preferences partitioned by kind, belief
-slots that answer with values, `Operation.ast` and structured CONTROL
-operations. Storage formats are unchanged.
+Both KIP engines follow KIP `3907db7`: preferences partitioned by kind, belief
+slots that answer with values, `Operation.ast`, structured CONTROL operations,
+selection-dependency and temporal-boundary evaluation (`DependencyBasis.queries`
+and `next_invalid_at`), full Cognitive Capsule import in `@ldclabs/kip-do`, and
+all 505 engine conformance cases passing with zero skips in both engines.
+Storage formats are unchanged.
 
 | Package                                      | Version |
 | -------------------------------------------- | ------- |
@@ -54,6 +57,12 @@ operations. Storage formats are unchanged.
   replay, preconditions and `governance` Receipts. `erasure_plan` and dry runs
   fail `UnsupportedCapability`.
 - The exposure log takes `after_seq`, and its page limit is 1024.
+- `DependencyBasis.queries` and `next_invalid_at` (§57.7): derived elements
+  evaluate selection/absence query dependencies and upcoming temporal validity
+  boundaries at read time.
+- Both `anda_cognitive_nexus` and `@ldclabs/kip-do` pass all 505 cases across
+  the 32-fixture KIP 2.0 engine conformance suite (`host-boundaries.json`
+  included) with zero skips.
 
 ### `anda_kip`
 
@@ -61,6 +70,9 @@ operations. Storage formats are unchanged.
   `Operation::control`, `ProjectionBasis::include` and `memory::EXEC_AST_SCHEMA`.
 - AST types refuse unknown members, so a misspelled member of a supplied `ast`
   fails instead of being ignored.
+- Memory Interface binding (`anda_kip::memory::binding`): `recall` with
+  `mode: "resume"` accepts requests that omit both `query` and `target_ref` for
+  deterministic, model-free scoped resume briefings (`KIP2-MIF-022`).
 
 ### `anda_cognitive_nexus_server`
 
@@ -73,6 +85,9 @@ operations. Storage formats are unchanged.
   text. A request operation carrying none or several of `command`, `ast` and
   `control` is now `InvalidRequestEnvelope`, and a declared `language` that
   disagrees with the command is `LanguageMismatch`, as in the Rust engine.
+- Implement `IMPORT CAPSULE` and `PREVIEW IMPORT CAPSULE` (`capsule_import`),
+  bringing `@ldclabs/kip-do` to full capability and conformance parity (`505/505`,
+  0 skips) with `anda_cognitive_nexus`.
 
 ## [anda_db 0.15.0 / anda_kip 0.16.3 / anda_cognitive_nexus 0.17.0] — 2026-12-23
 

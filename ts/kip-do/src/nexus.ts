@@ -97,6 +97,12 @@ import { executeKml, type IngestContext, type KmlContext } from './kml/index.js'
 import { boundValue, parameter } from './kml/value.js'
 import { executeKqlPage, type KqlAnswer, type KqlContext } from './kql/index.js'
 import { executeMeta, type MetaContext } from './meta/index.js'
+import {
+  importCapsule as runImportCapsule,
+  type CapsuleImportOptions,
+  type ImportReport,
+  type SymbolMapping,
+} from './capsule/index.js'
 import { capabilityState } from './meta/capabilities.js'
 import { type HostCapabilities, validateHostCapabilities } from './meta/host.js'
 import { repairRecording as runRepair, type RecordingRepair } from './repair.js'
@@ -909,6 +915,17 @@ export class CognitiveNexus {
   }
 
   /**
+   * Imports a Capsule into `spaceId` as the engine's system Principal (§39, §41).
+   */
+  importCapsule(
+    spaceId: string,
+    capsule: Json,
+    options: CapsuleImportOptions = {},
+  ): ImportReport {
+    return this.systemSession().importCapsule(spaceId, capsule, options)
+  }
+
+  /**
    * Runs `body` inside the object's transaction.
    *
    * Exposed for {@link Session}, which owns the command paths but not the
@@ -1071,6 +1088,7 @@ export class Session {
       request: params,
       snapshotToken: read.snapshot_token,
       environmentAt: (version) => this.nexus.environmentAt(space, version),
+      environmentOf: (targetSpace) => this.nexus.environment(targetSpace),
       authority,
       auth: this.auth,
       page,
@@ -2398,6 +2416,45 @@ export class Session {
     return this.governed(space, 'manage_schema', () =>
       this.nexus.activatePackages(artifacts, space),
     )
+  }
+
+  /**
+   * Imports a verified Cognitive Capsule into `spaceId` (§39, §41, `import`).
+   *
+   * `options.isolate` lands newly imported records in `State.QUARANTINED`
+   * rather than ordinary recall (§39.2); `options.symbols` maps any source
+   * `kip://local/draft` symbols used onto destination symbols (§20.16, §41.7).
+   */
+  importCapsule(
+    spaceId: string,
+    capsule: Json,
+    options: CapsuleImportOptions = {},
+  ): ImportReport {
+    return this.governed(spaceId, 'import', (authority) =>
+      runImportCapsule({
+        store: this.nexus.store,
+        env: this.nexus.environment(spaceId),
+        spaceId,
+        capsule,
+        dryRun: false,
+        authority,
+        auth: this.auth,
+        isolate: options.isolate === true,
+        symbols: options.symbols ?? [],
+      }),
+    )
+  }
+
+  /**
+   * [`importCapsule`], mapping source draft symbols explicitly (§20.16, §41.7).
+   */
+  importCapsuleMapped(
+    spaceId: string,
+    capsule: Json,
+    isolate: boolean,
+    symbols: readonly SymbolMapping[],
+  ): ImportReport {
+    return this.importCapsule(spaceId, capsule, { isolate, symbols })
   }
 
   /**

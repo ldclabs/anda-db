@@ -14,20 +14,20 @@ KQL/HISTORY 分页保留首个快照；cursor 按 Principal 记录在当前 Stor
 
 百万级优化新增了精确 lineage 和绑定下推、受限的索引分页/覆盖 COUNT、NOT 存在性执行、STRUCTURAL 反向索引及历史版本定位。首次打开旧库会升级可选索引列并回填索引，不改变认知内容。SEARCH 的 top-k 使用一致的同分排序，语料缓存按数据、Schema 与授权状态失效，返回视图仍重新加载和脱敏。具体适用条件与测量见[百万级优化报告](query-performance-million.zh.md)。
 
-追踪 KIP 提交 `1120547`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
+追踪 KIP 提交 `3907db7`，包含草案记忆包 `kip://profiles/cognitive-memory@2.0.0`（内容摘要 `sha256:d28de430…`）。另请参阅 [KIP 参考文档](anda_kip.zh.md)与 [Anda Brain 宿主契约指南](anda-brain-nexus-contracts.zh.md)。
 
 两个引擎的 Proposition 关键词检索都会匹配谓词引用、可发现的谓词描述和可见的字符串宾语。当前谓词的描述也能命中按旧包版本写入的 Proposition，以及该谓词在草稿晋升前写入的 Proposition。端点的显示名称可通过 Concept 检索查询。META 与 KQL 检索使用相同字段。
 
 世界时间与信念遵循该提交的 2.0 草案：没有 `from` 的主张按 `{latest: asserted_at}` 起算；`valid_time` 端点可以是 `{earliest, latest}` 区间，无法定位的主张投影为 `uncertain`，原因为 `temporal_indeterminate`。同一 actor 后续 stated/observed 的值在其起点结束先前开放的值（时序继承，§25.4），因此世界变化只需一次 `ASSERT`，`SUPERSEDING` 仅用于纠正错误的主张。`functional` 槽位形成冲突集，`functional_by: "object_type"` 按对象的 Concept Type 分区，`functional_by: "object_kind"`（`prefers` 的声明）还会按其 Concept Type 声明为不可变的 `attributes.kind` 分区，`WITH EPISTEMIC {policy: "kip:memory-default"}` 依次按上下文特异性、第一人称证言与时间就近解决冲突。`expired` 为计算状态，从不存储。`?x SEARCH <KIND> "term" LIMIT k` 把关键词检索并入 `FIND`。投影只在 `basis` 中报告策略、`valid_at` 与快照；结构化策略（`kip:memory-default` 与引擎私有的 `kip:policy:structural`）输出 `score: null`。修正（supersession）必须保持同一 actor、同一上下文集合与同一槽位，否则报 `SupersessionMismatch`。`MnemonicState.effective_strength` 在读取时按 `kip:strength-half-life-30d` 策略计算，未钉住策略时为 `null`。
 
-`DEFINE PREDICATE` / `DEFINE CONCEPT TYPE` 在 `propose_schema` 权限下向本 Space 的草稿词汇 `kip://local/draft@0.0.0`（§20.16）添加符号：每次都是独立的治理事务，草稿包由 Schema Lock 合成，之后的激活都会保留它；`Session::promote_draft_symbol`（`manage_schema`）把草稿符号映射到已安装包的同类符号，两者按同一血缘读取——匹配与身份都是如此，在草稿下写入的元组、逻辑键或 `CLIENT KEY` 之后仍解析到同一个元素。`Session::repair_recording` 修复记录者抽取错的主张（§57.8）：核对来源摘要与定位器，并对错误断言做版本 CAS，然后追加一个终态的 `recording_repair` Activity，在断言受保护的治理块里标记失效（载荷与生命周期不变，`_system.recording_validity` 显示修复记录），投影不再采纳它。`Session::record_exposures` 在认知存储之外维护 §66.8 曝光日志，`read_exposures` 需要 `read_audit`。引擎仍只声明 `KIP-Core`、不声明 `KIP-CognitiveMemory`：GradingState 与血缘字段只拒写、读时不计算，选择依赖（§57.7）也未评估。`CognitiveNexus::set_host_capabilities` 用于 Brain 声明它提供的 Memory Interface 与 Brain Runtime 能力。
+`DEFINE PREDICATE` / `DEFINE CONCEPT TYPE` 在 `propose_schema` 权限下向本 Space 的草稿词汇 `kip://local/draft@0.0.0`（§20.16）添加符号：每次都是独立的治理事务，草稿包由 Schema Lock 合成，之后的激活都会保留它；`Session::promote_draft_symbol`（`manage_schema`）把草稿符号映射到已安装包的同类符号，两者按同一血缘读取——匹配与身份都是如此，在草稿下写入的元组、逻辑键或 `CLIENT KEY` 之后仍解析到同一个元素。`Session::repair_recording` 修复记录者抽取错的主张（§57.8）：核对来源摘要与定位器，并对错误断言做版本 CAS，然后追加一个终态的 `recording_repair` Activity，在断言受保护的治理块里标记失效（载荷与生命周期不变，`_system.recording_validity` 显示修复记录），投影不再采纳它。`Session::record_exposures` 在认知存储之外维护 §66.8 曝光日志，`read_exposures` 需要 `read_audit`。读取时已评估选择依赖（`DependencyBasis.queries`）与时序失效边界（`next_invalid_at`，§57.7）。引擎仍只声明 `KIP-Core`、不声明 `KIP-CognitiveMemory`：GradingState 与血缘字段只拒写、读时不计算。`CognitiveNexus::set_host_capabilities` 用于 Brain 声明它提供的 Memory Interface 与 Brain Runtime 能力。
 
 > 参考实现 **KIP 2.0** Cognitive Nexus —— 构建在 Anda DB 之上的嵌入式 AI Agent 记忆大脑。
 
 |                       |                                                                                                                                                      |
 | :-------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Crate                 | [`anda_cognitive_nexus`](../rs/anda_cognitive_nexus/)                                                                                                |
-| 版本                  | `0.17.x`                                                                                                                                             |
+| 版本                  | `0.18.x`                                                                                                                                             |
 | 实现协议              | KIP **2.0** [`Executor`](../rs/anda_kip/src/executor.rs)（[SPECIFICATION.md](../rs/anda_kip/SPECIFICATION.md)）                                       |
 | 存储后端              | [Anda DB](../rs/anda_db/) —— 内置 B-Tree + BM25 + HNSW 索引的嵌入式文档存储                                                                           |
 | 其他关联实现          | [`anda_cognitive_nexus_server`](../rs/anda_cognitive_nexus_server/) (HTTP/JSON-RPC) |

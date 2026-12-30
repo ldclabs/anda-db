@@ -78,7 +78,8 @@ describe('META', () => {
       // word: Governance is enforced at command scope, so the gaps that remain
       // are the element-scope ones, and they are listed as themselves.
       expect(gaps).not.toContain('trust_model')
-      expect(gaps).toContain('capsule_import')
+      expect(gaps).not.toContain('capsule_import')
+      expect(gaps).toContain('capsule_restore_mode')
       expect(gaps).toContain('hop_quantifiers')
       // Keyword SEARCH is built, so the gaps that remain are the specific ones
       // — a partial capability names what is left rather than shrinking to the
@@ -577,15 +578,32 @@ describe('Capsules', () => {
     })
   })
 
-  it('refuses the import path rather than half-building it', async () => {
-    await withNexus('import', (nexus) => {
-      // A half-built import hands the destination a graph with broken edges
-      // and no way to notice.
+  it('previews a Capsule import without reserving identity or mutating state', async () => {
+    await withNexus('import-preview', (nexus) => {
+      const capsule = nexus.describe(
+        'EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }',
+      )
+      const beforeSeq = nexus.store.currentSeq(nexus.space)
+      const preview = nexus.describe(
+        'PREVIEW IMPORT CAPSULE :c INTO "kip:space:default"',
+        { c: JSON.stringify(capsule) },
+      ) as {
+        imported: boolean
+        counts: Record<string, number>
+        identity_map: Record<string, string>
+        warnings: string[]
+      }
+      expect(preview.imported).toBe(false)
+      expect(preview.counts).toMatchObject({
+        concept: 2,
+        assertion: 1,
+      })
+      expect(nexus.store.currentSeq(nexus.space)).toBe(beforeSeq)
       expect(() =>
         nexus.describe('PREVIEW IMPORT CAPSULE :c INTO "kip:space:default"', {
           c: '{}',
         }),
-      ).toThrowError(/import path, which this engine has not built/)
+      ).toThrowError(/payload/)
     })
   })
 

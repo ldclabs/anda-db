@@ -3,7 +3,7 @@
 [![Crates.io](https://img.shields.io/crates/v/anda_kip.svg)](https://crates.io/crates/anda_kip)
 [![Docs.rs](https://docs.rs/anda_kip/badge.svg)](https://docs.rs/anda_kip)
 
-Tracks KIP at `1120547`, with the draft memory package
+Tracks KIP at `3907db7`, with the draft memory package
 `kip://profiles/cognitive-memory@2.0.0` (content digest `sha256:d28de430…`). See the
 [Cognitive Nexus documentation](../../docs/anda_cognitive_nexus.md) for implemented contracts and capability boundaries.
 
@@ -201,7 +201,7 @@ also rebuild the WASM oracle with `pnpm run build:oracle-wasm`.
 ## Vendored KIP documents
 
 The Specification, syntax card, companions, grammars, schemas, profile and
-`brain/` cards are copies of KIP `1120547`, byte for byte except:
+`brain/` cards are copies of KIP `3907db7`, byte for byte except:
 
 - file names drop the `KIP-2.0-` prefix (`KIP-2.0-Memory-Interface.md` →
   `Memory-Interface.md`, `grammar/KIP-2.0-KQL.ebnf` → `grammar/KQL.ebnf`,

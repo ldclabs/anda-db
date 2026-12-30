@@ -290,7 +290,7 @@ export function mintIngestedEvidence(
       payload_mode: 'inline',
       payload_inline: payload,
       content_ref: '',
-      content_digest: entry.payload_artifact ? digest(payload) : '',
+      content_digest: digest(payload),
       media_type: mediaType,
       observed_at: observedAt,
       source_refs: sourceRefs,

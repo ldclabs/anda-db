@@ -3,7 +3,7 @@ import { canonicalJson, isJsonMap, type Json, type JsonMap } from '../json.js'
 import { errors } from '../errors.js'
 import { sha256Text } from '../digest.js'
 import { facetDef, type SchemaPackage } from './package.js'
-import type { SchemaEnvironment } from './env.js'
+import type { Intent, SchemaEnvironment } from './env.js'
 import { SCHEMA_DOCUMENTS, SCHEMA_DIGESTS, VALUE_VALIDATORS, MEMORY_BUNDLE_MANIFEST } from './contracts.generated.js'
 import { PROFILE_PREFIX } from './profile-ref.js'
 
@@ -113,12 +113,17 @@ export function validateValue(schema: Json, value: Json): void {
 export { SCHEMA_DOCUMENTS, SCHEMA_DIGESTS }
 
 /** Validate the final transaction state, including mutations through UPDATE/UNSET. */
-export function validateRecord(env: SchemaEnvironment, view: JsonMap, before: JsonMap | null): void {
+export function validateRecord(
+  env: SchemaEnvironment,
+  view: JsonMap,
+  before: JsonMap | null,
+  intent: Intent = 'write',
+): void {
   canonicalJson(view)
   const terminal = (v: JsonMap) => ['completed', 'failed', 'cancelled'].includes(String(v.status))
   for (const [name, value] of Object.entries((view.facets ?? {}) as JsonMap)) {
     if (name === `${PROFILE_PREFIX}OutcomeRecord` && isJsonMap(before?.facets) && before.facets[name] !== undefined && canonicalJson(before.facets[name]) !== canonicalJson(value)) throw errors.immutableField('attached OutcomeRecord is immutable, including previously absent optional members')
-    const symbol = env.resolveSymbol('Facet', name, 'write')
+    const symbol = env.resolveSymbol('Facet', name, intent)
     const pkg = env.definitionPackage(symbol)
     const def = pkg && facetDef(pkg, symbol.name)
     if (!def) throw errors.schemaSymbolNotFound(name)

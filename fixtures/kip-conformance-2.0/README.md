@@ -4,9 +4,9 @@ These fixtures are KIP's executable engine suite —
 [`conformance/engine-suite/`](https://github.com/ldclabs/KIP/tree/main/conformance/engine-suite)
 in the KIP repository — copied **byte for byte**. KIP owns them; this
 directory is a pinned copy, not a second suite. The copy tracks KIP
-`1120547` (31 fixtures, 495 cases, no pending fixtures) on
-both engines: Rust passes all 495 cases, and the Durable Object passes 493 and
-skips the two cases requiring `capsule_import`.
+`3907db7` (32 fixtures, 505 cases, no pending fixtures) on
+both engines: both Rust and the Durable Object pass all 505 cases with zero
+skips.
 
 ```bash
 make sync-kip-conformance KIP_REPO=/path/to/KIP   # copy the suite from a KIP checkout

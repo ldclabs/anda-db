@@ -46,7 +46,7 @@ import { validateLearning } from './learning.js'
 import { isJsonMap } from './json.js'
 import type { ActivityRow } from './store/rows.js'
 import { dependencyBasisOf, isDerived } from './projection/dependency.js'
-import { validateRecord, pinnedPlane } from './schema/contracts.js'
+import { validateRecord, validateValue, pinnedPlane } from './schema/contracts.js'
 import { render } from './view.js'
 import { referencedIds, referenceText } from './store/references.js'
 import { detailed, errors } from './errors.js'
@@ -66,7 +66,25 @@ import {
   type ElementKind,
 } from './id.js'
 import { asJsonMap, canonicalJson, jsonEquals, type Json, type JsonMap } from './json.js'
-import type { SchemaEnvironment } from './schema/index.js'
+import {
+  allowsWrite,
+  conceptTypeDef,
+  facetDef,
+  formatSymbolRef,
+  parseSymbolRef,
+  predicateDef,
+  structuralFieldDef,
+  validateAttributes,
+  validateFacet,
+  validateFacetCarrier,
+  validatePredicateEndpoints,
+  validatePredicateObjectLiteral,
+  validateStructural,
+  validateStructuralEndpoints,
+  type EndpointFacts,
+  type SchemaEnvironment,
+} from './schema/index.js'
+import { endpointFromJson, endpointKey } from './term.js'
 import {
   State,
   bumpPlane,
@@ -760,6 +778,8 @@ export class Transaction {
         }
       }
     }
+    const importing = this.cx.origin.import !== undefined
+    if (importing) this.validateImportedSchema()
     for (const staged of this.staged.values()) {
       if (staged.changed && staged.verb !== 'purge') {
         const old = baseElement(staged)
@@ -767,8 +787,9 @@ export class Transaction {
           this.env,
           render(staged.element),
           old ? render(old) : null,
+          importing ? 'read' : 'write',
         )
-        this.validateRevalidation(staged.element)
+        if (!importing) this.validateRevalidation(staged.element)
       }
     }
     this.captureActivityVersions()
@@ -1018,7 +1039,123 @@ export class Transaction {
     }
   }
 
+  /**
+   * Validates the Core and Package schema contracts of newly imported rows,
+   * admitting packages in `validation_only` state (§41.3) while refusing
+   * `installed`, `blocked` and `quarantined` ones.
+   */
+  private validateImportedSchema(): void {
+    const endpointFacts = (value: Json): EndpointFacts => {
+      const endpoint = endpointFromJson(value)
+      if (endpoint.kind === 'literal') {
+        return { kind: 'literal', datatype: endpoint.literal.datatype }
+      }
+      if (endpoint.kind === 'local') {
+        const target = this.peek(endpoint.id)
+        return {
+          kind: 'element',
+          elementKind: endpoint.id.kind,
+          ...(target?.kind === 'Concept' && target.row.schema_ref !== ''
+            ? { schemaRef: target.row.schema_ref }
+            : {}),
+        }
+      }
+      return { kind: 'unresolved' }
+    }
+
+    for (const staged of this.staged.values()) {
+      if (!staged.isNew || !staged.changed || staged.verb === 'purge') continue
+      const element = staged.element
+      const primaryRef =
+        element.kind === 'Concept'
+          ? element.row.schema_ref
+          : element.kind === 'Proposition'
+            ? element.row.predicate_ref
+            : ''
+      const symbolNames = [
+        primaryRef,
+        ...Object.keys(element.row.facets),
+        ...Object.keys(element.row.structural),
+      ].filter((name) => name.startsWith('kip://'))
+      for (const name of symbolNames) {
+        const parsed = parseSymbolRef(name)
+        const state = this.env.state(parsed.package.packageId)
+        if (!allowsWrite(state) && state !== 'validation_only') {
+          throw errors.protectedSchemaState(
+            'package does not admit imported records',
+          )
+        }
+      }
+
+      const carrier: EndpointFacts =
+        element.kind === 'Concept' && element.row.schema_ref !== ''
+          ? { kind: 'element', elementKind: 'Concept', schemaRef: element.row.schema_ref }
+          : { kind: 'element', elementKind: element.kind }
+
+      if (element.kind === 'Concept') {
+        const symbol = this.env.resolveSymbol('ConceptType', element.row.schema_ref, 'read')
+        const pkg = this.env.definitionPackage(symbol)
+        const def = pkg === undefined ? undefined : conceptTypeDef(pkg, symbol.name)
+        if (def?.value_schema !== undefined) {
+          validateValue(def.value_schema as Json, element.row.attributes)
+        }
+        validateAttributes(
+          formatSymbolRef(symbol),
+          def?.attributes,
+          element.row.attributes,
+        ).throwIfInvalid()
+      } else if (element.kind === 'Proposition') {
+        const symbol = this.env.resolveSymbol('PredicateType', element.row.predicate_ref, 'read')
+        const pkg = this.env.definitionPackage(symbol)
+        const def = pkg === undefined ? undefined : predicateDef(pkg, symbol.name)
+        if (def !== undefined) {
+          const ref = formatSymbolRef(symbol)
+          validatePredicateEndpoints(
+            ref,
+            def,
+            endpointFacts(element.row.subject),
+            endpointFacts(element.row.object),
+          ).throwIfInvalid()
+          validatePredicateObjectLiteral(
+            ref,
+            def,
+            endpointFromJson(element.row.object),
+          ).throwIfInvalid()
+        }
+      }
+
+      for (const [name, value] of Object.entries(element.row.facets)) {
+        if (!isJsonMap(value)) {
+          throw errors.typeMismatch(`Facet ${name} must be a JSON object`)
+        }
+        const symbol = this.env.resolveSymbol('Facet', name, 'read')
+        const pkg = this.env.definitionPackage(symbol)
+        const def = pkg === undefined ? undefined : facetDef(pkg, symbol.name)
+        if (def === undefined) throw errors.schemaSymbolNotFound(name)
+        const ref = formatSymbolRef(symbol)
+        validateFacetCarrier(ref, def, carrier).throwIfInvalid()
+        validateFacet(ref, def, value).throwIfInvalid()
+      }
+
+      for (const [field, values] of Object.entries(element.row.structural)) {
+        if (!Array.isArray(values)) {
+          throw errors.typeMismatch('structural references must be an array')
+        }
+        const symbol = this.env.resolveSymbol('StructuralField', field, 'read')
+        const pkg = this.env.definitionPackage(symbol)
+        const def = pkg === undefined ? undefined : structuralFieldDef(pkg, symbol.name)
+        if (def === undefined) throw errors.schemaSymbolNotFound(field)
+        const keys = values.map((v) => endpointKey(endpointFromJson(v)))
+        const targets = values.map(endpointFacts)
+        const ref = formatSymbolRef(symbol)
+        validateStructural(ref, def, keys).throwIfInvalid()
+        validateStructuralEndpoints(ref, def, carrier, targets).throwIfInvalid()
+      }
+    }
+  }
+
   private captureActivityVersions(): void {
+    const importing = this.cx.origin.import !== undefined
     for (const staged of this.staged.values()) {
       const element = staged.element
       if (
@@ -1035,7 +1172,7 @@ export class Transaction {
       )
         continue
       const activity = element.row
-      const contract = dependencyBasisOf(activity)
+      const contract = importing ? undefined : dependencyBasisOf(activity)
       const inputs: JsonMap = {}
       if (contract) {
         const seq = Number(contract.basis_seq)
@@ -1119,7 +1256,7 @@ export class Transaction {
         if (!id) continue
         const pending = this.staged.get(key)
         const output = pending?.element ?? this.store.load(id)
-        if (activity.inputs.length && output)
+        if (!importing && activity.inputs.length && output)
           requirePermitted(
             this.authority.authorize(
               'derive',

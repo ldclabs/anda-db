@@ -39,7 +39,7 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
 | `cf-tokenizer` (standalone service, own versioning)                         | 1.0.1   |
 
 - Rust 1.95 or newer is required (edition 2024).
-- The workspace tracks KIP `1120547` for protocol version `2.0`, with the
+- The workspace tracks KIP `3907db7` for protocol version `2.0`, with the
   bundled `kip://profiles/cognitive-memory@2.0.0` draft Schema Package. KIP
   protocol versions are independent of package versions.
 - `anda_db` 0.15 and Nexus 0.17 read the stores of every older release and
@@ -52,7 +52,7 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
   package revisions 0.14.0–0.14.4 installed. Rust Nexus 0.16.0 and
   `kip-do` 0.15.0 install the KIP `70ba8f8` revisions and rebuild the
   Proposition search index. Rust Nexus 0.18.0 and `kip-do` 0.16.0 install the
-  KIP `1120547` revisions. Use these engine versions or later to reopen an upgraded store.
+  KIP `3907db7` revisions. Use these engine versions or later to reopen an upgraded store.
 
 Read the [changelog](CHANGELOG.md) before upgrading. KIP 1.x stores migrate
 through the [v1 migration guide](docs/kip-v1-migration.md).

@@ -37,16 +37,40 @@ async function runFixture(fixture: Fixture): Promise<Outcome[]> {
   // installed. Installing one is a host decision, so it does not go through
   // the envelope: no command can install a Schema Package, by design.
   const packages = (fixture.packages ?? []) as SchemaPackage[]
+  const principals = fixture.principals ?? []
   await runInDurableObject(stub, (instance: ConformanceKipDatabase) =>
-    instance.activateFixturePackages(packages),
+    instance.activateFixturePackages(packages, principals),
   )
 
   // A setup step may capture raw result values into parameters for later
   // steps and every case: actual ids, versions and bases, never invented ones.
   const captured: JsonMap = Object.create(null)
   for (const setup of fixture.setup ?? []) {
+    if (typeof setup === 'object' && setup !== null && 'record_exposures' in setup) {
+      const entries = setup.record_exposures.map((entry) => ({
+        element_id: String(bindSetupScalar(entry.element_id, captured)),
+        exposure: entry.exposure,
+        snapshot_seq: Number(bindSetupScalar(entry.snapshot_seq, captured)),
+        ...(entry.decision_ref !== undefined
+          ? { decision_ref: String(bindSetupScalar(entry.decision_ref, captured)) }
+          : {}),
+        ...(entry.recall_ref !== undefined
+          ? { recall_ref: String(bindSetupScalar(entry.recall_ref, captured)) }
+          : {}),
+      }))
+      await runInDurableObject(stub, (instance: ConformanceKipDatabase) =>
+        instance.recordFixtureExposures(entries, setup.principal),
+      )
+      continue
+    }
     const step = typeof setup === 'string' ? { command: setup } : setup
-    const outcome = await post(stub, step.command, { ...captured, ...(step.params ?? {}) } as JsonMap)
+    const outcome = await post(
+      stub,
+      step.command,
+      { ...captured, ...(step.params ?? {}) } as JsonMap,
+      {},
+      step.principal,
+    )
     if ('error' in outcome) {
       throw new FixtureSetupError(
         `${fixture.name}: setup failed with ${outcome.error.code}: ${outcome.error.message}\n${step.command}`,
@@ -76,6 +100,17 @@ async function runFixture(fixture: Fixture): Promise<Outcome[]> {
   const outcomes: Outcome[] = []
   for (const testCase of fixture.cases) outcomes.push(await runCase(stub, testCase, captured, capabilities))
   return outcomes
+}
+
+function bindSetupScalar(value: unknown, parameters: JsonMap): Json {
+  if (typeof value === 'string' && /^:[A-Za-z_][A-Za-z0-9_]*$/.test(value)) {
+    const key = value.slice(1)
+    if (!Object.hasOwn(parameters, key)) {
+      throw new FixtureSetupError(`unbound setup parameter ${value}`)
+    }
+    return parameters[key]!
+  }
+  return value as Json
 }
 
 /** A JSON Pointer into a raw result; `undefined` when the path is missing. */
@@ -130,8 +165,9 @@ async function post(
   command: string,
   params: JsonMap,
   extra: Record<string, unknown> = {},
+  principal?: string,
 ): Promise<Flat> {
-  return postBatch(stub, [{ command, parameters: params }], extra)
+  return postBatch(stub, [{ command, parameters: params }], extra, principal)
 }
 
 type WireOperation = { command?: string; ast?: unknown; control?: unknown; language?: string; parameters?: JsonMap }
@@ -158,11 +194,14 @@ async function postBatch(
   stub: DurableObjectStub<ConformanceKipDatabase>,
   operations: WireOperation[],
   extra: Record<string, unknown> = {},
+  principal?: string,
 ): Promise<Flat> {
   const body = { kip: '2.0', operations, ...extra }
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (principal !== undefined) headers['x-kip-principal'] = principal
   const response = await stub.fetch('https://kip-conformance/', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers,
     body: JSON.stringify(body),
   })
   return flatten(await response.json(), body.operations.length)
@@ -236,7 +275,12 @@ async function runCase(
       expectedStatuses.some(s => s !== 'succeeded' && s !== 'no_effect'))) {
     throw new Error('operation_statuses needs one success status per operation and no expected error')
   }
-  const outcome = await postBatch(stub, operations.map((op) => wire(op, captured)), testCase.envelope)
+  const outcome = await postBatch(
+    stub,
+    operations.map((op) => wire(op, captured)),
+    testCase.envelope,
+    testCase.principal,
+  )
 
   if ('error' in outcome) {
     if (outcome.error.code === expectedError || alternatives.includes(outcome.error.code)) {
@@ -361,9 +405,6 @@ describe.sequential('KIP 2.0 conformance', () => {
 
     // The list rather than a count, so a *new* gap cannot hide inside a number
     // that happens to match.
-    expect(UNBUILT).toEqual([
-      'draft-promotion-and-capsule / PREVIEW IMPORT CAPSULE with an unmapped foreign draft symbol fails SchemaPackageUnavailable',
-      'draft-promotion-and-capsule / failed import preview leaves destination draft vocabulary unchanged',
-    ])
+    expect(UNBUILT).toEqual([])
   })
 })

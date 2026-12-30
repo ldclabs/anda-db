@@ -1,24 +1,22 @@
-import { validateValue } from '../schema/contracts.js'
 import { parseCanonicalJson } from '@ldclabs/kip-lang'
 /**
  * # Capsules
  *
  * A Capsule is a bounded, self-contained excerpt of a Space — the unit of
- * cognitive portability. The two operations here are deliberately kept apart:
+ * cognitive portability:
  *
  * ```text
  * EXPORT   write an excerpt, with the exact schema symbols it depends on
  * VERIFY   check the artifact is what it claims to be — never that it is true
+ * IMPORT   resolve identities onto the destination Space and commit atomically
  * ```
  *
- * Import is not here. Resolving a source's identities onto the destination's,
- * rewriting every reference and staying idempotent across a retry is a write
- * path, and a half-built one hands the destination a graph with broken edges
- * and no way to notice. It is refused by name; see `DESCRIBE CAPABILITIES`.
+ * @see rs/anda_cognitive_nexus/src/capsule/mod.rs
  */
 
 import { sha256Text } from '../digest.js'
-import { errors } from '../errors.js'
+import { KipError, errors } from '../errors.js'
+import type { AuthContext, EffectiveAuthority } from '../governance/index.js'
 import { formatElementId, type ElementId } from '../id.js'
 import {
   canonicalJson,
@@ -27,14 +25,38 @@ import {
   type Json,
   type JsonMap,
 } from '../json.js'
-import { stripStrength } from '../projection/strength.js'
-import { DRAFT_PACKAGE_REF } from '../schema/draft.js'
 import type { ExportCapsuleCommand } from '../kip/ast.js'
 import { boundValue } from '../kml/value.js'
 import { Context } from '../kql/context.js'
 import { solveAll, type ReadBindings } from '../kql/matching.js'
-import { referencedIds } from '../store/index.js'
 import type { MetaContext } from '../meta/index.js'
+import { stripStrength } from '../projection/strength.js'
+import { validateValue } from '../schema/contracts.js'
+import { DRAFT_PACKAGE_ID, DRAFT_PACKAGE_REF } from '../schema/draft.js'
+import type { SchemaEnvironment, SchemaPackage } from '../schema/index.js'
+import { referencedIds, type Store } from '../store/index.js'
+import { mergeImport, previewImport, type ImportReport } from './merge.js'
+
+export type { ImportReport } from './merge.js'
+
+/**
+ * One source draft symbol an import maps (Capsule companion §41.7, Spec §20.16):
+ * `from` is the source's exact reference, `to` a destination symbol of the same
+ * `kind` (`ConceptType` or `PredicateType`).
+ */
+export interface SymbolMapping {
+  kind: 'ConceptType' | 'PredicateType'
+  from: string
+  to: string
+}
+
+/** Options for {@link Session.importCapsule} and {@link CognitiveNexus.importCapsule}. */
+export interface CapsuleImportOptions {
+  /** When `true`, newly imported elements land in `State.QUARANTINED` (§39.2). */
+  isolate?: boolean
+  /** Explicit mappings for any source `kip://local/draft` symbols used (§41.7). */
+  symbols?: readonly SymbolMapping[]
+}
 
 /** How far the provenance walk follows references out from the roots. */
 const DEFAULT_DEPTH = 3
@@ -59,10 +81,7 @@ export function exportCapsule(
     )
   }
   const options = evaluateOptions(command.options, cx)
-  // §40.3's vocabulary, spelled the way §40.3 spells it. An engine that
-  // invented its own words for the same three shapes would make a Capsule's own
-  // manifest unreadable to the destination that has to decide whether to trust
-  // it.
+  // §40.3's vocabulary, spelled the way §40.3 spells it.
   const closure = stringOption(options, 'closure', 'referential')
   if (!['closed', 'referential', 'selective'].includes(closure)) {
     throw errors.unsupportedCapability(
@@ -142,15 +161,60 @@ export function exportCapsule(
     }
     if (isJsonMap(record.governance)) {
       const known = new Set(['classification', 'authority_class', 'policy_ref'])
-      const extra = Object.fromEntries(Object.entries(record.governance).filter(([k]) => !known.has(k)))
-      record.governance = Object.fromEntries(Object.entries(record.governance).filter(([k]) => known.has(k)))
+      const extra = Object.fromEntries(
+        Object.entries(record.governance).filter(([k]) => !known.has(k)),
+      )
+      record.governance = Object.fromEntries(
+        Object.entries(record.governance).filter(([k]) => known.has(k)),
+      )
       if (Object.keys(extra).length) sourceControl[text] = extra
     }
-    try { validateValue({ $ref: 'urn:kip:2.0:schema:element' }, record) }
-    catch {
-      if (closure === 'closed') throw errors.constraintViolation('closed Capsule requires complete, visible canonical element fields')
+    // Wire `urn:kip:2.0:schema:element` models `_system.origin` as
+    // `{principal_id, channel, import_id?}`; convert an imported element's
+    // internal `{import: ...}` stamp into that wire form on re-export.
+    if (
+      isJsonMap(record._system) &&
+      isJsonMap(record._system.origin) &&
+      isJsonMap(record._system.origin.import)
+    ) {
+      const digest = record._system.origin.import.capsule_digest
+      record._system = {
+        ...record._system,
+        origin: {
+          principal_id:
+            cx.auth.principal_id === '' ? 'kip:principal:system' : cx.auth.principal_id,
+          channel: cx.auth.client === '' ? 'import' : cx.auth.client,
+          import_id: typeof digest === 'string' && digest !== '' ? digest : null,
+        },
+      }
+    }
+    if (
+      record.kind === 'evidence' &&
+      record.content_digest === undefined &&
+      isJsonMap(record.payload) &&
+      record.payload.mode === 'inline' &&
+      'inline' in record.payload
+    ) {
+      record.content_digest = `sha256:${sha256Text(canonicalJson(record.payload.inline))}`
+    }
+    try {
+      validateValue({ $ref: 'urn:kip:2.0:schema:element' }, record)
+    } catch {
+      if (closure === 'closed') {
+        throw errors.constraintViolation(
+          'closed Capsule requires complete, visible canonical element fields',
+        )
+      }
       const origin = isJsonMap(record._system) ? record._system.origin : null
-      omitted.push({ id: text, kind: !isJsonMap(record._system) || (isJsonMap(origin) && origin.redacted === true) ? 'redacted' : 'unavailable', locator: { id: text } })
+      omitted.push({
+        id: text,
+        kind:
+          !isJsonMap(record._system) ||
+          (isJsonMap(origin) && (origin.redacted === true || typeof origin.redacted === 'string'))
+            ? 'redacted'
+            : 'unavailable',
+        locator: { id: text },
+      })
       continue
     }
     included.add(text)
@@ -172,15 +236,7 @@ export function exportCapsule(
       })
     }
   }
-  // Code-point order, not locale order and not JavaScript's own `<`: the array
-  // is part of the payload the Capsule digest covers, and an order the Rust
-  // engine — which sorts by UTF-8 bytes — would not produce is a digest
-  // mismatch that reads as tampering.
   externalRefs.sort((a, b2) => compareCodePoints(String(a.id), String(b2.id)))
-  // A `closed` Capsule promises self-containment, so it fails rather than
-  // shipping the promise with a hole in it. §40.3 names the three shapes so a
-  // destination can tell them apart; one that claimed `closed` and carried
-  // ExternalRefs would make the word mean nothing.
   if (closure === 'closed' && externalRefs.length > 0) {
     throw errors.constraintViolation(
       `a "closed" Capsule carries everything it references, and this export ` +
@@ -195,47 +251,36 @@ export function exportCapsule(
   const payload: JsonMap = {
     manifest: { kind: 'snapshot', closure, roots: [...roots].sort() },
     source: { space_id: cx.space, snapshot_seq: space?.seq ?? 0 },
-    // §20.4: the exact refs travel with the records. A Capsule exporting
-    // local names would arrive meaning whatever the destination happens to
-    // call them.
     schema_dependencies: includeSchema ? schemaDependencies(cx, schemaRefs) : [],
     records: Object.values(records).flat(),
-    // §40.1: what the records reference but do not carry is *declared*, not
-    // dropped. A Capsule missing an edge and saying nothing imports as a graph
-    // the destination believes is whole.
     external_refs: externalRefs as unknown as Json,
     blobs: {},
-    handling: Object.keys(sourceControl).length ? { 'anda/source_control': sourceControl } : {},
+    handling: Object.keys(sourceControl).length
+      ? { 'anda/source_control': sourceControl }
+      : {},
   }
 
   return {
-    // The frame discriminator and version are the artifact's contract, not
-    // this engine's label for its own output: `anda_kip`'s `validate_frame`
-    // rejects any other `format` outright, so a Capsule written under a
-    // different name is one the reference engine will not open — which defeats
-    // the only thing a Capsule is for. Spec §37.6 and the Capsule design doc
-    // both spell it `KIP-Cognitive-Capsule` / `2.0`.
     format: 'KIP-Cognitive-Capsule',
     format_version: '2.0-draft',
     payload,
     integrity: {
       content_digest: payloadDigest(payload),
       digest_profile: 'kip-jcs-safe-v1',
-      // No proofs: this engine signs nothing, and an empty proof list is an
-      // honest "unsigned" rather than a claim of provenance.
       signatures: [],
     },
   } as Json
 }
 
 /**
- * Integrity, and only integrity.
- *
- * A matching digest says the artifact is intact. It says nothing about whether
- * its claims are true, and nothing about who wrote it — which is why `signed`
- * is reported separately rather than folded into `valid`.
+ * Parses a Capsule artifact (from JSON text or a JSON object) and validates
+ * its frame against `urn:kip:2.0:schema:capsule`.
  */
-export function verifyCapsule(capsule: Json): Json {
+export function parseCapsule(capsule: Json): {
+  artifact: JsonMap
+  payload: JsonMap
+  integrity: JsonMap
+} {
   const artifact = typeof capsule === 'string' ? parseJsonArtifact(capsule) : capsule
   if (!isJsonMap(artifact)) {
     throw errors.artifactParseError('a Capsule must be a JSON object')
@@ -247,11 +292,40 @@ export function verifyCapsule(capsule: Json): Json {
       'a Capsule needs a `payload` and an `integrity` block',
     )
   }
+  if (
+    artifact.format_version !== '2.0-draft' ||
+    integrity.digest_profile !== 'kip-jcs-safe-v1'
+  ) {
+    throw errors.unsupportedCapability(
+      'Capsule requires format_version 2.0-draft and kip-jcs-safe-v1; older drafts need explicit migration',
+    )
+  }
+  if (artifact.format !== 'KIP-Cognitive-Capsule') {
+    throw errors.capsuleValidationFailed(
+      `expected format "KIP-Cognitive-Capsule", found ${JSON.stringify(artifact.format)}`,
+    )
+  }
+  checkDigestProfile(integrity.content_digest)
+  try {
+    validateValue({ $ref: 'urn:kip:2.0:schema:capsule' }, artifact)
+  } catch (err) {
+    const failure = KipError.from(err)
+    if (failure.code === 'UnsupportedCapability') throw failure
+    throw errors.capsuleValidationFailed(failure.message, failure.details)
+  }
+  return { artifact, payload, integrity }
+}
 
-  if (artifact.format !== 'KIP-Cognitive-Capsule' || artifact.format_version !== '2.0-draft' || integrity.digest_profile !== 'kip-jcs-safe-v1') throw errors.unsupportedCapability('Capsule requires format_version 2.0-draft and kip-jcs-safe-v1; older drafts need explicit migration')
-  validateValue({ $ref: 'urn:kip:2.0:schema:capsule' }, artifact)
+/**
+ * Integrity, and only integrity.
+ *
+ * A matching digest says the artifact is intact. It says nothing about whether
+ * its claims are true, and nothing about who wrote it — which is why `signed`
+ * is reported separately rather than folded into `valid`.
+ */
+export function verifyCapsule(capsule: Json): Json {
+  const { payload, integrity } = parseCapsule(capsule)
   const declared = integrity.content_digest
-  checkDigestProfile(declared)
   const recomputed = payloadDigest(payload)
   if (declared !== recomputed) {
     throw errors.digestMismatch(
@@ -265,23 +339,215 @@ export function verifyCapsule(capsule: Json): Json {
     valid: true,
     content_digest: recomputed,
     digest_profile: integrity.digest_profile ?? null,
-    // An unsigned Capsule proves nothing about who wrote it. Saying so is the
-    // difference between "intact" and "trustworthy".
     signed: proofs.length > 0,
     records: countRecords(payload),
     note: 'a matching digest means the artifact is intact, not that its claims are true',
   } as Json
 }
 
+/**
+ * Rewrites the source draft symbols a Capsule's records use onto the
+ * destination symbols `symbols` maps them to, or `null` when it uses none.
+ *
+ * A source's `kip://local/draft...` vocabulary stays source-namespaced: it is
+ * never matched by name against the destination's draft symbols, and an
+ * unmapped one fails `SchemaPackageUnavailable` naming every unmapped symbol.
+ */
+function mapDraftSymbols(
+  env: SchemaEnvironment,
+  payload: JsonMap,
+  symbols: readonly SymbolMapping[],
+): JsonMap | null {
+  const rawRecords = payload.records
+  if (!Array.isArray(rawRecords)) return null
+  const isDraftRef = (ref: string): boolean =>
+    ref.startsWith(`${DRAFT_PACKAGE_REF}/`) || ref.startsWith(`${DRAFT_PACKAGE_ID}/`)
+  const slots: readonly [string, 'ConceptType' | 'PredicateType'][] = [
+    ['schema_ref', 'ConceptType'],
+    ['predicate_ref', 'PredicateType'],
+  ]
+
+  let mappedPayload: JsonMap | null = null
+  const unmapped = new Set<string>()
+  for (let i = 0; i < rawRecords.length; i += 1) {
+    const record = rawRecords[i]
+    if (!isJsonMap(record)) continue
+    for (const [field, kind] of slots) {
+      const from = record[field]
+      if (typeof from !== 'string' || !isDraftRef(from)) continue
+      const entry = symbols.find((s) => s.kind === kind && s.from === from)
+      if (entry === undefined) {
+        unmapped.add(`${kind} ${from}`)
+        continue
+      }
+      const to = env.resolveSymbolText(kind, entry.to, 'write')
+      if (mappedPayload === null) {
+        mappedPayload = structuredClone(payload)
+      }
+      const targetRecord = (mappedPayload.records as JsonMap[])[i]!
+      targetRecord[field] = to
+    }
+  }
+
+  if (unmapped.size > 0) {
+    const listed = [...unmapped].sort(compareCodePoints).join(', ')
+    throw errors.schemaPackageUnavailable(
+      `this Capsule uses source draft symbols the import does not map: ${listed}; ` +
+        `a source's draft vocabulary is never matched by name, so map each to a ` +
+        `destination symbol of the same kind (§20.16, §41.7)`,
+    )
+  }
+
+  return mappedPayload
+}
+
+/** Package digest excluding `integrity`, matching `EXPORT CAPSULE` (§20.11). */
+function packageDigest(artifact: SchemaPackage): string {
+  const { integrity: _integrity, ...covered } = artifact as unknown as JsonMap
+  return `sha256:${sha256Text(canonicalJson(covered as Json))}`
+}
+
+/** Arguments to {@link importCapsule}. */
+export type ImportCapsuleParams =
+  | {
+      store: Store
+      env: SchemaEnvironment
+      spaceId: string
+      capsule: Json
+      dryRun: true
+      auth: AuthContext
+      isolate?: boolean
+      symbols?: readonly SymbolMapping[]
+    }
+  | {
+      store: Store
+      env: SchemaEnvironment
+      spaceId: string
+      capsule: Json
+      dryRun: false
+      authority: EffectiveAuthority
+      auth: AuthContext
+      isolate?: boolean
+      symbols?: readonly SymbolMapping[]
+    }
+
+/**
+ * Imports (or previews importing) a Capsule into a Space.
+ *
+ * Two-phase by necessity: integrity and every schema reference are verified
+ * before anything is written (§41.2).
+ */
+export function importCapsule(params: ImportCapsuleParams): ImportReport {
+  const { store, env, spaceId, capsule, dryRun } = params
+  const symbols = params.symbols ?? []
+  const isolate = params.isolate === true
+
+  const { payload, integrity } = parseCapsule(capsule)
+  const declared = integrity.content_digest
+  const digest = payloadDigest(payload)
+  if (digest !== declared) {
+    throw errors.digestMismatch(
+      `this Capsule declares the digest ${String(declared)} and its payload ` +
+        `digests to ${digest}; it was modified after it was written, or written ` +
+        `by an engine using a different canonicalization`,
+    )
+  }
+
+  if (isJsonMap(payload.manifest) && payload.manifest.kind === 'delta') {
+    throw errors.unsupportedCapability(
+      'delta Capsule import is not implemented by this engine; export a snapshot Capsule',
+    )
+  }
+
+  // Check `schema_dependencies` (also supporting `schema` if present).
+  const rawDeps = Array.isArray(payload.schema_dependencies)
+    ? payload.schema_dependencies
+    : Array.isArray(payload.schema)
+      ? payload.schema
+      : []
+  for (const dep of rawDeps) {
+    if (!isJsonMap(dep)) continue
+    const packageRef =
+      typeof dep.package_ref === 'string'
+        ? dep.package_ref
+        : typeof dep.package === 'string' && typeof dep.version === 'string'
+          ? `${dep.package}@${dep.version}`
+          : ''
+    if (packageRef === '') continue
+    // Source draft vocabulary is source-namespaced; its symbols are mapped below (§20.16).
+    if (
+      packageRef === DRAFT_PACKAGE_REF ||
+      packageRef === DRAFT_PACKAGE_ID ||
+      packageRef.startsWith(`${DRAFT_PACKAGE_ID}@`)
+    ) {
+      continue
+    }
+    const artifact = env.artifact(packageRef)
+    if (artifact === undefined) {
+      throw errors.schemaPackageUnavailable(
+        `this Capsule's records are bound to ${packageRef}, which is not in this ` +
+          `Space's Schema Environment; install and activate it first — an import ` +
+          `cannot activate schema on the artifact's own say-so`,
+      )
+    }
+    const declaredPkgDigest =
+      typeof dep.content_digest === 'string'
+        ? dep.content_digest
+        : typeof dep.digest === 'string'
+          ? dep.digest
+          : undefined
+    if (declaredPkgDigest !== undefined) {
+      const installedDigest = packageDigest(artifact)
+      if (declaredPkgDigest !== installedDigest) {
+        throw errors.digestMismatch(
+          `this Capsule was written against a ${packageRef} whose digest was ` +
+            `${declaredPkgDigest}, and this Space has ${installedDigest}; the same ` +
+            `version means the same content, so one of them is not what it claims`,
+        )
+      }
+    }
+  }
+
+  const mappedPayload = mapDraftSymbols(env, payload, symbols) ?? payload
+
+  const warnings: string[] = []
+  const proofs = Array.isArray(integrity.signatures) ? integrity.signatures : []
+  if (proofs.length === 0) {
+    warnings.push(
+      'this Capsule is unsigned: its stated source is a claim the destination cannot check',
+    )
+  }
+  warnings.push(
+    'imported records carry no source trust or local standing; destination policies govern their use',
+  )
+
+  if (dryRun) {
+    return previewImport(store, env, mappedPayload, spaceId, digest, warnings)
+  }
+  return mergeImport(
+    store,
+    env,
+    mappedPayload,
+    spaceId,
+    digest,
+    warnings,
+    params.authority,
+    params.auth,
+    isolate,
+  )
+}
+
 // --- helpers ----------------------------------------------------------------
 
 function parse(text: string): ElementId {
-  // Every id in this set came from `formatElementId`, so a failure here is an
-  // engine bug rather than input.
   const [tag, seq] = [text.charAt(0), Number(text.slice(2))]
-  const kind = { C: 'Concept', P: 'Proposition', A: 'Assertion', E: 'Evidence', X: 'Activity' }[
-    tag
-  ]
+  const kind = {
+    C: 'Concept',
+    P: 'Proposition',
+    A: 'Assertion',
+    E: 'Evidence',
+    X: 'Activity',
+  }[tag]
   if (kind === undefined) throw errors.internalError(`unreadable element id ${text}`)
   return { kind: kind as ElementId['kind'], seq }
 }
@@ -339,7 +605,6 @@ function schemaDependencies(cx: MetaContext, refs: ReadonlySet<string>): Json {
   }
   return [...packages].sort().map((reference) => {
     if (reference === DRAFT_PACKAGE_REF) {
-      // DEFINE stores the draft in the Space's Schema Environment at this snapshot.
       const digest = cx.env.artifact(reference)?.integrity?.content_digest
       if (!digest) throw errors.schemaPackageUnavailable(reference)
       return { package_ref: reference, content_digest: digest }
@@ -350,42 +615,26 @@ function schemaDependencies(cx: MetaContext, refs: ReadonlySet<string>): Json {
       throw errors.schemaPackageUnavailable(reference)
     }
     const { integrity: _integrity, ...covered } = row.artifact
-    return { package_ref: reference, content_digest: 'sha256:' + sha256Text(canonicalJson(covered)) }
+    return {
+      package_ref: reference,
+      content_digest: 'sha256:' + sha256Text(canonicalJson(covered)),
+    }
   }) as Json
 }
 
-/**
- * The digest algorithm a Capsule content digest uses.
- *
- * SHA-256 over the native frame excluding integrity, matching
- * `rs/anda_cognitive_nexus::capsule::DIGEST_PROFILE`. A Capsule is the one
- * artifact that leaves this engine and is checked by another, so the algorithm
- * is part of the interoperability contract rather than an engine choice: two
- * implementations hashing the same canonical bytes differently produce
- * different digests for the same cognition, and every cross-engine `VERIFY
- * CAPSULE` then fails for a reason neither side can see.
- *
- * The engine-local digests — Proposition tuple identity, Schema Package
- * content, purge stubs, approval subjects — stay on SHA-256. None of them
- * crosses an engine boundary, and changing them would rewrite every stored
- * `tuple_key`.
- */
+/** The digest algorithm a Capsule content digest uses. */
 export const DIGEST_PROFILE = 'sha256'
 
-function payloadDigest(payload: Json): string {
-  return `${DIGEST_PROFILE}:${sha256Text(canonicalJson({ format: 'KIP-Cognitive-Capsule', format_version: '2.0-draft', payload }))}`
+export function payloadDigest(payload: Json): string {
+  return `${DIGEST_PROFILE}:${sha256Text(
+    canonicalJson({
+      format: 'KIP-Cognitive-Capsule',
+      format_version: '2.0-draft',
+      payload,
+    }),
+  )}`
 }
 
-/**
- * Refuses a Capsule digested under an algorithm this engine cannot compute.
- *
- * Reported as an unsupported profile rather than as a digest mismatch, and the
- * difference matters: a mismatch says *this artifact was modified*, which is an
- * accusation. An artifact written by an engine that hashes its canonical bytes
- * differently is intact and unreadable here, and telling an operator it was
- * tampered with would send them hunting for an attacker that does not exist
- * (§86.4).
- */
 function checkDigestProfile(declared: unknown): void {
   if (typeof declared !== 'string' || !declared.includes(':')) {
     throw errors.capsuleValidationFailed(
@@ -441,46 +690,37 @@ function stringOption(options: JsonMap, name: string, fallback: string): string 
 
 /**
  * Reports what a Capsule artifact contains, without importing it (§63.3).
- *
- * Inspection rather than verification: this is the manifest, the source
- * identity, the schema it was written against and how much of each kind it
- * carries. `VERIFY CAPSULE` is what checks the digest, and the two are kept
- * apart on purpose — describing an artifact must not read as vouching for it.
- *
- * It answers from the parsed artifact alone. Nothing here touches the Space, so
- * an operator can look at a Capsule before deciding whether this Brain should
- * see it at all.
  */
 export function describeCapsule(source: string): Json {
-  const artifact = parseJsonArtifact(source)
-  if (!isJsonMap(artifact)) {
-    throw errors.artifactParseError('a Capsule must be a JSON object')
-  }
-  const payload = isJsonMap(artifact.payload) ? artifact.payload : {}
-  const integrity = isJsonMap(artifact.integrity) ? artifact.integrity : {}
-  const records = isJsonMap(payload.records) ? payload.records : {}
+  const { artifact, payload, integrity } = parseCapsule(source)
+  const rawRecords = Array.isArray(payload.records) ? payload.records : []
+  const countKind = (wireKind: string): number =>
+    rawRecords.filter((r) => isJsonMap(r) && r.kind === wireKind).length
   const proofs = Array.isArray(integrity.signatures) ? integrity.signatures : []
   const externalRefs = Array.isArray(payload.external_refs)
     ? payload.external_refs.length
     : 0
+  const blobs = isJsonMap(payload.blobs)
+    ? Object.keys(payload.blobs).length
+    : Array.isArray(payload.blobs)
+      ? payload.blobs.length
+      : 0
   return {
     format: artifact.format ?? null,
     manifest: payload.manifest ?? null,
     source: payload.source ?? null,
-    schema: payload.schema ?? null,
-    counts: Object.fromEntries(
-      Object.entries(records).map(([kind, list]) => [
-        kind,
-        Array.isArray(list) ? list.length : 0,
-      ]),
-    ),
+    schema: payload.schema_dependencies ?? payload.schema ?? [],
+    counts: {
+      concept: countKind('concept'),
+      proposition: countKind('proposition'),
+      assertion: countKind('assertion'),
+      evidence: countKind('evidence'),
+      activity: countKind('activity'),
+    },
     external_refs: externalRefs,
-    blobs: Array.isArray(payload.blobs) ? payload.blobs.length : 0,
+    blobs,
     integrity: {
       content_digest: integrity.content_digest ?? null,
-      // Stated separately from the digest, because they answer different
-      // questions: the digest says the bytes are intact, a signature would say
-      // who stood behind them, and neither says the claims are true (§37.8).
       signed: proofs.length > 0,
     },
     note:

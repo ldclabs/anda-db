@@ -19,11 +19,20 @@
 
 use anda_cognitive_nexus::{
     CognitiveNexus,
+    exposure::ExposureInput,
+    governance::{
+        AuthContext, SYSTEM_PRINCIPAL,
+        rows::{AuthorityScope, principal_class},
+        store::{GrantDraft, PrincipalDraft},
+    },
     nexus::DEFAULT_SPACE,
     schema::{PackageState, SchemaLock, SchemaPackage},
 };
 use anda_db::database::{AndaDB, DBConfig};
-use anda_kip::{Json, KIP_VERSION, OperationStatus, PreparedRequest, Response, TopLevelStatus};
+use anda_kip::{
+    Json, KIP_VERSION, OperationStatus, PreparedRequest, Response, TopLevelStatus,
+    cognitive::Exposure,
+};
 use object_store::memory::InMemory;
 use regex::Regex;
 use serde::{Deserialize, Deserializer};
@@ -47,19 +56,47 @@ struct Fixture {
     /// Extra Schema Package artifacts to install and activate, inline.
     #[serde(default)]
     packages: Vec<Json>,
+    /// Extra host-provisioned Principals and Space-level action grants.
+    #[serde(default)]
+    principals: Vec<FixturePrincipal>,
     #[serde(default)]
     setup: Vec<Setup>,
     cases: Vec<Case>,
 }
 
-/// A setup step: a bare command, or one whose raw result is captured into
-/// parameters for later steps and cases.
+#[derive(Deserialize)]
+struct FixturePrincipal {
+    principal_id: String,
+    #[serde(default)]
+    actions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct FixtureExposure {
+    element_id: String,
+    exposure: Exposure,
+    snapshot_seq: Json,
+    #[serde(default)]
+    decision_ref: Option<String>,
+    #[serde(default)]
+    recall_ref: Option<String>,
+}
+
+/// A setup step: a bare command, one whose raw result is captured into
+/// parameters for later steps and cases, or host-recorded exposure entries.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Setup {
     Command(String),
+    RecordExposures {
+        record_exposures: Vec<FixtureExposure>,
+        #[serde(default)]
+        principal: Option<String>,
+    },
     Step {
         command: String,
+        #[serde(default)]
+        principal: Option<String>,
         #[serde(default)]
         params: Map<String, Json>,
         /// Parameter name → JSON Pointer into the command's raw result.
@@ -71,6 +108,9 @@ enum Setup {
 #[derive(Deserialize)]
 struct Case {
     name: String,
+    /// Optional authenticated Principal executing this case.
+    #[serde(default)]
+    principal: Option<String>,
     /// The one command, or `None` for a batch case.
     #[serde(default)]
     command: Option<String>,
@@ -183,6 +223,32 @@ async fn open(fixture: &Fixture) -> CognitiveNexus {
             .unwrap();
     }
     nexus.activate_schema(DEFAULT_SPACE, lock).await.unwrap();
+    let gov = nexus.governance();
+    for p in &fixture.principals {
+        gov.ensure_principal(PrincipalDraft {
+            principal_id: p.principal_id.clone(),
+            principal_class: principal_class::AGENT.into(),
+            display_name: p.principal_id.clone(),
+            auth_provider: "conformance".into(),
+            auth_subject: p.principal_id.clone(),
+        })
+        .await
+        .unwrap();
+        if !p.actions.is_empty() {
+            gov.create_grant(
+                GrantDraft {
+                    space_id: DEFAULT_SPACE.into(),
+                    grantee_principal: p.principal_id.clone(),
+                    actions: p.actions.clone(),
+                    scope: AuthorityScope::default(),
+                    ..Default::default()
+                },
+                SYSTEM_PRINCIPAL,
+            )
+            .await
+            .unwrap();
+        }
+    }
     nexus
 }
 
@@ -230,11 +296,27 @@ async fn execute(
     operations: Vec<Json>,
     envelope: &Map<String, Json>,
 ) -> Result<Success, String> {
+    execute_as(nexus, None, operations, envelope).await
+}
+
+async fn execute_as(
+    nexus: &CognitiveNexus,
+    principal: Option<&str>,
+    operations: Vec<Json>,
+    envelope: &Map<String, Json>,
+) -> Result<Success, String> {
     let mut body = json!({"kip": KIP_VERSION, "operations": operations});
     body.as_object_mut().unwrap().extend(envelope.clone());
     let request = PreparedRequest::from_value(body).map_err(|err| err.name().to_string())?;
     let count = request.operations().len();
-    flatten(request.execute(nexus).await, count)
+    let response = match principal {
+        Some(pid) => {
+            let session = nexus.session(AuthContext::principal(pid));
+            request.execute(&session).await
+        }
+        None => request.execute(nexus).await,
+    };
+    flatten(response, count)
 }
 
 fn flatten(response: Response, count: usize) -> Result<Success, String> {
@@ -557,7 +639,7 @@ async fn run_case(
             case.name
         );
     }
-    let success = match execute(nexus, operations, &case.envelope).await {
+    let success = match execute_as(nexus, case.principal.as_deref(), operations, &case.envelope).await {
         Ok(success) => success,
         Err(error) if expected_error == Some(error.as_str()) || alternatives.contains(&error) => {
             return Outcome::Pass;
@@ -625,6 +707,33 @@ fn pointer(value: &Json, path: &str) -> Option<Json> {
     }
 }
 
+fn bind_setup_scalar<'a>(raw: &'a Json, captured: &'a Map<String, Json>) -> &'a Json {
+    if let Some(s) = raw.as_str()
+        && let Some(key) = s.strip_prefix(':')
+        && !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return captured
+            .get(key)
+            .unwrap_or_else(|| panic!("unbound setup parameter {s}"));
+    }
+    raw
+}
+
+fn bind_setup_str(raw: &str, captured: &Map<String, Json>) -> String {
+    if let Some(key) = raw.strip_prefix(':')
+        && !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return captured
+            .get(key)
+            .and_then(Json::as_str)
+            .unwrap_or_else(|| panic!("unbound string setup parameter {raw}"))
+            .to_string();
+    }
+    raw.to_string()
+}
+
 #[tokio::test]
 async fn kip_2_conformance() {
     let dir = fixtures_dir();
@@ -659,17 +768,51 @@ async fn kip_2_conformance() {
         let mut captured = Map::new();
         let mut setup_ok = true;
         for (index, step) in fixture.setup.iter().enumerate() {
-            let (command, params, capture) = match step {
-                Setup::Command(command) => (command, Map::new(), BTreeMap::new()),
+            if let Setup::RecordExposures {
+                record_exposures,
+                principal,
+            } = step
+            {
+                let entries: Vec<ExposureInput> = record_exposures
+                    .iter()
+                    .map(|e| ExposureInput {
+                        element_id: bind_setup_str(&e.element_id, &captured),
+                        exposure: e.exposure,
+                        snapshot_seq: bind_setup_scalar(&e.snapshot_seq, &captured)
+                            .as_u64()
+                            .expect("exposure snapshot_seq must be u64"),
+                        decision_ref: e.decision_ref.as_deref().map(|s| bind_setup_str(s, &captured)),
+                        recall_ref: e.recall_ref.as_deref().map(|s| bind_setup_str(s, &captured)),
+                    })
+                    .collect();
+                let session = match principal.as_deref() {
+                    Some(pid) => nexus.session(AuthContext::principal(pid)),
+                    None => nexus.session(AuthContext::system()),
+                };
+                if let Err(err) = session.record_exposures(DEFAULT_SPACE, entries).await {
+                    report.push(format!(
+                        "{} setup[{index}] record_exposures failed with {}",
+                        fixture.name,
+                        err.name()
+                    ));
+                    setup_ok = false;
+                    break;
+                }
+                continue;
+            }
+            let (command, principal, params, capture) = match step {
+                Setup::Command(command) => (command, None, Map::new(), BTreeMap::new()),
                 Setup::Step {
                     command,
+                    principal,
                     params,
                     capture,
-                } => (command, params.clone(), capture.clone()),
+                } => (command, principal.as_deref(), params.clone(), capture.clone()),
+                Setup::RecordExposures { .. } => unreachable!(),
             };
             let mut merged = captured.clone();
             merged.extend(params);
-            let result = match execute(&nexus, vec![operation(command, &merged)], &Map::new()).await
+            let result = match execute_as(&nexus, principal, vec![operation(command, &merged)], &Map::new()).await
             {
                 Ok(success) => success.result,
                 Err(error) => {

@@ -74,7 +74,7 @@ export const CAPABILITY_REGISTRY: Readonly<Record<string, Json>> = {
   derive_permission: true, // §29.6: derived outputs and dependency contracts are gated
   record_outcome_permission: true, // §29.8
   capsule_export: true, // §63.4
-  capsule_import: false, // §39
+  capsule_import: true, // §39
   capsule_signatures: false, // §37.8
   kip1_migration: false, // §103: no DESCRIBE COMPATIBILITY, no 1.x conversions
   memory_interface: false,
@@ -111,6 +111,7 @@ const SUPPORTED_NAMES: readonly string[] = [
   'historical_read',
   'keyword_search',
   'capsule_export',
+  'capsule_import',
   'client_key_retry',
   'set_retention',
   'structural_core_fields',
@@ -158,7 +159,6 @@ const SUPPORTED_NAMES: readonly string[] = [
 const UNSUPPORTED_NAMES: readonly string[] = [
   'unregistered_permissions',
   'capsule_digest_profiles',
-  'capsule_import',
   'capsule_signatures',
   'historical_search',
   'semantic_search',
@@ -602,6 +602,7 @@ export function capabilities(host: HostCapabilities = {}): Json {
         'VALIDATE KQL',
         'VALIDATE KML',
         'PREVIEW KML',
+        'PREVIEW IMPORT CAPSULE',
         'HISTORY',
         'CHANGES',
         'EXPORT CAPSULE',
@@ -958,14 +959,6 @@ export function capabilities(host: HostCapabilities = {}): Json {
           '{canonical_id: …}. The reference engine has the same gap',
       },
       {
-        capability: 'capsule_import',
-        detail: 'the merge, isolate and restore import modes',
-        reason:
-          'export and verification are built; the semantic merge is not. A ' +
-          'half-built import hands the destination a graph with broken edges ' +
-          'and no way to tell',
-      },
-      {
         capability: 'kip1_migration',
         detail: 'DESCRIBE COMPATIBILITY and the §103 conversions',
         reason:
@@ -998,10 +991,9 @@ export function capabilities(host: HostCapabilities = {}): Json {
         capability: 'capsule_restore_mode',
         detail: 'the "restore" import mode (§39.4)',
         reason:
-          'no import mode is built here at all — see `capsule_import`. Named ' +
-          'separately because the reference engine builds the others and not ' +
-          'this one, so a `requires` block asking about restore gets the same ' +
-          'answer from both',
+          'the "merge" and "isolate" import modes are built (see `capsule_import`), ' +
+          'while the "restore" mode (§39.4) is not; a `requires` block asking ' +
+          'about restore gets the same answer from both reference engines',
       },
 
       {

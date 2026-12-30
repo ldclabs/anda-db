@@ -149,6 +149,42 @@ pub fn export(
                     source_control.insert(id.to_string(), Json::Object(extra));
                 }
             }
+            if rendered["kind"] == "evidence"
+                && rendered.get("content_digest").is_none()
+                && rendered["payload"]["mode"] == "inline"
+                && let Some(inline) = rendered["payload"].get("inline")
+            {
+                let digest = crate::schema::contracts::digest(inline)?;
+                if let Some(object) = rendered.as_object_mut() {
+                    object.insert("content_digest".into(), Json::String(digest));
+                }
+            }
+            if let Some(import_meta) = rendered["_system"]["origin"]
+                .get("import")
+                .and_then(Json::as_object)
+                .cloned()
+                && let Some(system) = rendered["_system"].as_object_mut()
+            {
+                let channel = if cx.auth.client.is_empty() {
+                    "import"
+                } else {
+                    cx.auth.client.as_str()
+                };
+                let import_id = import_meta
+                    .get("capsule_digest")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Json::String(s.to_string()))
+                    .unwrap_or(Json::Null);
+                system.insert(
+                    "origin".into(),
+                    serde_json::json!({
+                        "principal_id": cx.auth.principal_id,
+                        "channel": channel,
+                        "import_id": import_id,
+                    }),
+                );
+            }
             if crate::schema::contracts::validate_value(
                 &serde_json::json!({"$ref":"urn:kip:2.0:schema:element"}),
                 &rendered,
