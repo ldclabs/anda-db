@@ -35,7 +35,9 @@ Storage formats are unchanged.
 4. **`prefers` partitions by kind.** Two preferences compete only within one
    Concept Type and, where that type makes `attributes.kind` immutable, one kind.
 5. Rust hosts matching on `Command` add an arm for `Command::Control`, and code
-   building `WhereClause::BeliefSlot` adds `partition`.
+   building `WhereClause::BeliefSlot` adds `partition`. Matches on
+   `memory::binding::Operation` add `Stage` and `Status`, and a
+   `MemorySessionSnapshot` literal adds `open_captures`.
 
 ### Both engines
 
@@ -45,6 +47,8 @@ Storage formats are unchanged.
 - `kip:memory-default` resolves a conflict by elimination: each rule drops the
   candidates another one prevails over, and the rest go to the next rule. A
   conflict between two scoped claims no longer revives an unscoped default.
+  Candidates that name the same value through merged Concepts compete as one, and
+  `accepted_values` lists that value once.
 - `include_imported`, and `basis.include`, which names the `include_*` options a
   read turned on. They no longer rename the policy to `…+custom`. A derivation
   formed with an option on is `needs_review` for a read without it, and a
@@ -76,9 +80,11 @@ Storage formats are unchanged.
   writer. An element another Principal had already updated before the upgrade
   stays attributed to that Principal.
 - Releasing a merged Concept from quarantine leaves it `merged`.
-- Capsules carry elements written by a session without a client name (their
-  channel reads `unspecified`), and a Literal such as `"A-12"` stays a Literal on
-  import.
+- Capsules carry superseded Assertions, corrected Evidence and merged Concepts,
+  which used to be listed as `unavailable`; import accepts both the `{id}` form
+  they are now written in and a bare id, and restores the merge. They also carry
+  elements written by a session without a client name (their channel reads
+  `unspecified`), and a Literal such as `"A-12"` stays a Literal on import.
 
 ### `anda_cognitive_nexus`
 
@@ -86,6 +92,9 @@ Storage formats are unchanged.
   Space answers as if it did not exist.
 - A `closed` or `referential` Capsule includes the survivor of a merged Concept
   and the other side of a supersession, so it can be imported.
+- Capsules carry Propositions whose object is a Literal, written as a JSON scalar.
+- A record left out of a Capsule for lack of permission is listed as `redacted`,
+  not `unavailable`.
 - A dependency query that fails is charged to the read's budget.
 
 ### `anda_kip`
@@ -97,6 +106,11 @@ Storage formats are unchanged.
 - Memory Interface binding (`anda_kip::memory::binding`): `recall` with
   `mode: "resume"` accepts requests that omit both `query` and `target_ref` for
   deterministic, model-free scoped resume briefings (`KIP2-MIF-022`).
+- The binding also covers the host operations `stage` and `status`
+  (`StageInput`, `StatusInput` and their results). `MemorySession` builds
+  `stage`, `status`, `observe`, `revise`, `feedback` and `forget` requests, and
+  keeps the capture time of an unanswered inline capture across restarts, so a
+  retry sends the same one.
 
 ### `anda_cognitive_nexus_server`
 
@@ -111,6 +125,7 @@ Storage formats are unchanged.
   disagrees with the command is `LanguageMismatch`, as in the Rust engine.
 - Capsule import (`capsule_import`): the host methods `importCapsule` and
   `importCapsuleMapped`, and the `PREVIEW IMPORT CAPSULE` statement.
+- Requires `@ldclabs/kip-lang` 2.6.0 and `ajv` 8.21.0.
 
 ## [anda_db 0.15.0 / anda_kip 0.16.3 / anda_cognitive_nexus 0.17.0] — 2026-12-23
 
