@@ -119,6 +119,9 @@ function checkPayload(operation: KipPayload): ControlOperation | undefined {
   if (operation.command !== undefined && (typeof operation.command !== 'string' || operation.command.trim() === '')) {
     throw new KipError('InvalidRequestEnvelope', "an operation's command must not be empty")
   }
+  if (operation.ast !== undefined && !isJsonMap(operation.ast)) {
+    throw new KipError('InvalidRequestEnvelope', "an operation's ast must be a JSON object")
+  }
   if (operation.language !== undefined && !LANGUAGES.includes(operation.language)) {
     throw new KipError(
       'InvalidRequestEnvelope',

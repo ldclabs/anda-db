@@ -44,8 +44,11 @@ pub(crate) enum Placement {
 /// One eligible Assertion, as world time sees it.
 #[derive(Clone, Debug)]
 pub(crate) struct Timed {
-    /// The Proposition it is about: the candidate value.
+    /// The Proposition it is about.
     pub proposition: ElementId,
+    /// The canonical value key for slot succession; defaults to the Proposition
+    /// id until projection resolves merged objects.
+    pub value: String,
     /// The `functional_by` partition of that value; empty otherwise.
     pub partition: String,
     /// The actor's equality key; empty when none was recorded.
@@ -128,6 +131,7 @@ impl Timed {
         context.dedup();
         Timed {
             proposition,
+            value: proposition.to_string(),
             partition,
             actor: row.asserted_by_key.clone(),
             context: context.join("\u{1f}"),
@@ -193,7 +197,7 @@ pub(crate) fn succeed(rows: &mut [Timed], slot: bool) {
         let is_slot = key.starts_with("slot");
         let disagree = |x: &Timed, y: &Timed| {
             if is_slot {
-                x.proposition != y.proposition
+                x.value != y.value
             } else {
                 x.stance != y.stance
             }

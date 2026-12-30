@@ -1117,7 +1117,9 @@ function previewImportCapsule(
   }
   if (into !== cx.space) {
     const destAuthority = EffectiveAuthority.resolve(cx.store, into, cx.auth)
-    requirePermitted(destAuthority.authorize('read', spaceResource(), cx.auth))
+    if (!isPermitted(destAuthority.authorize('read', spaceResource(), cx.auth).decision)) {
+      throw errors.notFoundOrNotVisible(`no MemorySpace ${into}`)
+    }
   }
   const destEnv =
     into === cx.space

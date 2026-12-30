@@ -844,3 +844,92 @@ async fn a_new_assertion_canonicalizes_its_actor_through_a_merge() {
         "a merged actor keeps accumulating claims under the surviving identity"
     );
 }
+
+#[tokio::test]
+async fn merged_concepts_neither_oppose_nor_succeed_each_other_in_a_slot() {
+    let nexus = nexus("merged_slot_value").await;
+    let pkg = SchemaPackage::parse(
+        &json!({
+            "format": "KIP-Schema-Package",
+            "manifest": { "package_id": "kip://test/complete-slot", "version": "1.0.0" },
+            "definitions": {
+                "concept_types": {
+                    "Service": { "kind": "ConceptType", "description": "A service." },
+                    "State": { "kind": "ConceptType", "description": "A service state." }
+                },
+                "predicates": {
+                    "mode": {
+                        "kind": "PredicateType",
+                        "description": "Exhaustive single-valued mode.",
+                        "functional": true,
+                        "complete": true
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    nexus.install_package(&pkg, "test").await.unwrap();
+    let mut lock = nexus
+        .store
+        .schema_environment(DEFAULT_SPACE)
+        .await
+        .unwrap()
+        .lock;
+    lock.packages
+        .insert("kip://test/complete-slot".into(), "1.0.0".into());
+    lock.states
+        .insert("kip://test/complete-slot".into(), PackageState::Active);
+    nexus.activate_schema(DEFAULT_SPACE, lock).await.unwrap();
+
+    // Two names for one option, asserted by the same actor at two instants,
+    // then merged: neither `complete: true` nor temporal succession may turn
+    // the merged pair against itself.
+    let created = ok(
+        &nexus,
+        r#"MUTATE {
+            CREATE CONCEPT ?svc { TYPE "Service" NAME "api" }
+            CREATE CONCEPT ?old { TYPE "State" NAME "primary" }
+            CREATE CONCEPT ?new { TYPE "State" NAME "active" }
+            CREATE EVIDENCE ?e { SET FIELDS { evidence_class: "observation", payload: "ok", observed_at: "2026-09-01T00:00:00.000Z" } }
+            ENSURE PROPOSITION ?p_old (?svc, "mode", ?old)
+            ENSURE PROPOSITION ?p_new (?svc, "mode", ?new)
+            CREATE ASSERTION ?a_old {
+                SET FIELDS { proposition: ?p_old, asserted_by: ?svc, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-01T00:00:00.000Z" }
+                SET STRUCTURAL { ("evidence", ?e) { role: "support" } }
+            }
+            CREATE ASSERTION ?a_new {
+                SET FIELDS { proposition: ?p_new, asserted_by: ?svc, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-05T00:00:00.000Z" }
+                SET STRUCTURAL { ("evidence", ?e) { role: "support" } }
+            }
+        }"#,
+        json!({}),
+    )
+    .await;
+    ok(
+        &nexus,
+        r#"MERGE CONCEPT :old INTO :new"#,
+        json!({"old": handle(&created, "old"), "new": handle(&created, "new")}),
+    )
+    .await;
+
+    let statuses = ok(
+        &nexus,
+        r#"FIND(?b_old.status, ?b_new.status, ?slot.status, ?slot.accepted_values) WHERE {
+            ?b_old BELIEF (id: :p_old)
+            ?b_new BELIEF (id: :p_new)
+            ?slot BELIEF SLOT (:svc, "mode")
+        } FOR TIME "2026-09-20T00:00:00.000Z""#,
+        json!({
+            "p_old": handle(&created, "p_old"),
+            "p_new": handle(&created, "p_new"),
+            "svc": {"id": handle(&created, "svc")},
+        }),
+    )
+    .await;
+    assert_eq!(
+        statuses,
+        json!([["accepted", "accepted", "accepted", [{"id": handle(&created, "new")}]]])
+    );
+}

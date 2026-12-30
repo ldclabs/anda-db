@@ -844,4 +844,33 @@ describe('Capsule import and PREVIEW IMPORT CAPSULE', () => {
       expect(destination.store.load(dup)!.row.state).toBe(State.MERGED)
     })
   })
+
+  it('keeps PREVIEW IMPORT CAPSULE INTO existence-neutral for unreadable Spaces', async () => {
+    const capsule = await exportFrom('preview-hidden-space', (source) => {
+      source.execute(SEED)
+      return source.describe('EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }')
+    })
+    await withDest('preview-hidden-space', true, (nexus) => {
+      nexus.store.createSpace({
+        ...nexus.store.space(DEFAULT_SPACE)!,
+        space_id: 'hidden-space',
+        name: 'hidden-space',
+        seq: 0,
+        schema_environment_version: 0,
+      })
+      const caller = holding(nexus, 'kip:principal:caller', ['read', 'describe_meta'])
+      const hidden = codeOf(() =>
+        caller.describe('PREVIEW IMPORT CAPSULE :cap INTO "hidden-space"', {
+          cap: JSON.stringify(capsule),
+        }),
+      )
+      const missing = codeOf(() =>
+        caller.describe('PREVIEW IMPORT CAPSULE :cap INTO "no-such-space"', {
+          cap: JSON.stringify(capsule),
+        }),
+      )
+      expect(hidden).toBe('NotFoundOrNotVisible')
+      expect(hidden).toBe(missing)
+    })
+  })
 })

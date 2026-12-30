@@ -187,6 +187,8 @@ describe('structured CONTROL operations', () => {
       {},
       { command: 'DESCRIBE PRIMER', control: read },
       { command: '  ' },
+      { ast: null },
+      { ast: 'not-an-object' },
       { control: { action: 'grant_everything' } },
       { control: { ...read, limit: 0 } },
       { control: { ...read, surprise: 1 } },

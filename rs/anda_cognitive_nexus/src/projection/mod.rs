@@ -1067,7 +1067,8 @@ impl Context<'_> {
                     .filter(|(other, value)| {
                         (slot
                             && def.complete
-                            && frame.partition(**other) == frame.partition(*member))
+                            && frame.partition(**other) == frame.partition(*member)
+                            && frame.value(**other) != frame.value(*member))
                             || group.iter().any(|g| same_object(g, value))
                             || negation.is_some_and(|flag| boolean_object(value) == Some(flag))
                     })
@@ -1122,6 +1123,7 @@ impl Context<'_> {
                             contexts.dedup();
                             let mut timed =
                                 world::Timed::new(&row, *member, frame.partition(*member));
+                            timed.value = frame.value(*member);
                             timed.context = contexts.join("\u{1f}");
                             if let Some(actor) = crate::term::element_reference(&row.asserted_by)
                                 && actor.kind == anda_kip::ElementKind::Concept

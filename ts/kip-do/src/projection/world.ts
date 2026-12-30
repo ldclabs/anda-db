@@ -29,8 +29,10 @@ export type Placement = 'inside' | 'outside' | 'indeterminate'
 
 /** One eligible Assertion, as world time sees it. */
 export interface Timed {
-  /** The Proposition it is about: the candidate value. */
+  /** The Proposition it is about. */
   proposition: string
+  /** The canonical value key for slot succession; defaults to the Proposition id. */
+  value: string
   /** The `functional_by` partition of that value; empty otherwise. */
   partition: string
   /** The actor's equality key; empty when none was recorded. */
@@ -98,6 +100,7 @@ export function timed(row: AssertionRow, proposition: string, partition: string)
   const context = [...new Set(row.context_refs.map((ref) => JSON.stringify(ref)))].sort()
   return {
     proposition,
+    value: proposition,
     partition,
     actor: row.asserted_by_key,
     context: context.join('\u001f'),
@@ -157,7 +160,7 @@ export function succeed(rows: Timed[], slot: boolean): void {
   for (const [key, line] of lines) {
     const isSlot = key.startsWith('slot')
     const disagree = (x: Timed, y: Timed): boolean =>
-      isSlot ? x.proposition !== y.proposition : x.stance !== y.stance
+      isSlot ? x.value !== y.value : x.stance !== y.stance
     // A predecessor narrows a start that was not written exactly.
     const lineStart = new Map<number, Span>()
     for (const r of line) {

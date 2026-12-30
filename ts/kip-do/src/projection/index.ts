@@ -319,7 +319,10 @@ function frameOf(cx: Context, target: ElementId): Frame {
       if (other === member) continue
       const otherId = parseElementId(other)
       const exclusive =
-        (slot && rules.complete && partitionOf(frame, otherId) === partitionOf(frame, parseElementId(member))) ||
+        (slot &&
+          rules.complete &&
+          partitionOf(frame, otherId) === partitionOf(frame, parseElementId(member)) &&
+          (frame.values.get(other) ?? other) !== (frame.values.get(member) ?? member)) ||
         (rules.boolean_completeness && flag !== null && booleanObject(value) === !flag)
       if (exclusive) rivals.push(otherId)
     }
@@ -517,6 +520,7 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
       const contexts = [...new Set(row.context_refs.map((ref) =>
         endpointKey(endpointFromJson(cx.canonicalEndpoint(ref as Json)))))].sort()
       const line = timed(row, key, partitionOf(frame, member))
+      line.value = frame.values.get(key) ?? key
       line.context = contexts.join('\u001f')
       const actor = referencedElement(row.asserted_by as Json)
       if (actor !== null && actor.kind === 'Concept') {

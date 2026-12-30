@@ -469,4 +469,66 @@ describe('the Epistemic Projection', () => {
       ).toEqual(['completed'])
     })
   })
+
+  it('treats merged Concepts as one value under complete slots and temporal succession', async () => {
+    const completePkg: SchemaPackage = {
+      format: 'KIP-Schema-Package',
+      manifest: {
+        package_id: 'kip://conformance/complete-slot',
+        version: '1.0.0',
+        package_ref: 'kip://conformance/complete-slot@1.0.0',
+      },
+      definitions: {
+        predicates: {
+          mode: {
+            kind: 'PredicateType',
+            description: 'Exhaustive single-valued mode.',
+            functional: true,
+            complete: true,
+          },
+        },
+      },
+    }
+    const stub = env.KIP_DB.getByName('proj-merged-complete')
+    await runInDurableObject(stub, (_instance, state) => {
+      const nexus = CognitiveNexus.connect(state.storage)
+      nexus.activatePackages([COGNITIVE_MEMORY, OPTIONS, STATUS_PACKAGE, completePkg])
+      const created = nexus.execute(`MUTATE {
+        CREATE CONCEPT ?svc { TYPE "Service" NAME "api" }
+        CREATE CONCEPT ?old { TYPE "Status" NAME "primary" }
+        CREATE CONCEPT ?new { TYPE "Status" NAME "active" }
+        CREATE EVIDENCE ?e { SET FIELDS { evidence_class: "observation", payload: "ok", observed_at: "2026-09-01T00:00:00.000Z" } }
+        ENSURE PROPOSITION ?p_old (?svc, "mode", ?old)
+        ENSURE PROPOSITION ?p_new (?svc, "mode", ?new)
+        CREATE ASSERTION ?a_old {
+          SET FIELDS { proposition: ?p_old, asserted_by: ?svc, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-01T00:00:00.000Z" }
+          SET STRUCTURAL { ("evidence", ?e) { role: "support" } }
+        }
+        CREATE ASSERTION ?a_new {
+          SET FIELDS { proposition: ?p_new, asserted_by: ?svc, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-05T00:00:00.000Z" }
+          SET STRUCTURAL { ("evidence", ?e) { role: "support" } }
+        }
+      }`).handles
+      nexus.execute('MERGE CONCEPT :old INTO :new', { old: created.old!, new: created.new! })
+      expect(
+        nexus.query(
+          `FIND(?b_old.status, ?b_new.status, ?slot.status, ?slot.accepted_values) WHERE {
+            ?b_old BELIEF (id: :p_old)
+            ?b_new BELIEF (id: :p_new)
+            ?slot BELIEF SLOT (:svc, "mode")
+          } FOR TIME "2026-09-20T00:00:00.000Z"`,
+          { p_old: created.p_old!, p_new: created.p_new!, svc: { id: created.svc! } },
+        ),
+      ).toEqual([['accepted', 'accepted', 'accepted', [{ id: created.new! }]]])
+
+      // A non-string predicate parameter on a partitioned BELIEF SLOT is TypeMismatch,
+      // not SchemaSymbolNotFound.
+      expect(() =>
+        nexus.query('FIND(?slot.status) WHERE { ?slot BELIEF SLOT (:svc, :pred, "editor") }', {
+          svc: { id: created.svc! },
+          pred: 123,
+        }),
+      ).toThrowError(expect.objectContaining({ code: 'TypeMismatch' }))
+    })
+  })
 })

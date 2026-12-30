@@ -119,7 +119,8 @@ export function validateWhere(cx: Context, clauses: readonly WhereClause[], b: R
       pred(pattern.predicate)
       if (pattern.partition != null) {
         const name = 'Literal' in pattern.predicate ? pattern.predicate.Literal : parameterValue(b, pattern.predicate.Param)
-        partitionSelector(cx, String(name), partitionText(pattern.partition, b))
+        if (typeof name !== 'string') throw errors.typeMismatch('a predicate must be a symbol string')
+        partitionSelector(cx, name, partitionText(pattern.partition, b))
       }
       scope.add(pattern.variable)
     } else if ('Search' in clause) {
