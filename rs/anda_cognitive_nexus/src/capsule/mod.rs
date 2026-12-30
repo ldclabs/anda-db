@@ -126,6 +126,16 @@ pub fn export(
             if let Some(object) = rendered.as_object_mut() {
                 object.remove("canonical_subject");
                 object.remove("canonical_object");
+                if object.get("kind").and_then(Json::as_str) == Some("proposition")
+                    && let Some(val) = object
+                        .get("object")
+                        .and_then(Json::as_object)
+                        .filter(|m| m.contains_key("datatype") && m.contains_key("value"))
+                        .and_then(|m| m.get("value"))
+                        .cloned()
+                {
+                    object.insert("object".into(), val);
+                }
             }
             crate::projection::strength::strip(&mut rendered);
             if let Some(governance) = rendered["governance"].as_object_mut() {

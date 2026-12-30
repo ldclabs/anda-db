@@ -682,3 +682,67 @@ async fn an_imported_capsule_re_exports_and_imports_across_multiple_hops() {
     assert_eq!(rep2.counts["assertion"], 1);
     assert_eq!(rep2.counts["evidence"], 1);
 }
+
+#[tokio::test]
+async fn literal_object_propositions_export_and_import_losslessly() {
+    let src = fresh("lit_src", true).await;
+    ok(
+        &src,
+        r#"DEFINE PREDICATE "call_timezone" { description: "Project call timezone." }"#,
+    )
+    .await;
+    ok(
+        &src,
+        r#"MUTATE {
+            CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+            ENSURE PROPOSITION ?p (?alice, "call_timezone", "Meridian zone")
+            CREATE EVIDENCE ?e {
+                SET FIELDS {evidence_class: "user_statement", payload: "Meridian zone", observed_at: "2026-09-07T00:00:00.000Z", content_digest: "sha256:6b21e8800c9f58f979e5cb2cf0ee7eb45a9e2b4b2a9d0b4f82e68bb82a8e7f12"}
+            }
+            CREATE ASSERTION ?a {
+                SET FIELDS {proposition: ?p, asserted_by: ?alice, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"}
+                SET STRUCTURAL { ("evidence", ?e) {role: "support"} }
+            }
+        }"#,
+    )
+    .await;
+    let art = ok(&src, r#"EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }"#).await;
+    let cap = anda_cognitive_nexus::capsule::parse(&art.to_string()).unwrap();
+    assert!(
+        cap.payload.external_refs.is_empty(),
+        "literal-object Proposition must not be dropped to external_refs: {:?}",
+        cap.payload.external_refs
+    );
+    assert_eq!(
+        cap.payload
+            .records
+            .0
+            .iter()
+            .filter(|r| r["kind"] == "proposition")
+            .count(),
+        1
+    );
+
+    let dst = fresh("lit_dst", true).await;
+    ok(
+        &dst,
+        r#"DEFINE PREDICATE "call_timezone" { description: "Project call timezone." }"#,
+    )
+    .await;
+    let rep = dst
+        .system_session()
+        .import_capsule_mapped(
+            DEFAULT_SPACE,
+            &cap,
+            false,
+            &[anda_cognitive_nexus::capsule::SymbolMapping {
+                kind: "PredicateType".into(),
+                from: "kip://local/draft@0.0.0/call_timezone".into(),
+                to: "kip://local/draft@0.0.0/call_timezone".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep.counts["proposition"], 1);
+    assert_eq!(rep.counts["assertion"], 1);
+}
