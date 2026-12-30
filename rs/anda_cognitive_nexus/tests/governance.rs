@@ -2138,13 +2138,9 @@ async fn an_export_carries_only_what_the_caller_could_read() {
     let concepts = capsule["payload"]["records"].as_array().unwrap().clone();
     let names: Vec<&str> = concepts.iter().filter_map(|c| c["name"].as_str()).collect();
     assert!(names.is_empty()); // Origin-redacted records use an ExternalRef in the native Capsule.
-    assert_eq!(
-        capsule["payload"]["external_refs"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let external = capsule["payload"]["external_refs"].as_array().unwrap();
+    assert_eq!(external.len(), 1);
+    assert_eq!(external[0]["kind"], "redacted");
 }
 
 // ---------------------------------------------------------------------------
@@ -4785,6 +4781,42 @@ async fn a_space_is_listed_and_described_only_to_those_who_may_discover_it() {
     let hidden = run_as(&delegated, r#"DESCRIBE SPACE "kip:space:private""#).await;
     assert_eq!(error_code(&hidden), "NotFoundOrNotVisible");
     assert_eq!(listed(&delegated).await, [DEFAULT_SPACE]);
+}
+
+#[tokio::test]
+async fn previewing_an_import_takes_read_authority_in_the_destination() {
+    // The report names what the destination already holds and under which ids.
+    let nexus = stocked("preview_visibility").await;
+    nexus
+        .store
+        .open_or_create_space(anda_cognitive_nexus::store::space::SpaceDraft {
+            space_id: "kip:space:private".into(),
+            owner_principal: SYSTEM_PRINCIPAL.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    two_classified_concepts(&nexus).await;
+    let capsule = run_as(
+        &nexus.system_session(),
+        r#"EXPORT CAPSULE ?c WHERE { ?c CONCEPT {type: "Person"} }"#,
+    )
+    .await
+    .first_result()
+    .unwrap()
+    .to_string();
+    let reader = agent(nexus.governance(), "kip:principal:reader").await;
+    grant(&nexus, &reader, &["read"], AuthorityScope::default()).await;
+    let session = nexus.session(AuthContext::principal(&reader));
+    for (space, code) in [
+        (DEFAULT_SPACE, ""),
+        ("kip:space:private", "NotFoundOrNotVisible"),
+        ("kip:space:absent", "NotFoundOrNotVisible"),
+    ] {
+        let command = format!("PREVIEW IMPORT CAPSULE {capsule:?} INTO {space:?}");
+        let previewed = run_as(&session, &command).await;
+        assert_eq!(error_code(&previewed), code, "{space}: {previewed:#?}");
+    }
 }
 
 #[tokio::test]

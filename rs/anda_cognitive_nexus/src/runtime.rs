@@ -302,6 +302,11 @@ impl Session {
             );
             settings.insert("purpose".into(), record["basis"]["purpose"].clone());
             settings.insert("risk".into(), record["basis"]["risk"].clone());
+            // Judged with the claims the decision said it admitted (§21.12).
+            for option in record["basis"]["include"].as_array().into_iter().flatten() {
+                let option = option.as_str().unwrap_or_default();
+                settings.insert(format!("include_{option}"), Json::Bool(true));
+            }
             let policy = store
                 .projection_policy_at(space, u64::MAX, &settings)
                 .await?;
@@ -316,6 +321,7 @@ impl Session {
                 "context_refs",
                 "purpose",
                 "risk",
+                "include",
             ] {
                 if basis[key] != record["basis"][key] {
                     return Err(KipError::version_conflict(

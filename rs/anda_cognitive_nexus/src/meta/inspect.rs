@@ -23,7 +23,7 @@ use anda_kip::{
 };
 
 use super::Answer;
-use super::describe::{scalar_json, scalar_str, scalar_usize};
+use super::describe::{may_in_space, scalar_json, scalar_str, scalar_usize};
 use crate::id::ElementId;
 use crate::kql::Context;
 use crate::store::history::CursorFamily;
@@ -830,6 +830,11 @@ pub fn preview(
             };
             let source = scalar_str(cx, capsule, "PREVIEW IMPORT CAPSULE")?;
             let into = scalar_str(cx, into, "INTO")?;
+            // The report says which records the destination already holds and
+            // under which ids, so it takes `read` there.
+            if !may_in_space(cx, &into, crate::governance::Permission::Read).await? {
+                return Err(crate::store::space::unknown_space(&into));
+            }
             let parsed = crate::capsule::parse(&source)?;
             // Validation runs against the destination Space, because that is where
             // the schema has to resolve — an artifact that is fine here may be

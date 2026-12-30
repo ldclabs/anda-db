@@ -717,9 +717,15 @@ async fn counts(cx: &mut Context<'_>) -> Result<Json, KipError> {
     Ok(Json::Object(counts))
 }
 
-/// Whether this caller may learn that a Space exists: its authority there, not
-/// in the Space the request runs in, decides (§30.2).
-async fn may_discover_space(cx: &Context<'_>, id: &str) -> Result<bool, KipError> {
+/// Whether this caller holds a permission over a whole Space: its authority
+/// there, not in the Space the request runs in, decides (§30.2).
+///
+/// The request's own Space was authorized before the command ran.
+pub(super) async fn may_in_space(
+    cx: &Context<'_>,
+    id: &str,
+    permission: Permission,
+) -> Result<bool, KipError> {
     if id == cx.space {
         return Ok(true);
     }
@@ -730,13 +736,13 @@ async fn may_discover_space(cx: &Context<'_>, id: &str) -> Result<bool, KipError
     }
     let authority = crate::governance::EffectiveAuthority::resolve(cx.store, id, cx.auth).await?;
     Ok(authority
-        .authorize(Permission::Discover, &ResourceContext::default(), cx.auth)
+        .authorize(permission, &ResourceContext::default(), cx.auth)
         .is_permitted())
 }
 
 async fn space(cx: &mut Context<'_>, id: &str) -> Result<Json, KipError> {
     let row = cx.store.get_space(id).await?;
-    if !may_discover_space(cx, id).await? {
+    if !may_in_space(cx, id, Permission::Discover).await? {
         return Err(crate::store::space::unknown_space(id));
     }
     let mut answer = serde_json::json!({
@@ -773,7 +779,7 @@ async fn spaces(cx: &mut Context<'_>) -> Result<Vec<Json>, KipError> {
             .get_as(id)
             .await
             .map_err(crate::error::db_error)?;
-        if !may_discover_space(cx, &row.space_id).await? {
+        if !may_in_space(cx, &row.space_id, Permission::Discover).await? {
             continue;
         }
         out.push(serde_json::json!({

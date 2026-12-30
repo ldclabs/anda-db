@@ -185,24 +185,16 @@ export function exportCapsule(
       )
       if (Object.keys(extra).length) sourceControl[text] = extra
     }
-    // Wire `urn:kip:2.0:schema:element` models `_system.origin` as
-    // `{principal_id, channel, import_id?}`; convert an imported element's
-    // internal `{import: ...}` stamp into that wire form on re-export.
+    // The wire form of an origin is `{principal_id, channel, import_id?}`. What
+    // an import recorded beside it stays here, and a session without a client
+    // name wrote no channel, which is no reason to drop the record.
     if (
       isJsonMap(record._system) &&
       isJsonMap(record._system.origin) &&
-      isJsonMap(record._system.origin.import)
+      record._system.origin.redacted === undefined
     ) {
-      const digest = record._system.origin.import.capsule_digest
-      record._system = {
-        ...record._system,
-        origin: {
-          principal_id:
-            cx.auth.principal_id === '' ? 'kip:principal:system' : cx.auth.principal_id,
-          channel: cx.auth.client === '' ? 'import' : cx.auth.client,
-          import_id: typeof digest === 'string' && digest !== '' ? digest : null,
-        },
-      }
+      const { import: _import, ...origin } = record._system.origin
+      record._system = { ...record._system, origin: { channel: 'unspecified', ...origin } }
     }
     if (
       record.kind === 'evidence' &&

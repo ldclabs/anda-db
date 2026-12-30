@@ -134,6 +134,77 @@ describe('Nexus host contracts', () => {
       },
     )
   })
+  it('judges a dispatch with the claims its decision admitted', async () => {
+    // §21.12: A-1 was inferred while hypotheses were admitted, so it holds for a
+    // decision that admits them and not for one that does not.
+    await runInDurableObject(
+      env.KIP_DB.getByName('host-dispatch-include'),
+      (_, state) => {
+        const n = CognitiveNexus.connect(state.storage)
+        n.activatePackages([COGNITIVE_MEMORY, OPTIONS])
+        n.execute(SETUP)
+        const wide = `${BELIEF} WITH EPISTEMIC {include_hypothetical: true}`,
+          basisOf = (read: string) =>
+            (n.query(read)[0] as JsonMap).basis as JsonMap,
+          formed = basisOf(wide)
+        n.execute(
+          `MUTATE {
+        CREATE ASSERTION ?a {SET FIELDS {proposition:"P-1",asserted_by:"C-1",mode:"inferred",stance:"support",confidence:0.9}}
+        CREATE ACTIVITY ?work {SET FIELDS {activity_class:"semantic_consolidation",status:"completed"} SET FACET "DependencyBasis" {basis_seq: :seq,groups:[{role:"all_of",pins:[{id:"C-1",version:1}]}],policy_basis: :basis} SET STRUCTURAL {("inputs","C-1") ("outputs",?a)}}
+      }`,
+          { seq: formed.snapshot_seq!, basis: formed },
+        )
+        n.execute(
+          'CREATE CONCEPT ?task {TYPE "SleepTask" SET ATTRIBUTES {task_class:"review_skill",summary:"action",status:"pending"}}',
+        )
+        const s = n.systemSession()
+        s.leaseTask('C-3', 1, '2099-01-01T00:00:00.000Z')
+        const selection = s.putArtifact({ selection: 'no Skill' }, [])
+        const enqueue = (key: string, read: string): JsonMap => {
+          const basis = basisOf(read)
+          const decision = {
+            decision: 'act',
+            retrieved_refs: ['A-1'],
+            used_refs: ['A-1'],
+            applied_revisions: [],
+            basis,
+          }
+          const dependency = {
+            basis_seq: basis.snapshot_seq!,
+            groups: [{ role: 'all_of', pins: [{ id: 'A-1', version: 1 }] }],
+            policy_basis: basis,
+          }
+          const gate = n.execute(
+            `CREATE ACTIVITY ?gate {SET FIELDS {activity_class:"action_gate",status:"completed"} SET FACET "DecisionRecord" ${JSON.stringify(decision)} SET FACET "DependencyBasis" ${JSON.stringify(dependency)} SET STRUCTURAL {("inputs","A-1")}}`,
+          ).handles.gate!
+          const record: Json = {
+            attempt_id: key,
+            decision_ref: gate,
+            applied_revisions: [],
+            trial_ref: null,
+            context: {},
+            environment_digest: digest({}),
+            tool_versions: { test: '1' },
+            selection_policy: { ...selection },
+            preconditions_satisfied: 'yes',
+            started_at: new Date().toISOString(),
+          }
+          const attempt = n.execute(
+            `CREATE ACTIVITY ?attempt {SET FIELDS {activity_class:"action_attempt",status:"completed"} SET FACET "AttemptRecord" ${JSON.stringify(record)} SET STRUCTURAL {("inputs","${gate}")}}`,
+          ).handles.attempt!
+          return s.enqueueDispatch({
+            attempt_ref: attempt,
+            task_ref: 'C-3',
+            fencing_token: 1,
+            supports_idempotency: true,
+            supports_outcome_lookup: false,
+          })
+        }
+        expect(enqueue('wide', wide).version).toBe(1)
+        expect(() => enqueue('plain', BELIEF)).toThrow('prerequisite changed')
+      },
+    )
+  })
   it('keeps external attempt identity and requires the caller current fence on recovery', async () => {
     await runInDurableObject(
       env.KIP_DB.getByName('host-dispatch-recovery'),

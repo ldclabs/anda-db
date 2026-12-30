@@ -657,6 +657,10 @@ export function checkAttentionAttempt(
       context_refs: oldBasis.context_refs!,
       purpose: oldBasis.purpose!,
       risk: oldBasis.risk!,
+      // Judged with the claims the decision said it admitted (§21.12).
+      ...Object.fromEntries(
+        ((oldBasis.include ?? []) as string[]).map((option) => [`include_${option}`, true]),
+      ),
     })
   const cx = new Context(
       store,
@@ -675,6 +679,7 @@ export function checkAttentionAttempt(
     'context_refs',
     'purpose',
     'risk',
+    'include',
   ])
     if (canonicalJson(oldBasis[key]) !== canonicalJson(basis[key]))
       throw errors.versionConflict(

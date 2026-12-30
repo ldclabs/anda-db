@@ -193,6 +193,24 @@ export function blankEnvelope(id: number): Envelope {
   }
 }
 
+/**
+ * The origin a later write leaves on a row: who made that write, beside what
+ * the row keeps for life.
+ *
+ * Those are the engine's own runtime record and the import the element arrived
+ * by. A row that lost the latter to a relabelling or a release from quarantine
+ * would turn an imported outcome into a local grade and an imported claim into
+ * the releaser's own (§41.6, §41.7).
+ */
+export function restampOrigin(previous: JsonMap, origin: JsonMap): JsonMap {
+  const next: JsonMap = { ...origin }
+  for (const member of ['_kip_runtime', 'import', 'import_id']) {
+    const kept = previous[member]
+    if (kept !== undefined) next[member] = kept
+  }
+  return next
+}
+
 /** A Concept — a unit of meaning (Spec §10). */
 export interface ConceptRow extends Envelope {
   /**

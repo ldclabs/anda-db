@@ -1,8 +1,14 @@
 //! Cognitive Capsule tests: export, integrity, and what import refuses.
 
 use anda_cognitive_nexus::{
-    CognitiveNexus,
-    nexus::DEFAULT_SPACE,
+    CognitiveNexus, Element,
+    capsule::{self, SymbolMapping},
+    governance::{
+        AuthContext, SYSTEM_PRINCIPAL,
+        rows::principal_class,
+        store::{GrantDraft, PrincipalDraft},
+    },
+    nexus::{DEFAULT_SPACE, Session},
     schema::{PackageState, SchemaLock, SchemaPackage},
 };
 use anda_db::database::{AndaDB, DBConfig};
@@ -71,7 +77,7 @@ async fn ok(nexus: &CognitiveNexus, command: &str) -> Json {
     response.first_result().cloned().unwrap_or(Json::Null)
 }
 
-async fn with_param(nexus: &CognitiveNexus, command: &str, params: Json) -> anda_kip::Response {
+async fn with_param(nexus: &impl Executor, command: &str, params: Json) -> anda_kip::Response {
     let request = serde_json::from_value::<Request>(json!({
         "kip": "2.0",
         "operations": [{"command": command, "parameters": params}]
@@ -81,6 +87,36 @@ async fn with_param(nexus: &CognitiveNexus, command: &str, params: Json) -> anda
     nexus
         .execute(parsed, &request, &request.operations[0])
         .await
+}
+
+/// A session for a new Principal that holds exactly `actions`, and no client name.
+async fn agent(nexus: &CognitiveNexus, id: &str, actions: &[&str]) -> Session {
+    let gov = nexus.governance();
+    gov.ensure_principal(PrincipalDraft {
+        principal_id: id.into(),
+        principal_class: principal_class::AGENT.into(),
+        display_name: id.into(),
+        auth_provider: "test".into(),
+        auth_subject: id.into(),
+    })
+    .await
+    .unwrap();
+    gov.create_grant(
+        GrantDraft {
+            space_id: DEFAULT_SPACE.into(),
+            grantee_principal: id.into(),
+            actions: actions.iter().map(|a| a.to_string()).collect(),
+            ..Default::default()
+        },
+        SYSTEM_PRINCIPAL,
+    )
+    .await
+    .unwrap();
+    nexus.session(AuthContext::principal(id))
+}
+
+async fn export(nexus: &CognitiveNexus, command: &str) -> anda_kip::Capsule {
+    capsule::parse(&ok(nexus, command).await.to_string()).unwrap()
 }
 
 /// A small graph: Alice prefers dark mode, because she said so.
@@ -864,4 +900,186 @@ async fn superseded_assertions_and_merged_concepts_export_and_import_losslessly(
     let c_arr = canon.as_array().unwrap();
     assert_eq!(c_arr[0][0], dst_dup_id.as_str());
     assert_eq!(c_arr[0][1], merged_row.merged_into.as_str());
+}
+
+#[tokio::test]
+async fn an_imported_claim_is_never_its_importers() {
+    // §41.7: a sharing import transfers no standing. The origin names who ran
+    // the import, which is not who made the claim.
+    let source = seeded("importer_src").await;
+    let artifact = export(&source, "EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }").await;
+    for isolate in [false, true] {
+        let nexus = fresh(&format!("importer_dst_{isolate}"), true).await;
+        let importer = agent(
+            &nexus,
+            "kip:principal:importer",
+            &["import", "read", "update", "retract_own", "quarantine"],
+        )
+        .await;
+        let report = importer
+            .import_capsule(DEFAULT_SPACE, &artifact, isolate)
+            .await
+            .unwrap();
+        if isolate {
+            // A release is a later write to the row, and no way around this.
+            for id in report.mapping.values() {
+                importer
+                    .release_quarantine(DEFAULT_SPACE, id.parse().unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let claim = ok(&nexus, "FIND(?a.id) WHERE { ?a ASSERTION {} }").await[0].clone();
+        let refused = with_param(
+            &importer,
+            r#"TRANSITION :a TO "retracted""#,
+            json!({"a": claim}),
+        )
+        .await;
+        assert_eq!(
+            refused.results[0].error.as_ref().unwrap().code.as_str(),
+            "RetractionNotAuthorized"
+        );
+
+        let again = export(&nexus, "EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }").await;
+        assert_eq!(again.payload.records.0.len(), 5);
+        for record in &again.payload.records.0 {
+            assert_eq!(
+                record["_system"]["origin"],
+                json!({
+                    "principal_id": "kip:principal:importer",
+                    "channel": if isolate { "governance" } else { "import" },
+                    "import_id": artifact.integrity.content_digest,
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_closed_capsule_follows_merges_and_supersessions() {
+    let source = fresh("links_src", true).await;
+    ok(
+        &source,
+        r#"MUTATE {
+            CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+            CREATE CONCEPT ?dup { TYPE "Person" NAME "Alice D." }
+            CREATE CONCEPT ?dark { TYPE "Option" NAME "Dark" }
+            CREATE CONCEPT ?light { TYPE "Option" NAME "Light" }
+            ENSURE PROPOSITION ?p1 (?dup, "prefers", ?dark)
+            ENSURE PROPOSITION ?p2 (?dup, "prefers", ?light)
+            CREATE ASSERTION ?a1 {
+                SET FIELDS {proposition: ?p1, asserted_by: ?dup, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"}
+            }
+            CREATE ASSERTION ?a2 {
+                SET FIELDS {proposition: ?p2, asserted_by: ?dup, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-07T01:00:00.000Z"}
+            }
+            MERGE CONCEPT ?dup INTO ?alice
+        }"#,
+    )
+    .await;
+    ok(&source, r#"TRANSITION "A-1" TO "superseded" BY "A-2""#).await;
+
+    // Either Assertion alone brings the other, and the duplicate its survivor.
+    for root in ["A-1", "A-2"] {
+        let artifact = export(
+            &source,
+            &format!(
+                r#"EXPORT CAPSULE ?a WHERE {{ ?a ASSERTION {{id: {root:?}}} }} WITH {{closure: "closed"}}"#
+            ),
+        )
+        .await;
+        let nexus = fresh(&format!("links_dst_{}", &root[2..]), true).await;
+        let report = nexus
+            .system_session()
+            .import_capsule(DEFAULT_SPACE, &artifact, true)
+            .await
+            .unwrap();
+        assert_eq!(report.counts["assertion"], 2, "{root}");
+        assert_eq!(report.counts["concept"], 4, "{root}");
+
+        // Released, the duplicate is merged again rather than a second Alice.
+        let source_id = artifact
+            .payload
+            .records
+            .0
+            .iter()
+            .find(|record| record["name"] == "Alice D.")
+            .and_then(|record| record["id"].as_str())
+            .unwrap();
+        let id = report.mapping[source_id].parse().unwrap();
+        nexus
+            .system_session()
+            .release_quarantine(DEFAULT_SPACE, id)
+            .await
+            .unwrap();
+        let Element::Concept(row) = nexus.store.get_element(id).await.unwrap() else {
+            panic!("{id} is a Concept");
+        };
+        assert_eq!(row.state, "merged");
+    }
+}
+
+#[tokio::test]
+async fn a_literal_that_reads_like_an_element_id_stays_a_literal() {
+    let define = r#"DEFINE PREDICATE "ticket" {description: "The ticket the subject works on."}"#;
+    let source = fresh("ticket_src", true).await;
+    ok(&source, define).await;
+    let made = with_param(
+        &source,
+        r#"MUTATE {
+            CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+            ENSURE PROPOSITION ?p (?alice, "ticket", :ticket)
+        }"#,
+        json!({"ticket": {"value": "A-12"}}),
+    )
+    .await;
+    assert_eq!(made.status, TopLevelStatus::Succeeded, "{:?}", made.error);
+    let artifact = export(
+        &source,
+        r#"EXPORT CAPSULE ?p WHERE { ?p (?s, "ticket", ?o) }"#,
+    )
+    .await;
+
+    let nexus = fresh("ticket_dst", true).await;
+    ok(&nexus, define).await;
+    let ticket = "kip://local/draft@0.0.0/ticket";
+    nexus
+        .system_session()
+        .import_capsule_mapped(
+            DEFAULT_SPACE,
+            &artifact,
+            false,
+            &[SymbolMapping {
+                kind: "PredicateType".into(),
+                from: ticket.into(),
+                to: ticket.into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ok(&nexus, r#"FIND(?p.object) WHERE { ?p (?s, "ticket", ?o) }"#).await,
+        json!(["A-12"])
+    );
+}
+
+#[tokio::test]
+async fn a_writer_without_a_client_name_can_be_exported() {
+    let nexus = fresh("no_client", true).await;
+    let writer = agent(&nexus, "kip:principal:writer", &["create"]).await;
+    let made = with_param(
+        &writer,
+        r#"CREATE CONCEPT ?a { TYPE "Person" NAME "Alice" }"#,
+        json!({}),
+    )
+    .await;
+    assert_eq!(made.status, TopLevelStatus::Succeeded, "{:?}", made.error);
+
+    let artifact = export(&nexus, "EXPORT CAPSULE ?a WHERE { ?a CONCEPT {} }").await;
+    assert_eq!(
+        artifact.payload.records.0[0]["_system"]["origin"],
+        json!({"principal_id": "kip:principal:writer", "channel": "unspecified"})
+    );
 }

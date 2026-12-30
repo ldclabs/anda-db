@@ -674,8 +674,7 @@ fn unsupported_prose() -> Json {
 /// requirement.
 ///
 /// `KIP-CognitiveMemory` is not claimed: GradingState and the lineage fields
-/// are refused on write but not computed on read, and selection dependencies
-/// (§57.7) are not evaluated.
+/// are refused on write but not computed on read.
 pub const CONFORMANCE_PROFILES: &[anda_kip::ConformanceProfile] =
     &[anda_kip::ConformanceProfile::Core];
 

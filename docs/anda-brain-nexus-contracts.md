@@ -32,7 +32,7 @@ The Rust `anda_kip::cognitive` module and TypeScript package root export `Artifa
 | Validate erasure plan | `validate_erasure_plan(space, plan)` | `validateErasurePlan(plan, space?)` |
 | Reconcile dispatch with outcome | `reconcile_dispatch(space, attempt_id, expected, outcome_ref)` | `reconcileDispatch(attemptId, expected, outcomeRef, space?)` |
 | Promote a draft symbol (`manage_schema`) | `promote_draft_symbol(space, kind, from, to)` | `promoteDraftSymbol(kind, from, to, space?)` |
-| Import a Capsule mapping source draft symbols (Rust only) | `import_capsule_mapped(space, capsule, isolate, symbols)` | — |
+| Import a Capsule mapping source draft symbols (`import`) | `import_capsule_mapped(space, capsule, isolate, symbols)` | `importCapsuleMapped(space, capsule, isolate, symbols)` |
 
 `repair_recording`, `read_exposures`, `promote_draft` and quarantine can also be sent as `{"language": "CONTROL", "control": {"action": …}}` operations (§73.2), with idempotency keys and Receipts. `DESCRIBE CAPABILITIES` lists the served actions under `control_operations`. Such payloads come from host code, never from a model.
 

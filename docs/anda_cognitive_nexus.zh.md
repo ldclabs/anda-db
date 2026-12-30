@@ -404,6 +404,8 @@ Nexus 通过 `corrects` 和 `corrected_by` 索引查找证据更正关系，即�
 
 源端 Space 本地的 `key` **绝不导入**：不同 Space 中的 `person:alice` 完全可能是两个完全不同的人。
 
+`_system.origin` 记录执行导入的 Principal 和 `import_id`，之后的写入会保留 `import_id`。导入不会带来对主张的处置权：导入者不能以作者身份撤回或取代它；导入的 outcome 也永远不算本地评分依据，解除隔离后也一样。
+
 ---
 
 ## 12. 历史时序（History）

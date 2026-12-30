@@ -86,6 +86,10 @@ export function dependencyValidity(cx: Context, element: Element, policy: Policy
       if (canonicalJson(old[coordinate]) !== canonicalJson(basis[coordinate])) absorb(result, issue(1, 'dependency computation policy changed'))
     }
     if (!(old.context_refs as string[]).every((r) => (basis.context_refs as string[]).includes(r))) absorb(result, issue(1, 'dependency context mismatch'))
+    // What the derivation admitted, this read has to admit too: otherwise a conclusion over imports
+    // or hypotheses reads as one without them (§21.12).
+    const options = (basis.include ?? []) as string[]
+    if (!((old.include ?? []) as string[]).every((option) => options.includes(option))) absorb(result, issue(1, 'dependency admits claims this read leaves out'))
     if (typeof old.next_invalid_at === 'string') {
       try {
         const boundary = normalizeTime(old.next_invalid_at, 'next_invalid_at')

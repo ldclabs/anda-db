@@ -231,6 +231,21 @@ impl Context<'_> {
         {
             result.absorb(Validity::issue(1, "dependency context mismatch"));
         }
+        // What the derivation admitted, this read has to admit too: otherwise a
+        // conclusion over imports or hypotheses reads as one without them
+        // (§21.12).
+        if let Some(admitted) = contract["policy_basis"]["include"].as_array()
+            && !admitted.iter().all(|option| {
+                basis["include"]
+                    .as_array()
+                    .is_some_and(|options| options.contains(option))
+            })
+        {
+            result.absorb(Validity::issue(
+                1,
+                "dependency admits claims this read leaves out",
+            ));
+        }
         if let Some(boundary) = contract["policy_basis"]["next_invalid_at"].as_str() {
             match crate::time::normalize(boundary, "next_invalid_at") {
                 Ok(normalized) if at >= normalized.as_str() => {

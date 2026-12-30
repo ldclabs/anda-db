@@ -28,6 +28,7 @@ export {
   planeCounter,
   planesFromJson,
   planesToJson,
+  restampOrigin,
   schemaRefOf,
   symbolLocalName,
   type ActivityRow,

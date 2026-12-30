@@ -714,13 +714,16 @@ impl Transaction {
     /// A moderator who holds neither may exclude the Assertion from recall, but
     /// must not record it as *the source having retracted* — that would be the
     /// engine stating something about the source that never happened, which is
-    /// the dishonesty §14.1 exists to forbid.
+    /// the dishonesty §14.1 exists to forbid. Importing is not writing it either:
+    /// an imported claim's origin names the Principal that ran the import, who
+    /// gains no standing over it (§41.7).
     pub fn may_represent_assertion(&self, row: &AssertionRow) -> bool {
-        let wrote_it = row
-            .origin
-            .get("principal_id")
-            .and_then(Json::as_str)
-            .is_some_and(|principal| principal == self.auth.principal_id);
+        let wrote_it = row.origin.get("import").is_none()
+            && row
+                .origin
+                .get("principal_id")
+                .and_then(Json::as_str)
+                .is_some_and(|principal| principal == self.auth.principal_id);
         wrote_it || self.authority.is_bound_to_actor(&row.asserted_by_key)
     }
 
@@ -1496,11 +1499,7 @@ impl Transaction {
                 // here and who wrote it — and the version log that would
                 // otherwise answer that has just been destroyed.
                 if !keep_origin {
-                    let runtime = row.origin.get("_kip_runtime").cloned();
-                    row.origin = self.cx.origin.clone();
-                    if let Some(runtime) = runtime {
-                        row.origin["_kip_runtime"] = runtime;
-                    }
+                    row.origin = crate::store::write::restamp_origin(&row.origin, &self.cx.origin);
                 }
                 if is_new {
                     row.created_at = self.cx.at.clone();

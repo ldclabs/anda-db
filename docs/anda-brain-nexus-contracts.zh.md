@@ -45,7 +45,7 @@ Rust 的 `anda_kip::cognitive` 和 TypeScript 包根导出 `ArtifactPin`、
 | 验证清除报告 | `validate_erasure_plan(space, plan)` | `validateErasurePlan(plan, space?)` |
 | 用观察结果完成对账 | `reconcile_dispatch(space, attempt_id, expected, outcome_ref)` | `reconcileDispatch(attemptId, expected, outcomeRef, space?)` |
 | 晋升草稿符号（`manage_schema`） | `promote_draft_symbol(space, kind, from, to)` | `promoteDraftSymbol(kind, from, to, space?)` |
-| 导入 Capsule 并映射源草稿符号（仅 Rust） | `import_capsule_mapped(space, capsule, isolate, symbols)` | — |
+| 导入 Capsule 并映射源草稿符号（`import`） | `import_capsule_mapped(space, capsule, isolate, symbols)` | `importCapsuleMapped(space, capsule, isolate, symbols)` |
 
 `repair_recording`、`read_exposures`、`promote_draft` 与隔离（quarantine）也可以作为 `{"language": "CONTROL", "control": {"action": …}}` 操作发送（§73.2），支持幂等键并返回 Receipt。`DESCRIBE CAPABILITIES` 在 `control_operations` 中列出可用的 action。这类载荷由宿主代码构造，不能由模型填写。
 

@@ -21,7 +21,11 @@
  */
 
 import { errors } from '../errors.js'
-import type { AuthContext, EffectiveAuthority } from '../governance/index.js'
+import {
+  SYSTEM_PRINCIPAL,
+  type AuthContext,
+  type EffectiveAuthority,
+} from '../governance/index.js'
 import {
   formatElementId,
   tryParseElementId,
@@ -376,7 +380,12 @@ export function mergeImport(
   }
 
   const source = isJsonMap(payload.source) ? payload.source : {}
+  // The import's own origin (§15.7, §41.6), beside the engine's record of what
+  // was imported.
   const origin: JsonMap = {
+    principal_id: auth.principal_id === '' ? SYSTEM_PRINCIPAL : auth.principal_id,
+    channel: auth.client === '' ? 'import' : auth.client,
+    import_id: digest,
     import: {
       capsule_digest: digest,
       source_space:
@@ -743,6 +752,13 @@ function rewriteStructural(
   return out
 }
 
+/**
+ * Reads a tuple endpoint and rewrites it if it names a local element.
+ *
+ * A record spells a reference as an object (§8.1), so a bare scalar is a
+ * Literal even when it reads like an element id: a ticket called "A-12" is not
+ * Assertion 12.
+ */
 function endpoint(
   value: Json | undefined,
   mapping: ReadonlyMap<string, ElementId>,
@@ -751,7 +767,7 @@ function endpoint(
   if (value === undefined) {
     throw errors.capsuleValidationFailed(`a record is missing its ${what}`)
   }
-  return endpointFromJson(rewriteReference(value, mapping, what))
+  return endpointFromJson(isJsonMap(value) ? rewriteReference(value, mapping, what) : value)
 }
 
 function referenceId(

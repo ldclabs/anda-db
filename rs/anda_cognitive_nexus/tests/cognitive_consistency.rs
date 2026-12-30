@@ -408,3 +408,51 @@ async fn selection_dependencies_invalidate_on_new_opposition_and_new_blocker() {
     assert_eq!(a1_version, serde_json::json!([[1, "active"]]));
     let _ = basis;
 }
+
+#[tokio::test]
+async fn a_derivation_over_an_include_option_is_not_current_without_it() {
+    // §21.12: the option leaves the policy its name, so the basis is what tells
+    // the two reads apart.
+    let nexus = fresh("dependency_include").await;
+    ok(&nexus, SETUP, Json::Null).await;
+    ok(
+        &nexus,
+        r#"CREATE ASSERTION ?a {
+            SET FIELDS {proposition: "P-1", asserted_by: "C-1", stance: "support", mode: "hypothetical", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"}
+            SET STRUCTURAL {("evidence", "E-1") {role: "support"}}
+        }"#,
+        Json::Null,
+    )
+    .await;
+    let wide = "WITH EPISTEMIC {include_hypothetical: true}";
+    let belief = ok(&nexus, &format!("{BELIEF} {wide}"), Json::Null).await[0].clone();
+    assert_eq!(belief["status"], "accepted");
+    ok(
+        &nexus,
+        r#"MUTATE {
+            CREATE CONCEPT ?i { TYPE "Insight" NAME "likes tea" SET ATTRIBUTES {summary: "Ada likes tea"} }
+            CREATE ACTIVITY ?work {
+                SET FIELDS {activity_class: "semantic_consolidation", status: "completed"}
+                SET FACET "DependencyBasis" {basis_seq: :seq, groups: [{role: "all_of", pins: [{id: "A-1", version: 1}]}], policy_basis: :basis}
+                SET STRUCTURAL {("inputs", "A-1") ("outputs", ?i)}
+            }
+        }"#,
+        serde_json::json!({"seq": belief["basis"]["snapshot_seq"], "basis": belief["basis"]}),
+    )
+    .await;
+
+    let status =
+        r#"FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "likes tea"} }"#;
+    // A read that admits as much, or more, still holds it.
+    let wider = "WITH EPISTEMIC {include_hypothetical: true, include_imported: true}";
+    for options in [wide, wider] {
+        assert_eq!(
+            ok(&nexus, &format!("{status} {options}"), Json::Null).await,
+            serde_json::json!(["current"])
+        );
+    }
+    assert_eq!(
+        ok(&nexus, status, Json::Null).await,
+        serde_json::json!(["needs_review"])
+    );
+}

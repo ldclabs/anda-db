@@ -1476,54 +1476,67 @@ impl<'a> Context<'a> {
                 frame_cache: BTreeMap::new(),
                 selector_depth: self.selector_depth + 1,
             };
+            let projected = sub.run_selector(query).await;
+            // Charged whether or not it answered. The caller reads a failure as
+            // `unverifiable` and goes on, so a selector that ran out would
+            // otherwise leave the next one a full budget.
+            self.budget = sub.budget;
+            self.solution_budget = sub.solution_budget;
+            projected
+        })
+    }
+
+    /// The query itself, in the context [`Self::evaluate_selector`] built for it.
+    fn run_selector<'s>(
+        &'s mut self,
+        query: &'s KqlQuery,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Projected, KipError>> + Send + 's>> {
+        Box::pin(async move {
             if let Some(block) = &query.epistemic {
-                let settings = crate::projection::settings_of(block, |name| sub.param_ref(name))?;
+                let settings = crate::projection::settings_of(block, |name| self.param_ref(name))?;
                 if !settings.is_empty() {
                     let mut overridden = self
                         .store
                         .projection_policy_at(&self.space, self.pinned_seq, &settings)
                         .await?;
-                    sub.resolve_projection_context(&mut overridden).await?;
-                    sub.policy = overridden;
+                    self.resolve_projection_context(&mut overridden).await?;
+                    self.policy = overridden;
                 }
             }
             let valid_at = match &query.for_time {
                 Some(for_time) => {
                     let value = match for_time {
                         Scalar::Literal(literal) => Json::from(literal.clone()),
-                        Scalar::Param(name) => sub.param_ref(name)?,
+                        Scalar::Param(name) => self.param_ref(name)?,
                     };
                     let Json::String(ts) = value else {
                         return Err(KipError::type_mismatch(
                             "FOR TIME takes an RFC 3339 timestamp",
                         ));
                     };
-                    sub.at = crate::time::normalize(&ts, "FOR TIME")?;
-                    Some(sub.at.clone())
+                    self.at = crate::time::normalize(&ts, "FOR TIME")?;
+                    Some(self.at.clone())
                 }
                 None => None,
             };
             let visible =
-                validation::validate_block(&mut sub, &query.where_clauses, &Default::default())?;
-            validation::validate_projection(&sub, query, &visible)?;
+                validation::validate_block(self, &query.where_clauses, &Default::default())?;
+            validation::validate_projection(self, query, &visible)?;
             let limit = query
                 .limit
                 .as_ref()
-                .map(|value| scalar_usize(&sub, value, "LIMIT"))
+                .map(|value| scalar_usize(self, value, "LIMIT"))
                 .transpose()?;
-            let solutions = sub.solve_at(query, valid_at.as_deref()).await?;
-            sub.warm(&solutions).await?;
-            let projected = sub.project(
+            let solutions = self.solve_at(query, valid_at.as_deref()).await?;
+            self.warm(&solutions).await?;
+            self.project(
                 solutions,
                 &query.find_clause,
                 query.order_by.as_ref(),
                 limit,
                 0,
-                sub.pinned_seq,
-            )?;
-            self.budget = sub.budget;
-            self.solution_budget = sub.solution_budget;
-            Ok(projected)
+                self.pinned_seq,
+            )
         })
     }
 }

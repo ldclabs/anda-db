@@ -36,6 +36,7 @@ pub mod merge;
 
 use crate::id::ElementId;
 use crate::kql::Context;
+use crate::store::Element;
 
 /// The format tag this engine writes and accepts.
 pub const FORMAT: &str = "KIP-Cognitive-Capsule";
@@ -107,7 +108,7 @@ pub fn export(
         let mut included = BTreeSet::new();
         let mut source_control = Map::new();
         for id in &ids {
-            let Some(_) = cx.load(*id).await? else {
+            let Some(element) = cx.load(*id).await? else {
                 continue;
             };
             // The redacted view, for the same reason SEARCH uses it: a field the
@@ -126,16 +127,6 @@ pub fn export(
             if let Some(object) = rendered.as_object_mut() {
                 object.remove("canonical_subject");
                 object.remove("canonical_object");
-                if object.get("kind").and_then(Json::as_str) == Some("proposition")
-                    && let Some(val) = object
-                        .get("object")
-                        .and_then(Json::as_object)
-                        .filter(|m| m.contains_key("datatype") && m.contains_key("value"))
-                        .and_then(|m| m.get("value"))
-                        .cloned()
-                {
-                    object.insert("object".into(), val);
-                }
                 if let Some(merged) = object.get("merged_into").and_then(Json::as_str) {
                     if merged.is_empty() {
                         object.remove("merged_into");
@@ -188,32 +179,7 @@ pub fn export(
                     object.insert("content_digest".into(), Json::String(digest));
                 }
             }
-            if let Some(import_meta) = rendered["_system"]["origin"]
-                .get("import")
-                .and_then(Json::as_object)
-                .cloned()
-                && let Some(system) = rendered["_system"].as_object_mut()
-            {
-                let channel = if cx.auth.client.is_empty() {
-                    "import"
-                } else {
-                    cx.auth.client.as_str()
-                };
-                let import_id = import_meta
-                    .get("capsule_digest")
-                    .and_then(Json::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| Json::String(s.to_string()))
-                    .unwrap_or(Json::Null);
-                system.insert(
-                    "origin".into(),
-                    serde_json::json!({
-                        "principal_id": cx.auth.principal_id,
-                        "channel": channel,
-                        "import_id": import_id,
-                    }),
-                );
-            }
+            complete_origin(&mut rendered, element.envelope().origin);
             if crate::schema::contracts::validate_value(
                 &serde_json::json!({"$ref":"urn:kip:2.0:schema:element"}),
                 &rendered,
@@ -227,8 +193,8 @@ pub fn export(
                 }
                 omitted.push(ExternalRef {
                     reference: id.to_string(),
-                    kind: if rendered["_system"]["origin"]["redacted"] == true
-                        || rendered.get("_system").is_none()
+                    kind: if rendered.get("_system").is_none()
+                        || !rendered["_system"]["origin"]["redacted"].is_null()
                     {
                         ExternalRefKind::Redacted
                     } else {
@@ -252,7 +218,7 @@ pub fn export(
             let Some(element) = cx.load(*id).await? else {
                 continue;
             };
-            for referenced in element.references() {
+            for referenced in record_references(&element) {
                 if included.contains(&referenced) {
                     continue;
                 }
@@ -367,7 +333,7 @@ fn expand(
                 let Some(element) = cx.load(id).await? else {
                     continue;
                 };
-                for referenced in element.references() {
+                for referenced in record_references(&element) {
                     if seen.insert(referenced) {
                         next.push(referenced);
                     }
@@ -381,6 +347,54 @@ fn expand(
         }
         Ok(seen)
     })
+}
+
+/// Every element an exported record names: its references, and the links a
+/// merge or a supersession left on it.
+///
+/// [`Element::references`] leaves those links out because an element does not
+/// rest on what replaced it. The record still carries them, and import refuses
+/// one whose target is missing (§40.3).
+fn record_references(element: &Element) -> Vec<ElementId> {
+    let mut out = element.references();
+    match element {
+        Element::Concept(row) => out.extend(row.merged_into.parse::<ElementId>().ok()),
+        Element::Assertion(row) => out.extend(
+            row.supersedes
+                .iter()
+                .chain(&row.superseded_by)
+                .filter_map(|id| id.parse::<ElementId>().ok()),
+        ),
+        _ => {}
+    }
+    out
+}
+
+/// Gives an exported record's origin the members its wire form requires (§6.2).
+///
+/// A session without a client name records no channel, and an import made before
+/// the engine stamped its importer records none of them. Neither is a reason for
+/// the record to drop out of the Capsule.
+fn complete_origin(rendered: &mut Json, stored: &Json) {
+    let Some(origin) = rendered
+        .pointer_mut("/_system/origin")
+        .and_then(Json::as_object_mut)
+        .filter(|origin| !origin.contains_key("redacted"))
+    else {
+        return;
+    };
+    if let Some(import) = stored.get("import") {
+        origin
+            .entry("principal_id")
+            .or_insert_with(|| crate::governance::SYSTEM_PRINCIPAL.into());
+        origin.entry("channel").or_insert_with(|| "import".into());
+        origin
+            .entry("import_id")
+            .or_insert_with(|| import["capsule_digest"].clone());
+    }
+    origin
+        .entry("channel")
+        .or_insert_with(|| "unspecified".into());
 }
 
 fn collect_schema_refs(rendered: &Json, into: &mut BTreeSet<String>) {
@@ -838,6 +852,30 @@ mod tests {
             hex::encode(Sha256::digest(canonical.as_bytes())),
             "7dc21a89f1745504bba876135b251f50788665c2e1926be12ca6f0186904d4e8"
         );
+    }
+
+    #[test]
+    fn an_exported_origin_has_every_required_member() {
+        let complete = |origin: Json, stored: Json| {
+            let mut record = serde_json::json!({"_system": {"origin": origin}});
+            complete_origin(&mut record, &stored);
+            record["_system"]["origin"].clone()
+        };
+        // Imported by an engine that recorded only what the import was.
+        assert_eq!(
+            complete(
+                serde_json::json!({}),
+                serde_json::json!({"import": {"capsule_digest": "sha256:00"}}),
+            ),
+            serde_json::json!({
+                "principal_id": crate::governance::SYSTEM_PRINCIPAL,
+                "channel": "import",
+                "import_id": "sha256:00",
+            })
+        );
+        // A withheld origin stays withheld.
+        let redacted = serde_json::json!({"redacted": "read_raw_origin"});
+        assert_eq!(complete(redacted.clone(), serde_json::json!({})), redacted);
     }
 
     #[test]

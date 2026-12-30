@@ -117,6 +117,14 @@ async function withDest(
   })
 }
 
+/** A session for a new Principal that holds exactly `actions`, and no client name. */
+function holding(nexus: CognitiveNexus, id: string, actions: string[]) {
+  const gov = nexus.store.governance
+  gov.ensurePrincipal({ principal_id: id })
+  gov.createGrant({ space_id: DEFAULT_SPACE, grantee_principal: id, actions }, SYSTEM_PRINCIPAL)
+  return nexus.session(principalAuth(id))
+}
+
 describe('Capsule import and PREVIEW IMPORT CAPSULE', () => {
   it('round-trips EXPORT CAPSULE into another Space under destination identity', async () => {
     const capsule = await exportFrom('roundtrip', (source) => {
@@ -742,4 +750,98 @@ describe('Capsule import and PREVIEW IMPORT CAPSULE', () => {
         expect(canon[0]![1]).toBe(dstAliceId)
       })
     })
+
+  it('keeps a Literal that reads like an element id', async () => {
+    const define = (nexus: CognitiveNexus) =>
+      nexus.execute('DEFINE PREDICATE "ticket" {description: "The ticket the subject works on."}')
+    const capsule = await exportFrom('id-like-literal', (source) => {
+      define(source)
+      source.execute(`MUTATE {
+        CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+        ENSURE PROPOSITION ?p (?alice, "ticket", "A-12")
+      }`)
+      return source.describe('EXPORT CAPSULE ?p WHERE { ?p (?s, "ticket", ?o) }')
+    })
+    await withDest('id-like-literal', true, (destination) => {
+      define(destination)
+      const ticket = 'kip://local/draft@0.0.0/ticket'
+      destination.systemSession().importCapsuleMapped(DEFAULT_SPACE, capsule, false, [
+        { kind: 'PredicateType', from: ticket, to: ticket },
+      ])
+      expect(destination.query('FIND(?p.object) WHERE { ?p (?s, "ticket", ?o) }')).toEqual(['A-12'])
+    })
+  })
+
+  it('names the importer as the origin, never as the author', async () => {
+    const capsule = await exportFrom('origin', (source) => {
+      source.execute(SEED)
+      return source.describe('EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }')
+    })
+    for (const isolate of [false, true]) {
+      await withDest(`origin-${isolate}`, true, (destination) => {
+        const id = 'kip:principal:importer'
+        const importer = holding(destination, id, ['import', 'read', 'update', 'retract_own', 'quarantine'])
+        const report = importer.importCapsule(DEFAULT_SPACE, capsule, { isolate })
+        // A release is a later write to the row, and no way around this.
+        if (isolate) {
+          for (const mapped of Object.values(report.identity_map)) importer.releaseQuarantine(parseElementId(mapped))
+        }
+
+        const origin = {
+          principal_id: id,
+          channel: isolate ? 'governance' : 'import',
+          import_id: (capsule.integrity as JsonMap).content_digest,
+        }
+        const [stored] = destination.query('FIND(?a._system.origin) WHERE { ?a ASSERTION {} }')
+        expect(stored).toMatchObject(origin)
+
+        // Whoever exports it next did not import it.
+        const again = destination.describe('EXPORT CAPSULE ?a WHERE { ?a ASSERTION {} }') as JsonMap
+        const records = (again.payload as JsonMap).records as JsonMap[]
+        expect(records).toHaveLength(5)
+        for (const record of records) expect((record._system as JsonMap).origin).toEqual(origin)
+
+        // §41.7: importing a claim is not making it, so it is not the importer's to withdraw.
+        const [claim] = destination.query('FIND(?a.id) WHERE { ?a ASSERTION {} }')
+        expect(codeOf(() => importer.execute('TRANSITION :a TO "retracted"', { a: claim! }))).toBe(
+          'RetractionNotAuthorized',
+        )
+      })
+    }
+  })
+
+  it('exports what a session without a client name wrote', async () => {
+    await withDest('no-client', true, (nexus) => {
+      const id = 'kip:principal:writer'
+      holding(nexus, id, ['create']).execute('CREATE CONCEPT ?a { TYPE "Person" NAME "Alice" }')
+      const capsule = nexus.describe('EXPORT CAPSULE ?a WHERE { ?a CONCEPT {} }') as JsonMap
+      const [record] = (capsule.payload as JsonMap).records as JsonMap[]
+      expect((record!._system as JsonMap).origin).toEqual({ principal_id: id, channel: 'unspecified' })
+    })
+  })
+
+  it('releases a merged Concept from quarantine as merged', async () => {
+    const capsule = await exportFrom('isolate-merged', (source) => {
+      source.execute(`MUTATE {
+        CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+        CREATE CONCEPT ?dup { TYPE "Person" NAME "Alice D." }
+        CREATE CONCEPT ?dark { TYPE "Option" NAME "Dark" }
+        ENSURE PROPOSITION ?p (?dup, "prefers", ?dark)
+        MERGE CONCEPT ?dup INTO ?alice
+      }`)
+      return source.describe(
+        'EXPORT CAPSULE ?p WHERE { ?p (?s, "prefers", ?o) } WITH { closure: "closed" }',
+      )
+    })
+    await withDest('isolate-merged', true, (destination) => {
+      const report = destination.importCapsule(DEFAULT_SPACE, capsule, { isolate: true })
+      const records = (capsule.payload as JsonMap).records as JsonMap[]
+      const dup = parseElementId(
+        report.identity_map[String(records.find((r) => r.name === 'Alice D.')!.id)]!,
+      )
+      expect(destination.store.load(dup)!.row.state).toBe(State.QUARANTINED)
+      destination.systemSession().releaseQuarantine(dup)
+      expect(destination.store.load(dup)!.row.state).toBe(State.MERGED)
+    })
+  })
 })

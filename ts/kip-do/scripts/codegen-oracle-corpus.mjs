@@ -80,15 +80,18 @@ for (const crate of ['anda_kip', 'anda_cognitive_nexus']) {
   }
 }
 
+/** Adds one fixture command; a host step such as `record_exposures` has none. */
+function harvest(command) {
+  if (command) commands.add(command.trim())
+}
+
 const fixtureDir = join(repoRoot, 'fixtures', 'kip-conformance-2.0')
 for (const name of readdirSync(fixtureDir).filter((f) => f.endsWith('.json') && f !== 'manifest.json')) {
   const fixture = JSON.parse(readFileSync(join(fixtureDir, name), 'utf8'))
-  for (const setup of fixture.setup ?? []) {
-    commands.add((typeof setup === 'string' ? setup : setup.command).trim())
-  }
+  for (const setup of fixture.setup ?? []) harvest(typeof setup === 'string' ? setup : setup.command)
   for (const testCase of fixture.cases ?? []) {
-    if (testCase.command) commands.add(testCase.command.trim())
-    for (const operation of testCase.operations ?? []) commands.add(operation.command.trim())
+    harvest(testCase.command)
+    for (const operation of testCase.operations ?? []) harvest(operation.command)
   }
 }
 

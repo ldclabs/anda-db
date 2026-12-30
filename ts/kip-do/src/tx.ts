@@ -93,6 +93,7 @@ import {
   emptyPlanes,
   planeCounter,
   planesToJson,
+  restampOrigin,
   symbolLocalName,
   wireOp,
   type AssertionRow,
@@ -405,10 +406,13 @@ export class Transaction {
    * `TRANSITION … TO "archived"` or `"tombstoned"`, but must not record it as
    * *the source having retracted* — that would be the engine stating something
    * about the source that never happened, which is the dishonesty §14.1 exists
-   * to forbid.
+   * to forbid. Importing is not writing it either: an imported claim's origin
+   * names the Principal that ran the import, who gains no standing over it
+   * (§41.7).
    */
   mayRepresentAssertion(row: AssertionRow): boolean {
-    const wroteIt = row.origin.principal_id === this.auth.principal_id
+    const wroteIt =
+      row.origin.import === undefined && row.origin.principal_id === this.auth.principal_id
     return wroteIt || this.authority.isBoundToActor(row.asserted_by_key)
   }
 
@@ -893,13 +897,7 @@ export class Transaction {
       // but the whole point of an identity stub is that an auditor can still
       // say something was here and who wrote it — and the version log that
       // would otherwise answer that has just been destroyed.
-      if (staged.verb !== 'purge') {
-        const runtime = row.origin._kip_runtime
-        row.origin = {
-          ...this.cx.origin,
-          ...(runtime ? { _kip_runtime: runtime } : {}),
-        }
-      }
+      if (staged.verb !== 'purge') row.origin = restampOrigin(row.origin, this.cx.origin)
       if (staged.isNew) {
         row.created_at = committedAt
         row.created_tx = this.cx.tx_id

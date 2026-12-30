@@ -685,6 +685,10 @@ fn rewrite_structural(
 }
 
 /// Reads a tuple endpoint and rewrites it if it names a local element.
+///
+/// A record spells a reference as an object (§8.1), so a bare scalar is a
+/// Literal even when it reads like an element id: a ticket called "A-12" is
+/// not Assertion 12.
 fn endpoint(
     value: Option<&Json>,
     mapping: &BTreeMap<String, ElementId>,
@@ -696,8 +700,10 @@ fn endpoint(
             format!("a record is missing its {what}"),
         )
     })?;
-    let rewritten = rewrite_reference(value, mapping, what)?;
-    Endpoint::from_json(&rewritten)
+    if value.is_object() {
+        return Endpoint::from_json(&rewrite_reference(value, mapping, what)?);
+    }
+    Endpoint::from_json(value)
 }
 
 /// Resolves a single required reference slot onto a destination id.

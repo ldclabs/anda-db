@@ -1120,10 +1120,16 @@ impl MemorySession {
         if let Some(existing) = self.state.open_captures.get(capture_key) {
             return Ok(existing.clone());
         }
+        // The oldest makes room: canonical timestamps sort as they fall in time.
         if self.state.open_captures.len() >= MAX_AFTER
-            && let Some(first) = self.state.open_captures.keys().next().cloned()
+            && let Some(oldest) = self
+                .state
+                .open_captures
+                .iter()
+                .min_by_key(|(_, captured_at)| *captured_at)
+                .map(|(key, _)| key.clone())
         {
-            self.state.open_captures.remove(&first);
+            self.state.open_captures.remove(&oldest);
         }
         self.state
             .open_captures
@@ -1783,6 +1789,21 @@ mod tests {
             })
             .is_err()
         );
+
+        // A full table drops its oldest capture, whichever key sorts first.
+        let mut crowded = session.clone();
+        for n in 0..MAX_AFTER {
+            let at = format!("2026-09-01T00:00:00.{n:03}Z");
+            let key = format!("k-{:03}", MAX_AFTER - n);
+            crowded.retain_open_capture(&key, &at).unwrap();
+        }
+        crowded
+            .retain_open_capture("k-new", "2026-09-01T00:00:01.000Z")
+            .unwrap();
+        let open = &crowded.snapshot().open_captures;
+        assert_eq!(open.len(), MAX_AFTER);
+        assert!(!open.contains_key(&format!("k-{MAX_AFTER:03}")));
+        assert!(open.contains_key("k-001") && open.contains_key("k-new"));
 
         for n in 0..(MAX_AFTER - 1) {
             session.record_receipt("space", &format!("r-{n}")).unwrap();

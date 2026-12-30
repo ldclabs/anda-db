@@ -777,6 +777,11 @@ elements did not, and then a re-import resolves to things that are not there.
 The source's Space-local `key` is **not** imported: two Spaces' `person:alice`
 may be two people.
 
+`_system.origin` names the Principal that ran the import and the `import_id`,
+and later writes keep the `import_id`. Importing a claim gives no standing over
+it: the importer cannot retract or supersede it as its author, and an imported
+outcome never counts as a local grade, released from quarantine or not.
+
 ---
 
 ## 12. History

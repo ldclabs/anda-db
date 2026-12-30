@@ -639,7 +639,9 @@ async fn run_case(
             case.name
         );
     }
-    let success = match execute_as(nexus, case.principal.as_deref(), operations, &case.envelope).await {
+    let success = match execute_as(nexus, case.principal.as_deref(), operations, &case.envelope)
+        .await
+    {
         Ok(success) => success,
         Err(error) if expected_error == Some(error.as_str()) || alternatives.contains(&error) => {
             return Outcome::Pass;
@@ -781,8 +783,14 @@ async fn kip_2_conformance() {
                         snapshot_seq: bind_setup_scalar(&e.snapshot_seq, &captured)
                             .as_u64()
                             .expect("exposure snapshot_seq must be u64"),
-                        decision_ref: e.decision_ref.as_deref().map(|s| bind_setup_str(s, &captured)),
-                        recall_ref: e.recall_ref.as_deref().map(|s| bind_setup_str(s, &captured)),
+                        decision_ref: e
+                            .decision_ref
+                            .as_deref()
+                            .map(|s| bind_setup_str(s, &captured)),
+                        recall_ref: e
+                            .recall_ref
+                            .as_deref()
+                            .map(|s| bind_setup_str(s, &captured)),
                     })
                     .collect();
                 let session = match principal.as_deref() {
@@ -807,12 +815,23 @@ async fn kip_2_conformance() {
                     principal,
                     params,
                     capture,
-                } => (command, principal.as_deref(), params.clone(), capture.clone()),
+                } => (
+                    command,
+                    principal.as_deref(),
+                    params.clone(),
+                    capture.clone(),
+                ),
                 Setup::RecordExposures { .. } => unreachable!(),
             };
             let mut merged = captured.clone();
             merged.extend(params);
-            let result = match execute_as(&nexus, principal, vec![operation(command, &merged)], &Map::new()).await
+            let result = match execute_as(
+                &nexus,
+                principal,
+                vec![operation(command, &merged)],
+                &Map::new(),
+            )
+            .await
             {
                 Ok(success) => success.result,
                 Err(error) => {

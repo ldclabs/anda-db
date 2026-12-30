@@ -161,4 +161,36 @@ describe('Cognitive Consistency d6e3a45', () => {
       expect(nexus.query('FIND(?a._system.version, ?a.lifecycle.status) WHERE { ?a ASSERTION {id: "A-1"} }')).toEqual([[1, 'active']])
     })
   })
+
+  it('does not call a derivation over an include option current without it', async () => {
+    // §21.12: the option leaves the policy its name, so the basis is what tells the two reads apart.
+    await runInDurableObject(env.KIP_DB.getByName('dependency-include'), (_instance, state) => {
+      const nexus = CognitiveNexus.connect(state.storage)
+      nexus.activatePackages([COGNITIVE_MEMORY, OPTIONS])
+      nexus.execute(SETUP)
+      nexus.execute(`CREATE ASSERTION ?a {
+        SET FIELDS {proposition: "P-1", asserted_by: "C-1", stance: "support", mode: "hypothetical", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"}
+        SET STRUCTURAL {("evidence", "E-1") {role: "support"}}
+      }`)
+      const wide = 'WITH EPISTEMIC {include_hypothetical: true}'
+      const belief = (nexus.query(`${BELIEF} ${wide}`) as JsonMap[])[0]!
+      expect(belief.status).toBe('accepted')
+      const basis = belief.basis as JsonMap
+      nexus.execute(
+        `MUTATE {
+          CREATE CONCEPT ?i { TYPE "Insight" NAME "likes tea" SET ATTRIBUTES {summary: "Ada likes tea"} }
+          CREATE ACTIVITY ?work {
+            SET FIELDS {activity_class: "semantic_consolidation", status: "completed"}
+            SET FACET "DependencyBasis" {basis_seq: :seq, groups: [{role: "all_of", pins: [{id: "A-1", version: 1}]}], policy_basis: :basis}
+            SET STRUCTURAL {("inputs", "A-1") ("outputs", ?i)}
+          }
+        }`,
+        { seq: basis.snapshot_seq!, basis },
+      )
+      const status = 'FIND(?c._system.dependency_validity.status) WHERE { ?c CONCEPT {name: "likes tea"} }'
+      expect(nexus.query(`${status} ${wide}`)).toEqual(['current'])
+      expect(nexus.query(`${status} WITH EPISTEMIC {include_hypothetical: true, include_imported: true}`)).toEqual(['current'])
+      expect(nexus.query(status)).toEqual(['needs_review'])
+    })
+  })
 })

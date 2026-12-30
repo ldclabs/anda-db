@@ -1254,13 +1254,14 @@ impl Element {
         self.envelope().structural
     }
 
-    /// Every local element this one points at.
+    /// Every local element this one rests on.
     ///
-    /// The complete set, including the reference paths no index covers —
-    /// Profile structural fields and an Assertion's context. A purge planner
-    /// and a Capsule closure both need *all* of them: a walker that missed one
-    /// would let a destructive operation leave a dangling reference behind, or
-    /// let an export ship a graph with a broken edge.
+    /// Includes the reference paths no index covers — Profile structural fields
+    /// and an Assertion's context. A purge planner and a Capsule closure both
+    /// need *all* of them: a walker that missed one would let a destructive
+    /// operation leave a dangling reference behind, or let an export ship a
+    /// graph with a broken edge. The links a merge or a supersession leaves are
+    /// not among them; a Capsule adds those itself.
     pub fn references(&self) -> Vec<ElementId> {
         fn local(value: &anda_kip::Json) -> Option<ElementId> {
             match crate::term::Endpoint::from_json(value) {

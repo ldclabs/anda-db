@@ -52,7 +52,7 @@ than an absent one. It is recoverable from this branch's history.
 
 What works today: the storage layer, Schema Packages and symbol resolution,
 transactions and the KML mutation clauses, KQL, the Epistemic Projection, META,
-Capsule export and verification, the Governance control plane, and the
+Capsule export, verification and import, the Governance control plane, and the
 historical read path. **The shared conformance suite passes** — the list in
 `test/conformance.test.ts` names what is not built rather than counting it, so
 closing the last gap meant deleting a name and a new one cannot hide inside a

@@ -46,7 +46,9 @@ Storage formats are unchanged.
   candidates another one prevails over, and the rest go to the next rule. A
   conflict between two scoped claims no longer revives an unscoped default.
 - `include_imported`, and `basis.include`, which names the `include_*` options a
-  read turned on. They no longer rename the policy to `…+custom`.
+  read turned on. They no longer rename the policy to `…+custom`. A derivation
+  formed with an option on is `needs_review` for a read without it, and a
+  dispatch is checked with the options its decision named.
 - A slot whose only candidates are rejected is `uncertain`, in the slot and in
   a candidate's `slot_status`.
 - `Operation.ast` (§73.2, capability `exec_ast`): refused as its text would be
@@ -63,6 +65,22 @@ Storage formats are unchanged.
 - Both `anda_cognitive_nexus` and `@ldclabs/kip-do` pass all 505 cases across
   the 32-fixture KIP 2.0 engine conformance suite (`host-boundaries.json`
   included) with zero skips.
+- An imported element's `_system.origin` names the importing Principal and the
+  `import_id`, and later writes to it keep the `import_id`. Importing a claim, or
+  releasing it from quarantine, gives no right to retract or supersede it as its
+  author.
+- Releasing a merged Concept from quarantine leaves it `merged`.
+- Capsules carry elements written by a session without a client name (their
+  channel reads `unspecified`), and a Literal such as `"A-12"` stays a Literal on
+  import.
+
+### `anda_cognitive_nexus`
+
+- `PREVIEW IMPORT CAPSULE … INTO` another Space needs `read` there; without it the
+  Space answers as if it did not exist.
+- A `closed` or `referential` Capsule includes the survivor of a merged Concept
+  and the other side of a supersession, so it can be imported.
+- A dependency query that fails is charged to the read's budget.
 
 ### `anda_kip`
 
@@ -85,9 +103,8 @@ Storage formats are unchanged.
   text. A request operation carrying none or several of `command`, `ast` and
   `control` is now `InvalidRequestEnvelope`, and a declared `language` that
   disagrees with the command is `LanguageMismatch`, as in the Rust engine.
-- Implement `IMPORT CAPSULE` and `PREVIEW IMPORT CAPSULE` (`capsule_import`),
-  bringing `@ldclabs/kip-do` to full capability and conformance parity (`505/505`,
-  0 skips) with `anda_cognitive_nexus`.
+- Capsule import (`capsule_import`): the host methods `importCapsule` and
+  `importCapsuleMapped`, and the `PREVIEW IMPORT CAPSULE` statement.
 
 ## [anda_db 0.15.0 / anda_kip 0.16.3 / anda_cognitive_nexus 0.17.0] — 2026-12-23
 

@@ -194,8 +194,7 @@ Recording repair (`Session::repair_recording`, §57.8) and the exposure log
 with draft promotion and quarantine as structured `control` operations (§73.2).
 `erasure_plan` is not served. The engine
 still claims `KIP-Core` only: the computed GradingState view and lineage fields
-are refused on write but not computed on read, and selection dependencies
-(`DependencyBasis.queries`, §57.7) are not evaluated.
+are refused on write but not computed on read.
 
 ## Timestamp inputs
 

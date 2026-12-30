@@ -296,6 +296,9 @@ pub fn quarantine(
 }
 
 /// Returns a quarantined element to ordinary use.
+///
+/// A merged Concept goes back to being merged: an isolated import may hold one,
+/// and reviving it would put the duplicate beside the identity it forwards to.
 pub fn release(
     store: &Store,
     space_id: &str,
@@ -324,6 +327,10 @@ pub fn release(
         )
         .await?;
         let patch = |governance: &Json| set_member(governance, QUARANTINE_KEY, Json::Null);
+        let released = match &element {
+            Element::Concept(row) if !row.merged_into.is_empty() => state::MERGED,
+            _ => state::ACTIVE,
+        };
         apply_as(
             &Governed {
                 store,
@@ -337,7 +344,7 @@ pub fn release(
                 // ELEMENT` returns this verb, so a name only one engine uses is a
                 // wire divergence.
                 audit_op: "release_quarantine",
-                new_state: Some(state::ACTIVE),
+                new_state: Some(released),
             },
             patch,
             |version| serde_json::json!({"version": version}),

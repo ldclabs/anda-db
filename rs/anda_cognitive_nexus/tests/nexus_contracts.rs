@@ -788,3 +788,54 @@ async fn dispatch_keeps_external_identity_and_never_upgrades_a_stale_fence() {
     assert_eq!(resumed["action"], "dispatch");
     assert_eq!(resumed["idempotency_key"], "idempotent-effect");
 }
+
+#[tokio::test]
+async fn a_dispatch_is_judged_with_the_claims_its_decision_admitted() {
+    // §21.12: A-1 was inferred while hypotheses were admitted, so it holds for a
+    // decision that admits them and not for one that does not.
+    use anda_kip::cognitive::DispatchRequest;
+    let (n, _) = fresh("dispatch_include").await;
+    ok(&n, SETUP, Json::Null).await;
+    let wide = format!("{BELIEF} WITH EPISTEMIC {{include_hypothetical: true}}");
+    let basis = ok(&n, &wide, Json::Null).await[0]["basis"].clone();
+    ok(
+        &n,
+        DERIVE,
+        json!({"seq":basis["snapshot_seq"],"basis":basis}),
+    )
+    .await;
+    ok(&n, r#"CREATE CONCEPT ?task {TYPE "SleepTask" SET ATTRIBUTES {task_class:"review_skill",summary:"action",status:"pending"}}"#, Json::Null).await;
+    let s = n.system_session();
+    s.lease_task(DEFAULT_SPACE, "C-3", 1, "2099-01-01T00:00:00.000Z")
+        .await
+        .unwrap();
+    let selection = s
+        .put_artifact(DEFAULT_SPACE, json!({"selection":"no Skill"}), vec![])
+        .await
+        .unwrap();
+    for (key, read, holds) in [("wide", wide.as_str(), true), ("plain", BELIEF, false)] {
+        let basis = ok(&n, read, Json::Null).await[0]["basis"].clone();
+        let decision = json!({"decision":"act","retrieved_refs":["A-1"],"used_refs":["A-1"],"applied_revisions":[],"basis":basis});
+        let dependency = json!({"basis_seq":basis["snapshot_seq"],"groups":[{"role":"all_of","pins":[{"id":"A-1","version":1}]}],"policy_basis":basis});
+        let gate = ok(&n, &format!(r#"CREATE ACTIVITY ?gate {{SET FIELDS {{activity_class:"action_gate",status:"completed"}} SET FACET "DecisionRecord" {decision} SET FACET "DependencyBasis" {dependency} SET STRUCTURAL {{("inputs","A-1")}}}}"#), Json::Null).await["handles"]["gate"].clone();
+        let record = json!({"attempt_id":key,"decision_ref":gate,"applied_revisions":[],"trial_ref":null,"context":{},"environment_digest":contracts::digest(&json!({})).unwrap(),"tool_versions":{"test":"1"},"selection_policy":selection,"preconditions_satisfied":"yes","started_at":anda_cognitive_nexus::time::now()});
+        let attempt = ok(&n, &format!(r#"CREATE ACTIVITY ?attempt {{SET FIELDS {{activity_class:"action_attempt",status:"completed"}} SET FACET "AttemptRecord" {record} SET STRUCTURAL {{("inputs",{gate})}}}}"#), Json::Null).await["handles"]["attempt"].clone();
+        let enqueued = s
+            .enqueue_dispatch(
+                DEFAULT_SPACE,
+                DispatchRequest {
+                    attempt_ref: attempt.as_str().unwrap().into(),
+                    task_ref: "C-3".into(),
+                    fencing_token: 1,
+                    supports_idempotency: true,
+                    supports_outcome_lookup: false,
+                },
+            )
+            .await;
+        if holds {
+            enqueued.unwrap();
+        } else {
+            assert_eq!(enqueued.unwrap_err().name(), "VersionConflict");
+        }
+    }
+}

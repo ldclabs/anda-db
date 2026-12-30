@@ -313,12 +313,25 @@ impl WriteContext {
         *envelope.seq = self.seq;
         *envelope.updated_at = self.at.clone();
         *envelope.updated_tx = self.tx_id.clone();
-        let runtime = envelope.origin.get("_kip_runtime").cloned();
-        *envelope.origin = self.origin.clone();
-        if let Some(runtime) = runtime {
-            envelope.origin["_kip_runtime"] = runtime;
+        *envelope.origin = restamp_origin(envelope.origin, &self.origin);
+    }
+}
+
+/// The origin a later write leaves on a row: who made that write, beside what
+/// the row keeps for life.
+///
+/// Those are the engine's own runtime record and the import the element arrived
+/// by. A row that lost the latter to a relabelling or a release from quarantine
+/// would turn an imported outcome into a local grade and an imported claim into
+/// the releaser's own (§41.6, §41.7).
+pub(crate) fn restamp_origin(previous: &Json, origin: &Json) -> Json {
+    let mut next = origin.clone();
+    for member in ["_kip_runtime", "import", "import_id"] {
+        if let Some(kept) = previous.get(member) {
+            next[member] = kept.clone();
         }
     }
+    next
 }
 
 impl Store {
@@ -499,6 +512,28 @@ mod tests {
         // The only engine-side record of when this element entered the Nexus.
         assert_eq!(row.created_at, created_at);
         assert_eq!(row.created_tx, "tx-1");
+    }
+
+    #[test]
+    fn an_update_keeps_the_import_an_element_arrived_by() {
+        let import = json!({"capsule_digest": "sha256:00"});
+        let mut row = ConceptRow::default();
+        WriteContext {
+            origin: json!({
+                "principal_id": "importer", "channel": "import",
+                "import_id": "sha256:00", "import": import,
+            }),
+            ..context()
+        }
+        .stamp_new(&mut row);
+        context().stamp_update(&mut row);
+        assert_eq!(
+            row.origin,
+            json!({
+                "principal_id": "p-1", "channel": "test",
+                "import_id": "sha256:00", "import": import,
+            })
+        );
     }
 
     #[test]

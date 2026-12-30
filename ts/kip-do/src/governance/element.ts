@@ -52,6 +52,7 @@ import {
   State,
   changeEntryOf,
   classificationOf,
+  restampOrigin,
   wireOp,
   type ChangeVerb,
   type Element,
@@ -230,7 +231,12 @@ export function quarantine(
   )
 }
 
-/** Returns a quarantined element to ordinary use. */
+/**
+ * Returns a quarantined element to ordinary use.
+ *
+ * A merged Concept goes back to being merged: an isolated import may hold one,
+ * and reviving it would put the duplicate beside the identity it forwards to.
+ */
 export function release(cx: ElementGovernanceContext, id: ElementId): string {
   const element = readable(cx, id)
   if (element.row.state !== State.QUARANTINED) {
@@ -242,9 +248,11 @@ export function release(cx: ElementGovernanceContext, id: ElementId): string {
   }
   const resource = resourceOfElement(element)
   const approved = decide(cx, resource, 'quarantine')
+  const released =
+    element.kind === 'Concept' && element.row.merged_into !== '' ? State.MERGED : State.ACTIVE
   // `release`, matching the reference engine: `HISTORY ELEMENT` returns this
   // verb, so a name only one engine uses is a wire divergence.
-  return apply(cx, element, 'release', 'release_quarantine', State.ACTIVE,
+  return apply(cx, element, 'release', 'release_quarantine', released,
     (block) => setMember(block, QUARANTINE_KEY, null),
     (version) => ({ version }),
     approved,
@@ -365,7 +373,10 @@ function commit(
   // The Principal that made the decision, not the one that wrote the content:
   // this *is* a new version of the element, and attributing it to the original
   // author would misreport who reclassified it.
-  row.origin = { principal_id: cx.auth.principal_id, channel: 'governance' }
+  row.origin = restampOrigin(row.origin, {
+    principal_id: cx.auth.principal_id,
+    channel: 'governance',
+  })
   cx.store.put(element, verb, txId)
   // §36.1: a relabel is an `update` whose `touched` names the Governance
   // member; a quarantine, a release or a retention expiry is a `lifecycle`
