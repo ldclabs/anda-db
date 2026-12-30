@@ -36,7 +36,7 @@ import { parseTime } from './time.js'
 import { parseKip } from './kip/parser.js'
 import { planKml } from './kml/index.js'
 import { digest } from './schema/contracts.js'
-import { State, type Element } from './store/index.js'
+import { State, authorOf, type Element } from './store/index.js'
 import type { Store } from './store/store.js'
 import type { EvidenceRow } from './store/rows.js'
 import { REPAIR_CLASS, REPAIR_FACET, REPAIR_KEY, repairRef } from './recording.js'
@@ -171,9 +171,6 @@ function authorizeRepair(host: RepairHost, space: string, repair: RecordingRepai
 const cites = (row: { evidence_refs: { id: string }[] }, source: string): boolean =>
   row.evidence_refs.some((reference) => reference.id === source)
 
-const recorder = (row: { origin: JsonMap }): string | null =>
-  row.origin.import !== undefined ? null : typeof row.origin.principal_id === 'string' ? row.origin.principal_id : null
-
 function stale(ref: string, actual: number, expected: number): KipError {
   return errors.versionConflict(`${ref} is at version ${actual}, not the expected ${expected}`)
 }
@@ -221,7 +218,7 @@ function check(host: RepairHost, space: string, repair: RecordingRepair): void {
     }
     // §57.8: by default a repair reaches only the recorder's own source-backed
     // outputs. Recording attribution is not authority.
-    if (recorder(row) !== principal) {
+    if (authorOf(row.origin) !== principal) {
       throw errors.notAuthorized(
         `${ref} was not recorded by this Principal; a recording repair reaches only the ` +
           `recorder's own source-backed outputs (§57.8)`,
@@ -243,7 +240,7 @@ function check(host: RepairHost, space: string, repair: RecordingRepair): void {
     if (row.state !== State.ACTIVE || row.status !== 'active' || repairRef(row.governance) !== null) {
       throw errors.constraintViolation(`replacement ${ref} is not an active, standing Assertion`)
     }
-    if (recorder(row) !== principal) {
+    if (authorOf(row.origin) !== principal) {
       throw errors.notAuthorized(`replacement ${ref} was not recorded by this Principal`)
     }
     // The ordinary permission for the replacement, as of now.

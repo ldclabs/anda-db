@@ -69,6 +69,12 @@ Storage formats are unchanged.
   `import_id`, and later writes to it keep the `import_id`. Importing a claim, or
   releasing it from quarantine, gives no right to retract or supersede it as its
   author.
+- An element keeps its author through later writes by other Principals. Updating,
+  relabelling or releasing somebody else's claim used to make the updater its
+  author, who could then retract, supersede or repair it, and changed who counts
+  as the observer of a graded outcome. `_system.origin` still names the latest
+  writer. An element another Principal had already updated before the upgrade
+  stays attributed to that Principal.
 - Releasing a merged Concept from quarantine leaves it `merged`.
 - Capsules carry elements written by a session without a client name (their
   channel reads `unspecified`), and a Literal such as `"A-12"` stays a Literal on

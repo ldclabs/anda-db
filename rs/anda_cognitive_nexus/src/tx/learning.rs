@@ -142,20 +142,17 @@ impl Transaction {
         })
     }
 
+    /// Who wrote an element, or nothing for one that was imported.
     fn origin_principal(&self, row: &Element) -> String {
-        if row.envelope().origin.get("import").is_some()
-            || self.staged.get(&row.id()).is_some_and(|s| s.is_new)
-                && self.cx.origin.get("import").is_some()
-        {
-            String::new()
-        } else if self.staged.get(&row.id()).is_some_and(|s| s.is_new) {
-            self.auth.principal_id.clone()
+        // A new row carries no origin until it commits; it will get this one.
+        let origin = if self.staged.get(&row.id()).is_some_and(|s| s.is_new) {
+            &self.cx.origin
         } else {
-            row.envelope().origin["principal_id"]
-                .as_str()
-                .unwrap_or("")
-                .to_string()
-        }
+            row.envelope().origin
+        };
+        crate::store::write::author_of(origin)
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// Every row of one kind in this Space that carries one of the named

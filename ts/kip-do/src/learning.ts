@@ -2,7 +2,7 @@
 import { errors } from './errors.js'
 import { asJsonMap, canonicalJson, type Json, type JsonMap } from './json.js'
 import { parseElementId, formatElementId, type ElementKind } from './id.js'
-import { State, TABLES, type Element } from './store/rows.js'
+import { State, TABLES, authorOf, type Element } from './store/rows.js'
 import { referenceText } from './store/references.js'
 import { render } from './view.js'
 import { digest } from './schema/contracts.js'
@@ -79,12 +79,9 @@ export function validateLearning(tx: Transaction): void {
       fail('behavior must name exact SkillRevision')
     return row
   }
+  /** Who wrote an element, or nothing for one that was imported. */
   const origin = (row: Element): string =>
-    row.row.origin.import
-      ? ''
-      : tx.staged.get(idOf(row))?.isNew
-        ? auth.principal_id
-        : String(row.row.origin.principal_id ?? '')
+    tx.staged.get(idOf(row))?.isNew ? auth.principal_id : (authorOf(row.row.origin) ?? '')
   const universe = (kind: ElementKind): Element[] => {
     const rows = new Map<string, Element>()
     for (const row of store.all<Element['row']>(

@@ -450,7 +450,30 @@ async fn a_recorder_repairs_its_own_extraction() {
     )
     .await;
     let (alice, source, wrong) = misrecord(&recorder, "alice").await;
+    // Somebody else's update leaves the extraction the recorder's to repair, and
+    // does not make it theirs.
+    let other = agent(
+        &nexus,
+        "kip:principal:other",
+        &["discover", "read", "update", "repair_recording"],
+    )
+    .await;
+    ok(
+        &other,
+        r#"UPDATE :wrong SET FACET "MemoryScope" {task_ref: null, context_refs: []}"#,
+        json!({"wrong": wrong}),
+    )
+    .await;
     let current = version(&nexus, &wrong).await;
+    assert_eq!(
+        name(
+            other
+                .repair_recording(DEFAULT_SPACE, repair(&source, &wrong, current, &[]))
+                .await
+                .unwrap_err()
+        ),
+        "NotAuthorized"
+    );
     recorder
         .repair_recording(DEFAULT_SPACE, repair(&source, &wrong, current, &[]))
         .await

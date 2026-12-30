@@ -1858,6 +1858,54 @@ describe('the write path', () => {
     )
   })
 
+  it('does not make a Principal the author of a claim it only touched', async () => {
+    // `retract_own` is about who wrote the claim. Every later write restamps
+    // `_system.origin`, and none of them may move the authorship with it.
+    const own = ['read', 'update', 'retract_own', 'supersede_own']
+    await withWriter(
+      'authorship',
+      [...own, 'create', 'assert', 'record_attributed_assertion'],
+      (nexus, session) => {
+        const claim = `CREATE ASSERTION ?c {
+          SET FIELDS { proposition: "P-1", asserted_by: {id: "C-1"}, stance: "support", mode: "stated", confidence: 0.9 }
+        }`
+        session.execute(`MUTATE {
+          CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+          CREATE CONCEPT ?dark { TYPE "Option" NAME "Dark" }
+          ENSURE PROPOSITION ?p (?alice, "prefers", ?dark)
+        }`)
+        session.execute(claim)
+        session.execute(claim)
+
+        const id = 'kip:principal:helper'
+        nexus.store.governance.ensurePrincipal({ principal_id: id })
+        nexus.store.governance.createGrant(
+          { space_id: nexus.space, grantee_principal: id, actions: [...own, 'quarantine'] },
+          SYSTEM_PRINCIPAL,
+        )
+        const helper = nexus.session(principalAuth(id))
+        helper.execute('UPDATE "A-1" SET FACET "MemoryScope" {task_ref: null, context_refs: []}')
+        helper.quarantine(parseElementId('A-1'), 'second look')
+        helper.releaseQuarantine(parseElementId('A-1'))
+
+        for (const command of [
+          'TRANSITION "A-1" TO "retracted"',
+          'TRANSITION "A-1" TO "superseded" BY "A-2"',
+        ]) {
+          expect(() => helper.execute(command), command).toThrowError(
+            /neither wrote it nor is bound to the actor/,
+          )
+        }
+        // The origin still names the latest writer, and nothing beyond its wire form.
+        expect(
+          nexus.query('FIND(?a._system.origin) WHERE { ?a ASSERTION {id: "A-1"} }'),
+        ).toEqual([{ principal_id: id, channel: 'governance' }])
+        // The author keeps the right through somebody else's write.
+        expect(session.execute('TRANSITION "A-1" TO "retracted"').status).toBe('committed')
+      },
+    )
+  })
+
   it('needs a lifecycle permission to set retention, not just create', async () => {
     await withWriter('retention', ['create', 'read'], (_nexus, session) => {
       // §80: how long an element is kept is a lifecycle decision, not a side

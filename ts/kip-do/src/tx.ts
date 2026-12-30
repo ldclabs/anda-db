@@ -87,6 +87,7 @@ import {
 import { endpointFromJson, endpointKey } from './term.js'
 import {
   State,
+  authorOf,
   bumpPlane,
   changeEntryOf,
   classificationOf,
@@ -406,14 +407,13 @@ export class Transaction {
    * `TRANSITION … TO "archived"` or `"tombstoned"`, but must not record it as
    * *the source having retracted* — that would be the engine stating something
    * about the source that never happened, which is the dishonesty §14.1 exists
-   * to forbid. Importing is not writing it either: an imported claim's origin
-   * names the Principal that ran the import, who gains no standing over it
-   * (§41.7).
+   * to forbid. Updating or importing the claim is not writing it either (§41.7).
    */
   mayRepresentAssertion(row: AssertionRow): boolean {
-    const wroteIt =
-      row.origin.import === undefined && row.origin.principal_id === this.auth.principal_id
-    return wroteIt || this.authority.isBoundToActor(row.asserted_by_key)
+    return (
+      authorOf(row.origin) === this.auth.principal_id ||
+      this.authority.isBoundToActor(row.asserted_by_key)
+    )
   }
 
   /**

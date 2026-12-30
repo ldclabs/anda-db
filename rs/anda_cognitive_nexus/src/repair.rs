@@ -381,9 +381,7 @@ async fn check(
         }
         // §57.8: by default a repair reaches only the recorder's own
         // source-backed outputs. Recording attribution is not authority.
-        if row.origin.get("import").is_some()
-            || row.origin["principal_id"].as_str() != Some(principal)
-        {
+        if crate::store::write::author_of(&row.origin) != Some(principal) {
             return Err(KipError::not_authorized(format!(
                 "{reference} was not recorded by this Principal; a recording repair reaches \
                  only the recorder's own source-backed outputs (§57.8)"
@@ -411,9 +409,7 @@ async fn check(
                 "replacement {reference} is not an active, standing Assertion"
             )));
         }
-        if row.origin.get("import").is_some()
-            || row.origin["principal_id"].as_str() != Some(principal)
-        {
+        if crate::store::write::author_of(&row.origin) != Some(principal) {
             return Err(KipError::not_authorized(format!(
                 "replacement {reference} was not recorded by this Principal"
             )));

@@ -712,6 +712,13 @@ moves it to `archived` or `tombstoned`, which say what they mean. So
 the second, and a moderator who reaches for the source's words is refused rather
 than quietly granted them.
 
+"You wrote it" means you made the first write. `_system.origin.principal_id`
+names whoever made the latest one, so the engine keeps the author beside it when
+someone else updates, relabels or releases the claim. Recording repair and the
+observer check on graded outcomes ask the same author. A claim that another
+Principal had already updated under an earlier version has no author on record,
+and that Principal stands in for it.
+
 ### Classification, authority, quarantine
 
 An element's `governance` block is refused by `anda_kip`'s parser in every

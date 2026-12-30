@@ -2582,6 +2582,89 @@ async fn representing_the_actor_is_the_other_way_to_withdraw_a_claim() {
     );
 }
 
+#[tokio::test]
+async fn touching_a_claim_does_not_make_its_author() {
+    // `retract_own` is about who wrote the claim. Every later write restamps
+    // `_system.origin`, and none of them may move the authorship with it.
+    let nexus = stocked("authorship").await;
+    let proposition = alice_prefers(&nexus).await;
+    let writer = agent(nexus.governance(), "kip:principal:writer").await;
+    let helper = agent(nexus.governance(), "kip:principal:helper").await;
+    let own = ["read", "update", "retract_own", "supersede_own"];
+    let writes = ["create", "assert", "record_attributed_assertion"];
+    grant(
+        &nexus,
+        &writer,
+        &[&own[..], &writes[..]].concat(),
+        AuthorityScope::default(),
+    )
+    .await;
+    grant(
+        &nexus,
+        &helper,
+        &[&own[..], &["quarantine"]].concat(),
+        AuthorityScope::default(),
+    )
+    .await;
+    let writer = nexus.session(AuthContext::principal(&writer));
+    let helper = nexus.session(AuthContext::principal(&helper));
+    for _ in 0..2 {
+        let created = run_as(
+            &writer,
+            &format!(
+                r#"CREATE ASSERTION ?a {{ SET FIELDS {{proposition: "{proposition}",
+                   asserted_by: {{id: "C-1"}}, stance: "support", mode: "stated", confidence: 0.9}} }}"#
+            ),
+        )
+        .await;
+        assert_eq!(created.status, TopLevelStatus::Succeeded);
+    }
+
+    let touched = run_as(
+        &helper,
+        r#"UPDATE "A-1" SET FACET "MemoryScope" {task_ref: null, context_refs: []}"#,
+    )
+    .await;
+    assert_eq!(touched.status, TopLevelStatus::Succeeded);
+    let claim: ElementId = "A-1".parse().unwrap();
+    helper
+        .quarantine(DEFAULT_SPACE, claim, "second look")
+        .await
+        .unwrap();
+    helper
+        .release_quarantine(DEFAULT_SPACE, claim)
+        .await
+        .unwrap();
+
+    for command in [
+        r#"TRANSITION "A-1" TO "retracted""#,
+        r#"TRANSITION "A-1" TO "superseded" BY "A-2""#,
+    ] {
+        assert_eq!(
+            error_code(&run_as(&helper, command).await),
+            "RetractionNotAuthorized",
+            "{command}"
+        );
+    }
+    // The origin still names the latest writer, and nothing beyond its wire form.
+    let seen = run_as(
+        &nexus.system_session(),
+        r#"FIND(?a._system.origin) WHERE { ?a ASSERTION {id: "A-1"} }"#,
+    )
+    .await;
+    assert_eq!(
+        seen.first_result().unwrap()[0],
+        serde_json::json!({"principal_id": "kip:principal:helper", "channel": "governance"})
+    );
+    assert_eq!(
+        run_as(&writer, r#"TRANSITION "A-1" TO "retracted""#)
+            .await
+            .status,
+        TopLevelStatus::Succeeded,
+        "the author keeps the right through somebody else's write"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Classification propagation, authority ceilings, quarantine
 // ---------------------------------------------------------------------------

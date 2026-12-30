@@ -320,18 +320,41 @@ impl WriteContext {
 /// The origin a later write leaves on a row: who made that write, beside what
 /// the row keeps for life.
 ///
-/// Those are the engine's own runtime record and the import the element arrived
-/// by. A row that lost the latter to a relabelling or a release from quarantine
-/// would turn an imported outcome into a local grade and an imported claim into
-/// the releaser's own (§41.6, §41.7).
+/// Those are the engine's own runtime record, the import the element arrived by,
+/// and its author. A row that lost the import to a relabelling or a release from
+/// quarantine would turn an imported outcome into a local grade (§41.6). One that
+/// lost its author would hand the claim to whoever touched it last, so the author
+/// is written down as soon as someone else makes the write.
 pub(crate) fn restamp_origin(previous: &Json, origin: &Json) -> Json {
     let mut next = origin.clone();
+    if let Some(author) = previous
+        .get("author")
+        .or_else(|| previous.get("principal_id"))
+        && origin.get("principal_id") != Some(author)
+    {
+        next["author"] = author.clone();
+    }
     for member in ["_kip_runtime", "import", "import_id"] {
         if let Some(kept) = previous.get(member) {
             next[member] = kept.clone();
         }
     }
     next
+}
+
+/// The Principal that first wrote an element in this Space.
+///
+/// `origin.principal_id` names whoever made the latest write, which is not the
+/// question any check on "their own" record asks. An import has no author here:
+/// running one is not writing what it carried (§41.7).
+pub(crate) fn author_of(origin: &Json) -> Option<&str> {
+    if origin.get("import").is_some() {
+        return None;
+    }
+    origin
+        .get("author")
+        .or_else(|| origin.get("principal_id"))
+        .and_then(Json::as_str)
 }
 
 impl Store {
@@ -530,10 +553,27 @@ mod tests {
         assert_eq!(
             row.origin,
             json!({
-                "principal_id": "p-1", "channel": "test",
+                "principal_id": "p-1", "channel": "test", "author": "importer",
                 "import_id": "sha256:00", "import": import,
             })
         );
+        assert_eq!(author_of(&row.origin), None);
+    }
+
+    #[test]
+    fn an_update_keeps_the_author_whoever_makes_it() {
+        let write_as = |principal: &str| WriteContext {
+            origin: json!({"principal_id": principal}),
+            ..context()
+        };
+        let mut row = ConceptRow::default();
+        write_as("alice").stamp_new(&mut row);
+        assert_eq!(row.origin, json!({"principal_id": "alice"}));
+        for writer in ["bob", "carol", "alice", "bob"] {
+            write_as(writer).stamp_update(&mut row);
+            assert_eq!(row.origin["principal_id"], writer);
+            assert_eq!(author_of(&row.origin), Some("alice"));
+        }
     }
 
     #[test]

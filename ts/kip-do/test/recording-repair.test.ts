@@ -271,6 +271,12 @@ describe('recording repair', () => {
       expect(codeOf(() => session.repairRecording(repair(source, wrong, current, [foreign])))).toBe('NotAuthorized')
       expect(version(nexus, wrong)).toBe(current)
 
+      // An update does not make the extraction the updater's to repair, nor take
+      // it from its recorder.
+      other.execute('UPDATE :wrong SET FACET "MemoryScope" {task_ref: null, context_refs: []}', { wrong })
+      expect(codeOf(() => other.repairRecording(repair(source, wrong, current + 1)))).toBe('NotAuthorized')
+      session.repairRecording(repair(source, wrong, current + 1))
+
       expect(
         codeOf(() =>
           nexus.execute('MUTATE { CREATE ACTIVITY ?x { SET FIELDS {activity_class: "recording_repair", status: "completed"} } }'),

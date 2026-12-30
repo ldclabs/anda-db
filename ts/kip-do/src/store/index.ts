@@ -19,6 +19,7 @@ export {
   PAYLOAD_PURGED,
   State,
   TABLES,
+  authorOf,
   blankEnvelope,
   bumpPlane,
   changeEntryOf,

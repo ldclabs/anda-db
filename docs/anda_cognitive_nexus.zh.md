@@ -370,6 +370,8 @@ Receipt             事实 (Fact)      —— 实际持久化提交了什么
 
 尽管统一采用 `TRANSITION` 语句表达所有生命周期跃迁，但权限检查依然严格绑定具体流转的目标状态。将主张流转至 `retracted` 或 `superseded` 状态，代表*原声明来源方*主动撤回或替代其主张，只有两种身份具备此资格：你亲自撰写了该主张，或绑定关系表明你全权代表该 Actor。其余主体只能将其流转至 `archived` 或 `tombstoned` 状态。因此，`retract_own` 与 `supersede_own` 守卫前一对状态，`archive` 与 `tombstone` 守卫后一对状态；管理审核人员若试图直接代表原作者撤回声明将被权限系统显式拒绝。
 
+“亲自撰写”指最初写入该主张。`_system.origin.principal_id` 记录的是最近一次写入者，因此当其他 Principal 更新、重新分级或解除隔离该主张时，引擎会另行保留最初的作者。记录修复（recording repair）与评分结果的观察者检查也以该作者为准。若主张在旧版本中已被其他 Principal 更新过，则没有留下作者记录，此时以升级前最后一次写入者为准。
+
 ### 分级分类、权限上限与隔离区
 
 实体的 `governance` 块在语法解析层被 `anda_kip` 严格禁止赋值，文本输入与预解析 AST 路径均受此约束。治理状态只能通过 `Session::classify` / `elevate_authority` / `quarantine` 进行变更，且*扩大公开范围*或*提升权限能力*的方向属于高危特权：提高密级需要 `update` 权限，降低密级则需要特许的 `declassify` 权限；降低权限上限无需审批，提高权限上限则可能触发审批流。

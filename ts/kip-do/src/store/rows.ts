@@ -197,18 +197,34 @@ export function blankEnvelope(id: number): Envelope {
  * The origin a later write leaves on a row: who made that write, beside what
  * the row keeps for life.
  *
- * Those are the engine's own runtime record and the import the element arrived
- * by. A row that lost the latter to a relabelling or a release from quarantine
- * would turn an imported outcome into a local grade and an imported claim into
- * the releaser's own (§41.6, §41.7).
+ * Those are the engine's own runtime record, the import the element arrived by,
+ * and its author. A row that lost the import to a relabelling or a release from
+ * quarantine would turn an imported outcome into a local grade (§41.6). One that
+ * lost its author would hand the claim to whoever touched it last, so the author
+ * is written down as soon as someone else makes the write.
  */
 export function restampOrigin(previous: JsonMap, origin: JsonMap): JsonMap {
   const next: JsonMap = { ...origin }
+  const author = previous.author ?? previous.principal_id
+  if (author !== undefined && author !== origin.principal_id) next.author = author
   for (const member of ['_kip_runtime', 'import', 'import_id']) {
     const kept = previous[member]
     if (kept !== undefined) next[member] = kept
   }
   return next
+}
+
+/**
+ * The Principal that first wrote an element in this Space.
+ *
+ * `origin.principal_id` names whoever made the latest write, which is not the
+ * question any check on "their own" record asks. An import has no author here:
+ * running one is not writing what it carried (§41.7).
+ */
+export function authorOf(origin: JsonMap): string | null {
+  if (origin.import !== undefined) return null
+  const author = origin.author ?? origin.principal_id
+  return typeof author === 'string' ? author : null
 }
 
 /** A Concept — a unit of meaning (Spec §10). */

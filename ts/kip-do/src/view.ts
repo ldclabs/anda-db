@@ -63,7 +63,8 @@ function present(map: Record<string, Json | undefined>): JsonMap {
 
 /** The `id`, `kind` and `_system` block every element carries. */
 function envelope(id: ElementId, row: Envelope): JsonMap {
-  const { _kip_runtime, ...origin } = row.origin
+  // `author` is the engine's own note, not a member of the wire form (§6.2).
+  const { _kip_runtime, author: _author, ...origin } = row.origin
   const runtime = (_kip_runtime ?? {}) as JsonMap
   return present({
     id: formatElementId(id),

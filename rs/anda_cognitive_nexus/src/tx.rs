@@ -714,17 +714,11 @@ impl Transaction {
     /// A moderator who holds neither may exclude the Assertion from recall, but
     /// must not record it as *the source having retracted* — that would be the
     /// engine stating something about the source that never happened, which is
-    /// the dishonesty §14.1 exists to forbid. Importing is not writing it either:
-    /// an imported claim's origin names the Principal that ran the import, who
-    /// gains no standing over it (§41.7).
+    /// the dishonesty §14.1 exists to forbid. Updating or importing the claim is
+    /// not writing it either (§41.7).
     pub fn may_represent_assertion(&self, row: &AssertionRow) -> bool {
-        let wrote_it = row.origin.get("import").is_none()
-            && row
-                .origin
-                .get("principal_id")
-                .and_then(Json::as_str)
-                .is_some_and(|principal| principal == self.auth.principal_id);
-        wrote_it || self.authority.is_bound_to_actor(&row.asserted_by_key)
+        crate::store::write::author_of(&row.origin) == Some(self.auth.principal_id.as_str())
+            || self.authority.is_bound_to_actor(&row.asserted_by_key)
     }
 
     /// Carries classification and authority lineage onto derived elements.
