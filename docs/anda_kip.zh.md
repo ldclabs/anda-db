@@ -423,6 +423,11 @@ request.validate()?;
 
 `Request::validate` 负责校验无需引擎介入即可判定的信封不变式：协议版本有效性、`operations[]` 非空且有界、多操作时显式声明 `execution.mode`、`atomic` 严禁与 `on_error: continue` 混用、`op_id` 全局唯一、每个 operation 仅允许包含 `command`、`ast`、`control` 之一、参数与摄取绑定名称格式正确。
 
+未使用的载荷字段应省略，显式填写 `null` 会导致请求无效。通过协议发送
+`repair_recording` 时，必须提供 `replacement_refs`（无替代记录时填 `[]`）、
+非空且不重复的 `invalidated_refs`、SHA-256 来源摘要和正整数版本号。
+修复载荷格式错误时，整批请求会在执行前被拒绝。
+
 ### 8.2 执行模式（Execution Modes）
 
 | 模式 | 保证语义 |

@@ -360,6 +360,31 @@ async fn a_grounded_belief_about_a_missing_proposition_is_insufficient_not_empty
     )
     .await;
     assert_eq!(propositions.as_array().map(Vec::len), Some(0));
+
+    // The tuple is still missing, but another value now decides this slot until July.
+    ok(
+        &nexus,
+        r#"MUTATE {
+            CREATE CONCEPT ?light { TYPE "Option" NAME "Light mode" }
+            ASSERT (:a, "prefers", ?light) {
+                by: :a, mode: "stated", confidence: 1, at: "2026-06-01T00:00:00.000Z",
+                valid: {until: "2026-07-01T00:00:00.000Z"}
+            }
+        }"#,
+        json!({"a": {"id": handle(&created, "alice")}}),
+    )
+    .await;
+    let answer = ok(
+        &nexus,
+        r#"FIND(?b.status, ?b.slot_status, ?b.basis.next_invalid_at)
+           WHERE { ?b BELIEF (:a, "prefers", :d) } FOR TIME "2026-06-15T00:00:00.000Z""#,
+        json!({"a": {"id": handle(&created, "alice")}, "d": {"id": handle(&created, "dark")}}),
+    )
+    .await;
+    assert_eq!(
+        answer,
+        json!([["insufficient", "accepted", "2026-07-01T00:00:00.000Z"]])
+    );
 }
 
 /// A BELIEF SLOT reports its own coordinates and a wire-shaped subject.

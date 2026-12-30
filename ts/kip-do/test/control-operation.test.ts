@@ -78,7 +78,8 @@ describe('structured CONTROL operations', () => {
     const stub = db('replay')
     const alice = await person(stub, 'alice')
     const before = await seq(stub)
-    const first = await control(stub, quarantine('alice', true), keyed('hold-1'))
+    const guarded = { ...keyed('hold-1'), preconditions: { space_seq: before } }
+    const first = await control(stub, quarantine('alice', true), guarded)
     expect(first.results[0]).toMatchObject({
       status: 'succeeded',
       result: { target_ref: { id: alice }, quarantined: true },
@@ -87,13 +88,17 @@ describe('structured CONTROL operations', () => {
     expect(first.results[0]!.result).toEqual({ target_ref: { id: alice }, quarantined: true })
 
     const after = await seq(stub)
-    const replay = await control(stub, quarantine('alice', true), keyed('hold-1'))
+    const replay = await control(stub, quarantine('alice', true), guarded)
+    expect(replay.status, JSON.stringify(replay)).toBe('succeeded')
     expect(replay.results[0]!.result).toEqual(first.results[0]!.result)
-    expect(replay.results[0]!.receipt!.tx_id).toBe(first.results[0]!.receipt!.tx_id)
+    expect(replay.results[0]!.receipt).toEqual(first.results[0]!.receipt)
+    expect(refused(await control(stub, quarantine('alice', false), {
+      ...guarded, ...keyed('release-1'),
+    }))).toBe('PreconditionFailed')
     expect(await seq(stub)).toBe(after)
 
     // The key names one intent. Another payload under it is a different one.
-    expect(refused(await control(stub, quarantine('alice', false), keyed('hold-1')))).toBe('IdempotencyConflict')
+    expect(refused(await control(stub, quarantine('alice', false), guarded))).toBe('IdempotencyConflict')
   })
 
   it('reports work already done as no_effect and takes no sequence', async () => {
@@ -102,11 +107,15 @@ describe('structured CONTROL operations', () => {
     await person(stub, 'bob')
     await control(stub, quarantine('alice', true))
     const held = await seq(stub)
+    const receipts = []
     for (const extra of [{}, keyed('again'), keyed('again')]) {
       const again = await control(stub, quarantine('alice', true), extra)
       expect(again.results[0]!.status).toBe('no_effect')
+      expect(again.results[0]!.receipt!.transaction_class).toBe('governance')
       expect(again.results[0]!.receipt!.space_seq).toBeUndefined()
+      receipts.push(again.results[0]!.receipt)
     }
+    expect(receipts[2]).toEqual(receipts[1])
     // Releasing what is not held is done already, whatever else it is.
     expect((await control(stub, quarantine('bob', false))).results[0]!.status).toBe('no_effect')
     expect(await seq(stub)).toBe(held)
@@ -155,6 +164,19 @@ describe('structured CONTROL operations', () => {
     expect(refused(await control(stub, { action: 'erasure_plan', plan: { plan_id: 'p' } }))).toBe(
       'UnsupportedCapability',
     )
+  })
+
+  it('rejects ambiguous RPC payloads before running a control operation', async () => {
+    const stub = db('rpc-payload')
+    await person(stub, 'alice')
+    const before = await seq(stub)
+    const mixed = { command: 'DESCRIBE SPACE', control: quarantine('alice', true) }
+    await runInDurableObject(stub, (database: KipDatabase) => {
+      expect(database.executeKip(mixed).error?.code).toBe('InvalidRequestEnvelope')
+      expect(database.executeKipBatch([mixed])[0]!.error?.code).toBe('InvalidRequestEnvelope')
+      expect(database.executeKip({}).error?.code).toBe('InvalidRequestEnvelope')
+    })
+    expect(await seq(stub)).toBe(before)
   })
 
   it('refuses a malformed payload with the request, before anything runs', async () => {
@@ -241,6 +263,7 @@ describe('structured CONTROL operations', () => {
     }
     const first = await control(stub, payload, keyed('repair-1'))
     expect(first.status, JSON.stringify(first)).toBe('succeeded')
+    expect(first.results[0]!.receipt!.transaction_class).toBe('governance')
     expect(first.results[0]!.result).toEqual({
       repair_ref: expect.any(String),
       invalidated_refs: [wrong],

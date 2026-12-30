@@ -1071,13 +1071,17 @@ impl Transaction {
             } else {
                 ReceiptStatus::Committed
             };
-            let transaction_class = if written == 0
+            // A CONTROL repair remains governance even though it writes an Activity.
+            let transaction_class = if !entry.transaction_class.is_empty() {
+                entry.transaction_class.as_str()
+            } else if written == 0
                 && self.control_effects.iter().any(|c| {
                     matches!(
                         c.kind.as_str(),
                         "schema" | "identity" | "policy" | "trust" | "authorization"
                     )
-                }) {
+                })
+            {
                 "governance"
             } else if written == 0 && !self.control_effects.is_empty() {
                 "service"

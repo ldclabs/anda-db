@@ -746,23 +746,23 @@ impl Context<'_> {
     ) -> impl Future<Output = Result<Belief, KipError>> + Send {
         Box::pin(async move {
             self.require_projection_history(policy)?;
-            let slot_status = match self.slot_def(predicate_ref) {
-                Some(def) => {
-                    let mut statuses = Vec::new();
-                    let mine = self.partition_of(&def, object).await?;
-                    let members = self.slot_propositions(subject, predicate_ref).await?;
-                    for member in members {
-                        if self.member_partition(&def, member).await? == mine {
-                            statuses.push(self.project_belief(member, policy, at).await?.status);
-                        }
+            let mut slot_status = BeliefStatus::Insufficient;
+            let mut next = None;
+            if let Some(def) = self.slot_def(predicate_ref) {
+                let mine = self.partition_of(&def, object).await?;
+                for member in self.slot_propositions(subject, predicate_ref).await? {
+                    if self.member_partition(&def, member).await? == mine {
+                        // All members report the same slot status and its expiry.
+                        let candidate = self.project_belief(member, policy, at).await?;
+                        slot_status = candidate.slot_status;
+                        next = candidate.basis.next_invalid_at;
+                        break;
                     }
-                    summarize(statuses)
                 }
-                None => BeliefStatus::Insufficient,
-            };
+            }
             Ok(Belief {
                 proposition: None,
-                basis: self.projection_basis(policy, at, None),
+                basis: self.projection_basis(policy, at, next),
                 status: BeliefStatus::Insufficient,
                 slot_status,
                 support: 0.0,
@@ -1421,21 +1421,28 @@ impl Context<'_> {
             // Each candidate names the slot it competes in: its partition
             // under `functional_by`, and itself where the predicate keeps no
             // slot (§47.3).
-            let slot_statuses: Vec<BeliefStatus> = (0..beliefs.len())
-                .map(|i| {
-                    if !frame.slot_lines {
-                        return summarize([beliefs[i].status]);
+            if frame.slot_lines {
+                // A rival's dependency can expire before this candidate's own.
+                let mut slots = BTreeMap::new();
+                for (&member, belief) in frame.members.iter().zip(&beliefs) {
+                    let (status, next) = slots
+                        .entry(frame.partition(member))
+                        .or_insert((BeliefStatus::Insufficient, None::<String>));
+                    *status = summarize([*status, belief.status]);
+                    if let Some(at) = &belief.basis.next_invalid_at
+                        && next.as_ref().is_none_or(|old| at < old)
+                    {
+                        *next = Some(at.clone());
                     }
-                    let mine = frame.partition(frame.members[i]);
-                    summarize(
-                        (0..beliefs.len())
-                            .filter(|&j| frame.partition(frame.members[j]) == mine)
-                            .map(|j| beliefs[j].status),
-                    )
-                })
-                .collect();
-            for (belief, slot_status) in beliefs.iter_mut().zip(slot_statuses) {
-                belief.slot_status = slot_status;
+                }
+                for (&member, belief) in frame.members.iter().zip(&mut beliefs) {
+                    (belief.slot_status, belief.basis.next_invalid_at) =
+                        slots[&frame.partition(member)].clone();
+                }
+            } else {
+                for belief in &mut beliefs {
+                    belief.slot_status = summarize([belief.status]);
+                }
             }
             Ok(beliefs)
         })

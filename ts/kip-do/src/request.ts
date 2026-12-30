@@ -13,7 +13,7 @@ import { canonicalJson, isJsonMap } from './json.js'
 import { KipError } from './errors.js'
 import type { RequestContext } from './governance/index.js'
 import type { JsonMap } from './json.js'
-import { parseControl, type ControlOperation } from './control-operation.js'
+import { controlMutates, parseControl, type ControlOperation } from './control-operation.js'
 import type { Command } from './kip/ast.js'
 import { parseAst, parseKip } from './kip/parser.js'
 import { checkIngest, type IngestContext } from './kml/index.js'
@@ -25,6 +25,8 @@ import type { ReadOptions } from './nexus.js'
 export interface EnvelopeSpace {
   id: string
   row(): { seq: number; schema_environment_version: number }
+  /** Whether this caller has a retained outcome for the operation's key. */
+  hasOutcome?(operation: KipOperation, index: number): boolean
   /** What the host declares around this Nexus (§67.4); empty when omitted. */
   host?: HostCapabilities
 }
@@ -82,9 +84,10 @@ export type ParsedOperation = Command | { Control: ControlOperation }
  * (§73.1).
  */
 export function parseOperation(operation: KipPayload): ParsedOperation {
+  const control = checkPayload(operation)
   const parsed: ParsedOperation =
-    operation.control !== undefined
-      ? { Control: parseControl(operation.control) }
+    control !== undefined
+      ? { Control: control }
       : operation.ast !== undefined
         ? parseAst(operation.ast)
         : parseKip(operation.command ?? '')
@@ -100,7 +103,7 @@ export function parseOperation(operation: KipPayload): ParsedOperation {
 }
 
 /** Checks which payload an operation carries, before any is parsed (§73.2). */
-function checkPayload(operation: KipOperation): void {
+function checkPayload(operation: KipPayload): ControlOperation | undefined {
   if (!isJsonMap(operation as unknown)) {
     throw new KipError('InvalidRequestEnvelope', 'an operation is an object')
   }
@@ -124,7 +127,7 @@ function checkPayload(operation: KipOperation): void {
   }
   // A malformed structured payload is a malformed request, as the wire schema
   // has it: no operation of the batch runs beside it.
-  if (operation.control !== undefined) parseControl(operation.control)
+  return operation.control === undefined ? undefined : parseControl(operation.control)
 }
 
 /** The request envelope this object reads (Spec §71). */
@@ -332,25 +335,26 @@ export function checkEnvelope(envelope: KipRequestEnvelope, space: EnvelopeSpace
     )
   }
 
-  // §35.4.
+  // A retry can be stale because its own first attempt committed (§34.3).
+  // Only defer to CONTROL replay if every operation has a retained outcome.
+  // Session.control still checks authority and the request digest.
   const preconditions = envelope.preconditions
   if (preconditions !== undefined) {
     const row = space.row()
-    if (
-      preconditions.space_seq !== undefined &&
-      row.seq !== preconditions.space_seq
-    ) {
+    const staleSeq = preconditions.space_seq !== undefined && row.seq !== preconditions.space_seq
+    const staleSchema = preconditions.schema_environment_version !== undefined &&
+      row.schema_environment_version !== preconditions.schema_environment_version
+    const replay = (staleSeq || staleSchema) && operations.every((op, index) =>
+      op.control !== undefined && controlMutates(op.control) && space.hasOutcome?.(op, index),
+    )
+    if (staleSeq && !replay) {
       throw new KipError(
         'PreconditionFailed',
         `this request expects ${space.id} at sequence ` +
           `${preconditions.space_seq}, and it is at ${row.seq}`,
       )
     }
-    if (
-      preconditions.schema_environment_version !== undefined &&
-      row.schema_environment_version !==
-        preconditions.schema_environment_version
-    ) {
+    if (staleSchema && !replay) {
       throw new KipError(
         'PreconditionFailed',
         `this request expects Schema Environment version ` +

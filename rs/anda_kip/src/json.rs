@@ -8,11 +8,12 @@ use std::fmt;
 
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// Unlike serde's default `Option`, a present JSON null remains `Some(Null)`.
-pub(crate) fn deserialize_present_json<'de, D: Deserializer<'de>>(
+/// Decode a present member as T. JSON null stays `Some(Null)` for Json and
+/// fails for a payload type that cannot represent null.
+pub(crate) fn deserialize_present_json<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
-) -> Result<Option<Json>, D::Error> {
-    Json::deserialize(decoder).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
 }
 
 pub(crate) fn validate_number(number: &Number) -> Result<(), KipError> {

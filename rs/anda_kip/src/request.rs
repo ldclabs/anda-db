@@ -608,14 +608,26 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<CommandType>,
     /// The KIP command text.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub command: Option<String>,
     /// A pre-parsed command, where the runtime advertises the capability.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ast: Option<Command>,
     /// A structured control-plane or audit operation, where the runtime
     /// advertises `control_operations` (§73.2). It has no textual form.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub control: Option<ControlOperation>,
     /// Operation-local parameter bindings.
     ///

@@ -45,6 +45,7 @@ pub enum ControlOperation {
     /// Invalidates a wrong extraction (§57.8, `repair_recording`).
     RepairRecording {
         /// The repair, with the versions it was decided against.
+        #[serde(deserialize_with = "decode_repair")]
         repair: RecordingRepair,
     },
     /// Reads the exposure log in bounded pages (§66.8, `read_audit`).
@@ -96,6 +97,18 @@ pub enum DraftSymbolKind {
     PredicateType,
 }
 
+// The host type defaults this list for older callers. On the wire it is
+// required, even for a repair that has no replacements.
+fn decode_repair<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<RecordingRepair, D::Error> {
+    let value = Json::deserialize(decoder)?;
+    if value.get("replacement_refs").is_none() {
+        return Err(serde::de::Error::missing_field("replacement_refs"));
+    }
+    RecordingRepair::deserialize(value).map_err(serde::de::Error::custom)
+}
+
 impl ControlOperation {
     /// The action's wire name.
     pub const fn action(&self) -> &'static str {
@@ -125,16 +138,45 @@ impl ControlOperation {
             Ok(())
         }
         match self {
-            ControlOperation::RepairRecording { repair } => repair
-                .expected_versions
-                .values()
-                .all(|version| *version <= crate::MAX_SAFE_INTEGER)
-                .then_some(())
-                .ok_or_else(|| {
-                    KipError::invalid_request_envelope(
-                        "control.repair.expected_versions exceed the portable integer range",
-                    )
-                }),
+            ControlOperation::RepairRecording { repair } => {
+                let mut seen = std::collections::HashSet::new();
+                if repair.source_ref.is_empty()
+                    || repair.source_locator.is_empty()
+                    || repair.invalidated_refs.is_empty()
+                    || repair
+                        .invalidated_refs
+                        .iter()
+                        .any(|id| id.is_empty() || !seen.insert(id))
+                    || repair.replacement_refs.iter().any(String::is_empty)
+                {
+                    return Err(KipError::invalid_request_envelope(
+                        "control.repair requires non-empty references and distinct invalidated_refs",
+                    ));
+                }
+                if !repair
+                    .source_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(|hex| {
+                        hex.len() == 64
+                            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+                {
+                    return Err(KipError::invalid_request_envelope(
+                        "control.repair.source_digest requires sha256: and 64 lowercase hex digits",
+                    ));
+                }
+                if repair.expected_versions.is_empty()
+                    || repair
+                        .expected_versions
+                        .values()
+                        .any(|v| !(1..=crate::MAX_SAFE_INTEGER).contains(v))
+                {
+                    return Err(KipError::invalid_request_envelope(
+                        "control.repair.expected_versions requires positive safe integers",
+                    ));
+                }
+                Ok(())
+            }
             ControlOperation::ReadExposures {
                 after_seq,
                 limit,
@@ -195,7 +237,7 @@ mod tests {
         for (control, mutates) in [
             (
                 json!({"action": "repair_recording", "repair": {
-                    "source_ref": "E:1", "source_digest": "sha256:0", "source_locator": "/0",
+                    "source_ref": "E:1", "source_digest": format!("sha256:{}", "0".repeat(64)), "source_locator": "/0",
                     "invalidated_refs": ["A:1"], "replacement_refs": [],
                     "reason": "extraction_error", "expected_versions": {"A:1": 1}
                 }}),
@@ -251,6 +293,50 @@ mod tests {
             let err = decode(control.clone()).unwrap().parse().unwrap_err();
             assert_eq!(err.code, KipErrorCode::InvalidRequestEnvelope, "{control}");
         }
+    }
+
+    #[test]
+    fn malformed_control_rejects_the_batch_before_execution() {
+        let repair = json!({
+            "source_ref": "E-1", "source_digest": format!("sha256:{}", "0".repeat(64)),
+            "source_locator": "/0", "invalidated_refs": ["A-1"], "replacement_refs": [],
+            "reason": "extraction_error", "expected_versions": {"A-1": 1}
+        });
+        let prepare = |op: Json| {
+            crate::PreparedRequest::from_value(json!({
+                "kip": "2.0", "execution": {"mode": "sequence"},
+                "operations": [{"command": "CREATE CONCEPT ?p { TYPE \"Person\" NAME \"Alice\" }"}, op]
+            }))
+        };
+        let operation =
+            |repair: &Json| json!({"control": {"action": "repair_recording", "repair": repair}});
+        assert!(prepare(operation(&repair)).is_ok());
+        for (key, value) in [
+            ("source_digest", json!("sha256:0")),
+            ("source_ref", json!("")),
+            ("source_locator", json!("")),
+            ("invalidated_refs", json!([])),
+            ("invalidated_refs", json!(["A-1", "A-1"])),
+            ("replacement_refs", json!([""])),
+            ("expected_versions", json!({})),
+            ("expected_versions", json!({"A-1": 0})),
+        ] {
+            let mut invalid = repair.clone();
+            invalid[key] = value;
+            assert!(
+                matches!(prepare(operation(&invalid)), Err(e) if e.code == KipErrorCode::InvalidRequestEnvelope),
+                "{invalid}"
+            );
+        }
+        let mut missing = repair;
+        missing.as_object_mut().unwrap().remove("replacement_refs");
+        assert!(prepare(operation(&missing)).is_err());
+        for other in ["command", "ast"] {
+            let mut mixed = json!({"control": {"action": "read_exposures"}});
+            mixed[other] = Json::Null;
+            assert!(prepare(mixed).is_err());
+        }
+        assert!(prepare(json!({"command": "DESCRIBE SPACE", "control": null})).is_err());
     }
 
     #[test]

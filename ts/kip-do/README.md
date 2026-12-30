@@ -128,8 +128,10 @@ An operation carries exactly one of `command`, `ast` and `control` (§73.2).
 some text lowers to it. `control` runs `repair_recording`, `read_exposures`,
 `promote_draft` or `set_quarantine` under the caller's permissions, with
 idempotency keys and Receipts; `erasure_plan` is not served. Only host code may
-build a `control` payload. `executeKip` accepts `{ ast }` and `{ control }` in
-place of text.
+build a `control` payload. `executeKip` and `executeKipBatch` enforce the same
+single-payload rule as HTTP. When retrying a CONTROL write, reuse its original
+key and preconditions. A retained outcome replays with its original governance
+Receipt even if the first commit advanced the Space sequence.
 
 A multi-tenant host authenticates its callers by overriding
 `KipDatabase.authenticate`, which returns the identity the *host observed* about

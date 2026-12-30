@@ -266,6 +266,8 @@ EXPECT VERSION 5 OF FACET "MnemonicState" 针对指定符号的单个 Facet
 
 `BELIEF SLOT` 每个主语返回一行。`accepted_values` 是被接受的宾语，形式与 KQL 返回值一致：字面值，或 Concept 的 `{id}`。所有候选都被否定时，槽位为 `uncertain`。第三个参数把 `functional_by` 槽位限定到一个分区：`BELIEF SLOT (:alice, "prefers", "color_scheme")`。
 
+当主语、谓词和宾语都已指定，但对应的 Proposition 不存在时，`BELIEF` 返回 `status: "insufficient"`。同一槽位的其他候选仍能决定 `slot_status`，它们最早的已知失效时间也会计入 `basis.next_invalid_at`。
+
 单值谓词（functional predicate）会触发冲突集扩展：即使没有任何人声称“非健康”，只要有人主张“降级”，而 Schema 规定该谓词只能存在单一事实，则冲突直接成立。
 
 投影判定策略带有明确的命名与版本号，并随结果一同返回。阈值的任何修改都会导致返回的策略 ID 变更 —— 否则系统的审计链条将失真。

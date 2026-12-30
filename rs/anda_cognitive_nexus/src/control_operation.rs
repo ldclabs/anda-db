@@ -37,6 +37,12 @@ impl Session {
         control: &ControlOperation,
     ) -> impl Future<Output = Response> + Send {
         Box::pin(async move {
+            if call.request.is_dry_run() {
+                return Response::from(KipError::unsupported_capability(format!(
+                    "this engine previews no CONTROL operation; {} runs or it does not",
+                    control.action()
+                )));
+            }
             // The host methods run as the session, and this request may have
             // narrowed what the session is.
             let mut session = self.clone();
@@ -105,12 +111,6 @@ impl Session {
         call: &Call<'_>,
         control: &ControlOperation,
     ) -> Result<Response, KipError> {
-        if call.request.is_dry_run() {
-            return Err(KipError::unsupported_capability(format!(
-                "this engine previews no CONTROL operation; {} runs or it does not",
-                control.action()
-            )));
-        }
         let store = &self.nexus.store;
         let _guard = self.nexus.lock.write().await;
         store.reopen_if_poisoned().await?;
@@ -132,6 +132,7 @@ impl Session {
         self.check_preconditions(call.space, call.request).await?;
 
         let entry = JournalEntry {
+            transaction_class: "governance".into(),
             idempotency_key: crate::kml::scoped_idempotency_key(&self.auth, &key),
             request_digest: digest,
             origin: serde_json::to_value(crate::tx::receipt_origin(&self.auth))
@@ -320,7 +321,6 @@ async fn no_effect(
     cx.tx_id = crate::tx::no_effect_tx_id(&cx, &entry.idempotency_key);
     let journal = JournalEntry {
         status: "no_effect".into(),
-        transaction_class: "governance".into(),
         schema_environment_version: row.schema_environment_version,
         ..entry
     };

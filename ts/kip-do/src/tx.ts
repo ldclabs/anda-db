@@ -264,6 +264,8 @@ export class Transaction {
   runtimeResult: JsonMap | null = null
   /** What a protected operation answers with, journaled so that a resend gets it. */
   result: JsonMap | null = null
+  /** A CONTROL repair writes an Activity but still has a governance Receipt. */
+  isControl = false
   readonly attentionLeases: {
     reference: string
     version: number
@@ -1335,6 +1337,9 @@ export class Transaction {
     changes: ChangeEntry[],
     requestDigest: string,
   ): void {
+    const governance = this.isControl || (changes.length === 0 && this.controlEffects.some((c) =>
+      ['schema', 'identity', 'policy', 'trust', 'authorization'].includes(c.kind),
+    ))
     this.store.putTransaction({
       tx_id: this.cx.tx_id,
       space: this.cx.space,
@@ -1344,21 +1349,8 @@ export class Transaction {
       snapshot_seq: this.snapshotSeq,
       committed_at: committedAt ?? this.cx.at,
       status: seq === null ? 'no_effect' : 'committed',
-      transaction_class: changes.length
-        ? 'cognitive'
-        : this.controlEffects.some((c) =>
-              [
-                'schema',
-                'identity',
-                'policy',
-                'trust',
-                'authorization',
-              ].includes(c.kind),
-            )
-          ? 'governance'
-          : this.controlEffects.length
-            ? 'service'
-            : 'cognitive',
+      transaction_class: governance ? 'governance'
+        : changes.length === 0 && this.controlEffects.length ? 'service' : 'cognitive',
       idempotency_key: idempotencyKey,
       request_digest: requestDigest,
       semantic_plan_digest: '',

@@ -701,13 +701,24 @@ function projectFrame(cx: Context, frame: Frame, policy: Policy, validAt: string
   }
   // Each candidate names the slot it competes in: its partition under
   // `functional_by`, and itself where the predicate keeps no slot (§47.3).
-  const slots = new Map<string, string[]>()
+  if (!frame.slotLines) {
+    for (const belief of beliefs) belief.slotStatus = summarize([belief.status])
+    return beliefs
+  }
+  // A rival's dependency can expire before this candidate's own.
+  const slots = new Map<string, { status: string; next: string | null }>()
   beliefs.forEach((belief, i) => {
     const key = partitionOf(frame, frame.members[i]!)
-    slots.set(key, [...(slots.get(key) ?? []), belief.status])
+    const slot = slots.get(key) ?? { status: 'insufficient', next: null }
+    slot.status = summarize([slot.status, belief.status])
+    const at = belief.basis.next_invalid_at
+    if (typeof at === 'string' && (slot.next === null || at < slot.next)) slot.next = at
+    slots.set(key, slot)
   })
   beliefs.forEach((belief, i) => {
-    belief.slotStatus = summarize(frame.slotLines ? slots.get(partitionOf(frame, frame.members[i]!))! : [belief.status])
+    const slot = slots.get(partitionOf(frame, frame.members[i]!))!
+    belief.slotStatus = slot.status
+    belief.basis.next_invalid_at = slot.next
   })
   return beliefs
 }
@@ -732,24 +743,28 @@ export function ungroundedBelief(
   object: Json,
   policy: Policy,
   validAt: string,
- ): Belief {
+): Belief {
   checkProjectionHistory(cx, policy)
   const rules = members.length === 0 ? null : predicateRulesOf(cx, members[0]!)
   const keepsSlot = rules !== null && rules.temporal_conflict !== 'none' &&
     (rules.functional || rules.functional_by !== null)
-  const slotStatus = !keepsSlot ? 'insufficient' : summarize(
-    projectSlot(cx, members, policy, validAt)
-      .filter((belief) => {
-        const element = belief.proposition === null ? null : cx.load(belief.proposition)
-        return element !== null && element.kind === 'Proposition' &&
-          partitionKey(objectPartition(cx, rules.functional_by, element.row.object as Json)) ===
-            partitionKey(objectPartition(cx, rules.functional_by, object))
-      })
-      .map((belief) => belief.status),
-  )
+  let slotStatus = 'insufficient'
+  let next: string | null = null
+  if (keepsSlot) {
+    const mine = partitionKey(objectPartition(cx, rules.functional_by, object))
+    for (const belief of projectSlot(cx, members, policy, validAt)) {
+      const element = belief.proposition === null ? null : cx.load(belief.proposition)
+      if (element?.kind !== 'Proposition') continue
+      if (partitionKey(objectPartition(cx, rules.functional_by, element.row.object)) !== mine) continue
+      slotStatus = belief.slotStatus
+      const at = belief.basis.next_invalid_at
+      if (typeof at === 'string') next = at
+      break
+    }
+  }
   return {
     proposition: null,
-    basis: projectionBasis(cx, policy, validAt),
+    basis: projectionBasis(cx, policy, validAt, next),
     candidateStatus: 'insufficient', conflictRefs: [], conflictReasons: [],
     status: 'insufficient',
     support: 0,

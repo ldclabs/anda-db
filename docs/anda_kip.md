@@ -504,6 +504,11 @@ protocol version, a non-empty and bounded `operations[]`, a declared
 paired with `on_error: continue`, unique `op_id`s, exactly one of
 `command`/`ast`/`control` per operation, well-formed parameter and ingest binding names.
 
+Omit unused payload members. An explicit `null` is invalid. A wire
+`repair_recording` must include `replacement_refs` (use `[]` for none),
+distinct non-empty `invalidated_refs`, a SHA-256 source digest and positive
+expected versions. A malformed repair fails the envelope before any operation runs.
+
 ### 8.2 Execution modes
 
 | Mode | Guarantee |

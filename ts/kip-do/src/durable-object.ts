@@ -421,6 +421,12 @@ export class KipDatabase<Env = KipDatabaseEnv> extends DurableObject<Env> {
       checkEnvelope(envelope, {
         id: this.nexus.space,
         row: () => this.nexus.spaceRow(),
+        hasOutcome: (op, index) => {
+          const { idempotencyKey } = operationIdempotency(op, envelope, index)
+          if (!idempotencyKey) return false
+          const auth = this.authenticate(envelope.context)
+          return this.nexus.store.transactionForKey(this.nexus.space, auth.principal_id, idempotencyKey) !== null
+        },
         host: this.nexus.store.hostCapabilities,
       })
     } catch (err) {

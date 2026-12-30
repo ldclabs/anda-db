@@ -2518,8 +2518,11 @@ export class Session {
         return controlAnswer(recorded, replay(recorded))
       }
 
-      const begin = () =>
-        new Transaction(store, space, this.nexus.environment(space), this.origin(), false, authority, this.auth)
+      const begin = () => {
+        const tx = new Transaction(store, space, this.nexus.environment(space), this.origin(), false, authority, this.auth)
+        tx.isControl = true
+        return tx
+      }
       // Work already done (§32.8): no sequence, and journaled only when a
       // resend under its key must find it again.
       const noEffect = (result: JsonMap): ControlAnswer => {

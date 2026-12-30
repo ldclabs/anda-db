@@ -275,13 +275,13 @@ async fn an_action_the_engine_does_not_serve_is_an_unsupported_capability() {
     )
     .await;
     assert_eq!(refused(&plan), "UnsupportedCapability");
-    let preview = control(
-        &nexus,
+    for action in [
         quarantine("alice", true),
-        json!({"options": {"dry_run": true}}),
-    )
-    .await;
-    assert_eq!(refused(&preview), "UnsupportedCapability");
+        json!({"action": "read_exposures"}),
+    ] {
+        let preview = control(&nexus, action, json!({"options": {"dry_run": true}})).await;
+        assert_eq!(refused(&preview), "UnsupportedCapability");
+    }
 }
 
 #[tokio::test]
@@ -383,6 +383,9 @@ async fn a_recording_repair_replays_by_key_and_by_content() {
     let after = seq(&nexus).await;
     let replay = control(&nexus, payload.clone(), keyed("repair-1")).await;
     assert_eq!(replay.first_result(), first.first_result());
+    let receipt = first.results[0].receipt.as_ref().unwrap();
+    assert_eq!(receipt.transaction_class.as_deref(), Some("governance"));
+    assert_eq!(replay.results[0].receipt.as_ref(), Some(receipt));
     // The same repair under another key is already on record (§57.8).
     let again = control(&nexus, payload, keyed("repair-2")).await;
     assert_eq!(again.results[0].status, OperationStatus::NoEffect);

@@ -127,6 +127,24 @@ function newEvidence(nexus: CognitiveNexus, text: string): string {
 }
 
 describe('the Epistemic Projection', () => {
+  it('expires a missing tuple’s slot status with the value that decided it', async () => {
+    await withNexus('missing-slot-expiry', (nexus) => {
+      const { handles } = nexus.execute(`MUTATE {
+        CREATE CONCEPT ?user { TYPE "Person" NAME "Alex" }
+        CREATE CONCEPT ?dark { TYPE "Option" NAME "Dark mode" }
+        CREATE CONCEPT ?light { TYPE "Option" NAME "Light mode" }
+        ASSERT (?user, "prefers", ?light) {
+          by: ?user, mode: "stated", confidence: 1, at: "2026-06-01T00:00:00.000Z",
+          valid: {until: "2026-07-01T00:00:00.000Z"}
+        }
+      }`)
+      expect(nexus.query(
+        'FIND(?b.status, ?b.slot_status, ?b.basis.next_invalid_at) WHERE { ?b BELIEF (:a, "prefers", :d) } FOR TIME "2026-06-15T00:00:00.000Z"',
+        { a: { id: handles.user! }, d: { id: handles.dark! } },
+      )).toEqual([['insufficient', 'accepted', '2026-07-01T00:00:00.000Z']])
+    })
+  })
+
   it('reports nothing on record as insufficient, never as rejected', async () => {
     await withNexus('silence', (nexus) => {
       // The open-world state. Reporting it as `rejected` would turn an absence

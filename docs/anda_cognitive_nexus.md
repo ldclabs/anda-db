@@ -532,6 +532,10 @@ whose only candidates are rejected is `uncertain`. A third argument narrows a
 `functional_by` slot to one partition: `BELIEF SLOT (:alice, "prefers",
 "color_scheme")`.
 
+For a fully specified tuple with no Proposition, `BELIEF` returns
+`status: "insufficient"`. Other values in the same slot can still determine
+`slot_status`. Their earliest known expiry is included in `basis.next_invalid_at`.
+
 A functional predicate triggers conflict-set expansion: nobody said "not
 healthy", but somebody said "degraded", and the schema says there can be only
 one.
