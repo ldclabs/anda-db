@@ -136,6 +136,25 @@ pub fn export(
                 {
                     object.insert("object".into(), val);
                 }
+                if let Some(merged) = object.get("merged_into").and_then(Json::as_str) {
+                    if merged.is_empty() {
+                        object.remove("merged_into");
+                    } else {
+                        let target = merged.to_string();
+                        object.insert("merged_into".into(), serde_json::json!({ "id": target }));
+                    }
+                }
+                if let Some(lc) = object.get_mut("lifecycle").and_then(Json::as_object_mut) {
+                    for field in ["supersedes", "superseded_by", "corrects", "corrected_by"] {
+                        if let Some(arr) = lc.get_mut(field).and_then(Json::as_array_mut) {
+                            for item in arr.iter_mut() {
+                                if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                                    *item = serde_json::json!({ "id": s });
+                                }
+                            }
+                        }
+                    }
+                }
             }
             crate::projection::strength::strip(&mut rendered);
             if let Some(governance) = rendered["governance"].as_object_mut() {

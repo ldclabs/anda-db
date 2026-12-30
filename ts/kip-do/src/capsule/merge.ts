@@ -508,8 +508,13 @@ function build(
   switch (record.kind) {
     case 'Concept': {
       const schemaRef = text(view, 'schema_ref')
+      const mergedInto =
+        view.merged_into === undefined || view.merged_into === null || view.merged_into === ''
+          ? ''
+          : formatElementId(referenceId(view.merged_into, mapping, 'merged_into'))
       const row: ConceptRow = {
         ...base,
+        state: mergedInto === '' ? base.state : 'merged',
         client_key: clientKey,
         schema_ref: schemaRef,
         lineage: schemaRef === '' ? '' : lineageText(schemaRef),
@@ -519,7 +524,7 @@ function build(
         canonical_id: text(view, 'canonical_id'),
         aliases: strings(view, 'aliases'),
         attributes,
-        merged_into: '',
+        merged_into: mergedInto,
       }
       return { kind: 'Concept', row }
     }
@@ -715,9 +720,15 @@ function rewriteIds(
 ): string[] {
   const block = view[container]
   if (!isJsonMap(block) || !Array.isArray(block[field])) return []
-  return (block[field] as Json[])
-    .filter((item): item is string => typeof item === 'string')
-    .map((source) => formatElementId(resolveId(mapping, source, field)))
+  return (block[field] as Json[]).map((item) => {
+    const source = referenceTarget(item)
+    if (source === null || source === '') {
+      throw errors.capsuleValidationFailed(
+        `an imported \`${container}.${field}\` reference must carry an \`id\``,
+      )
+    }
+    return formatElementId(resolveId(mapping, source, field))
+  })
 }
 
 function rewriteStructural(

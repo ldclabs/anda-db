@@ -653,4 +653,93 @@ describe('Capsule import and PREVIEW IMPORT CAPSULE', () => {
       expect(destination.spaceRow().default_policy_id).toBe('')
     })
   })
+
+  it('exports and imports superseded Assertions and merged Concepts losslessly', async () => {
+      const capsule = await exportFrom('superseded-merged', (source) => {
+        source.execute(`
+          MUTATE {
+            CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+            CREATE CONCEPT ?alice_dup { TYPE "Person" NAME "Alice D." }
+            CREATE CONCEPT ?dark { TYPE "Option" NAME "Dark" }
+            CREATE CONCEPT ?light { TYPE "Option" NAME "Light" }
+            ENSURE PROPOSITION ?p1 (?alice_dup, "prefers", ?dark)
+            ENSURE PROPOSITION ?p2 (?alice, "prefers", ?light)
+            CREATE EVIDENCE ?e1 {
+              SET FIELDS {
+                evidence_class: "user_statement",
+                payload: "Dark",
+                observed_at: "2026-09-07T00:00:00.000Z",
+                content_digest: "sha256:6b21e8800c9f58f979e5cb2cf0ee7eb45a9e2b4b2a9d0b4f82e68bb82a8e7f12"
+              }
+            }
+            CREATE ASSERTION ?a1 {
+              SET FIELDS {
+                proposition: ?p1,
+                asserted_by: ?alice,
+                stance: "support",
+                mode: "stated",
+                confidence: 0.9,
+                asserted_at: "2026-09-07T00:00:00.000Z"
+              }
+              SET STRUCTURAL { ("evidence", ?e1) {role: "support"} }
+            }
+            CREATE ASSERTION ?a2 {
+              SET FIELDS {
+                proposition: ?p2,
+                asserted_by: ?alice,
+                stance: "support",
+                mode: "stated",
+                confidence: 0.95,
+                asserted_at: "2026-09-07T01:00:00.000Z"
+              }
+              SET STRUCTURAL { ("evidence", ?e1) {role: "support"} }
+            }
+            MERGE CONCEPT ?alice_dup INTO ?alice
+          }
+        `)
+        const [a1Id, a2Id] = source.query(
+          'FIND(?a.id) WHERE { ?a ASSERTION {} } ORDER BY ?a.asserted_at ASC',
+        ) as [string, string]
+        source.execute(`TRANSITION "${a1Id}" TO "superseded" BY "${a2Id}"`)
+        return source.describe(`
+          EXPORT CAPSULE ?x WHERE {
+            ?x CONCEPT {}
+            UNION { ?x PROPOSITION (?s, ?pred, ?o) }
+            UNION { ?x ASSERTION {} }
+            UNION { ?x EVIDENCE {} }
+          } WITH { closure: "closed" }
+        `)
+      })
+
+      await withDest('superseded-merged', true, (destination) => {
+        const report = destination.importCapsule(DEFAULT_SPACE, capsule)
+        expect(report.imported).toBe(true)
+        expect(report.counts.assertion).toBe(2)
+
+        const rows = destination.query(
+          'FIND(?a.lifecycle.status, ?a.lifecycle.supersedes, ?a.lifecycle.superseded_by) WHERE { ?a ASSERTION {} } ORDER BY ?a.asserted_at ASC',
+        ) as [string, string[], string[]][]
+        expect(rows[0]![0]).toBe('superseded')
+        expect(rows[0]![2]).toHaveLength(1)
+        expect(rows[1]![0]).toBe('active')
+        expect(rows[1]![1]).toHaveLength(1)
+
+        const records = (capsule.payload as JsonMap).records as JsonMap[]
+        const srcDupId = String(records.find((r) => r.name === 'Alice D.')!.id)
+        const dstDupId = report.identity_map[srcDupId]!
+        const srcAliceId = String(records.find((r) => r.name === 'Alice')!.id)
+        const dstAliceId = report.identity_map[srcAliceId]!
+        const mergedElem = destination.store.load(parseElementId(dstDupId))
+        expect(mergedElem?.kind).toBe('Concept')
+        if (mergedElem?.kind === 'Concept') {
+          expect(mergedElem.row.state).toBe(State.MERGED)
+          expect(mergedElem.row.merged_into).toBe(dstAliceId)
+        }
+        const canon = destination.query(
+          'FIND(?p.subject.id, ?p.canonical_subject.id) WHERE { ?p (?s, "prefers", {type: "Option", name: "Dark"}) }',
+        ) as [string, string][]
+        expect(canon[0]![0]).toBe(dstDupId)
+        expect(canon[0]![1]).toBe(dstAliceId)
+      })
+    })
 })

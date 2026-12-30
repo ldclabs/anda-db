@@ -746,3 +746,122 @@ async fn literal_object_propositions_export_and_import_losslessly() {
     assert_eq!(rep.counts["proposition"], 1);
     assert_eq!(rep.counts["assertion"], 1);
 }
+
+#[tokio::test]
+async fn superseded_assertions_and_merged_concepts_export_and_import_losslessly() {
+    let src = fresh("sup_src", true).await;
+    ok(
+        &src,
+        r#"DEFINE PREDICATE "office" { description: "Actor office.", functional: true }"#,
+    )
+    .await;
+    ok(
+        &src,
+        r#"MUTATE {
+            CREATE CONCEPT ?alice { TYPE "Person" NAME "Alice" }
+            CREATE CONCEPT ?alice_dup { TYPE "Person" NAME "Alice D." }
+            ENSURE PROPOSITION ?p1 (?alice_dup, "office", "Room 101")
+            ENSURE PROPOSITION ?p2 (?alice, "office", "Room 202")
+            CREATE EVIDENCE ?e1 {
+                SET FIELDS {evidence_class: "user_statement", payload: "Room 101", observed_at: "2026-09-07T00:00:00.000Z", content_digest: "sha256:6b21e8800c9f58f979e5cb2cf0ee7eb45a9e2b4b2a9d0b4f82e68bb82a8e7f12"}
+            }
+            CREATE ASSERTION ?a1 {
+                SET FIELDS {proposition: ?p1, asserted_by: ?alice, stance: "support", mode: "stated", confidence: 0.9, asserted_at: "2026-09-07T00:00:00.000Z"}
+                SET STRUCTURAL { ("evidence", ?e1) {role: "support"} }
+            }
+            CREATE ASSERTION ?a2 {
+                SET FIELDS {proposition: ?p2, asserted_by: ?alice, stance: "support", mode: "stated", confidence: 0.95, asserted_at: "2026-09-07T01:00:00.000Z"}
+                SET STRUCTURAL { ("evidence", ?e1) {role: "support"} }
+            }
+            MERGE CONCEPT ?alice_dup INTO ?alice
+        }"#,
+    )
+    .await;
+    let a_ids = ok(
+        &src,
+        r#"FIND(?a.id) WHERE { ?a ASSERTION {} } ORDER BY ?a.asserted_at ASC"#,
+    )
+    .await;
+    let a1_id = a_ids[0].as_str().unwrap();
+    let a2_id = a_ids[1].as_str().unwrap();
+    ok(
+        &src,
+        &format!(r#"TRANSITION {a1_id:?} TO "superseded" BY {a2_id:?}"#),
+    )
+    .await;
+
+    let art = ok(
+        &src,
+        r#"EXPORT CAPSULE ?x WHERE {
+            ?x CONCEPT {}
+            UNION { ?x PROPOSITION (?s, ?pred, ?o) }
+            UNION { ?x ASSERTION {} }
+            UNION { ?x EVIDENCE {} }
+        } WITH { closure: "closed" }"#,
+    )
+    .await;
+    let cap = anda_cognitive_nexus::capsule::parse(&art.to_string()).unwrap();
+    assert!(cap.payload.external_refs.is_empty());
+
+    let dst = fresh("sup_dst", true).await;
+    ok(
+        &dst,
+        r#"DEFINE PREDICATE "office" { description: "Actor office.", functional: true }"#,
+    )
+    .await;
+    let rep = dst
+        .system_session()
+        .import_capsule_mapped(
+            DEFAULT_SPACE,
+            &cap,
+            false,
+            &[anda_cognitive_nexus::capsule::SymbolMapping {
+                kind: "PredicateType".into(),
+                from: "kip://local/draft@0.0.0/office".into(),
+                to: "kip://local/draft@0.0.0/office".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep.counts["assertion"], 2);
+    let rows = ok(
+        &dst,
+        r#"FIND(?a.lifecycle.status, ?a.lifecycle.supersedes, ?a.lifecycle.superseded_by) WHERE {
+            ?a ASSERTION {}
+        } ORDER BY ?a.asserted_at ASC"#,
+    )
+    .await;
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr[0][0], "superseded");
+    assert_eq!(arr[0][2].as_array().unwrap().len(), 1);
+    assert_eq!(arr[1][0], "active");
+    assert_eq!(arr[1][1].as_array().unwrap().len(), 1);
+
+    let src_dup_id = cap
+        .payload
+        .records
+        .0
+        .iter()
+        .find(|r| r["name"] == "Alice D.")
+        .and_then(|r| r["id"].as_str())
+        .unwrap();
+    let dst_dup_id = &rep.mapping[src_dup_id];
+    let anda_cognitive_nexus::Element::Concept(merged_row) = dst
+        .store
+        .get_element(dst_dup_id.parse().unwrap())
+        .await
+        .unwrap()
+    else {
+        panic!("expected imported merged Concept");
+    };
+    assert_eq!(merged_row.state, "merged");
+    assert!(!merged_row.merged_into.is_empty());
+    let canon = ok(
+        &dst,
+        r#"FIND(?p.subject.id, ?p.canonical_subject.id) WHERE { ?p (?s, "office", "Room 101") }"#,
+    )
+    .await;
+    let c_arr = canon.as_array().unwrap();
+    assert_eq!(c_arr[0][0], dst_dup_id.as_str());
+    assert_eq!(c_arr[0][1], merged_row.merged_into.as_str());
+}

@@ -390,22 +390,36 @@ fn build(
         .to_string();
 
     Ok(match record.kind {
-        ElementKind::Concept => Element::Concept(Box::new(ConceptRow {
-            _id: id.seq,
-            schema_ref: text(view, "schema_ref"),
-            // The source's Space-local key stays at the source (§5.3).
-            key: String::new(),
-            name: text(view, "name"),
-            canonical_id: text(view, "canonical_id"),
-            aliases: strings(view, "aliases"),
-            attributes,
-            facets,
-            structural,
-            client_key,
-            expires_at,
-            retention,
-            ..Default::default()
-        })),
+        ElementKind::Concept => {
+            let merged_into = match view.get("merged_into") {
+                None | Some(Json::Null) => String::new(),
+                Some(Json::String(s)) if s.is_empty() => String::new(),
+                Some(other) => reference_id(Some(other), mapping, "merged_into")?.to_string(),
+            };
+            let state = if merged_into.is_empty() {
+                String::new()
+            } else {
+                crate::store::rows::state::MERGED.to_string()
+            };
+            Element::Concept(Box::new(ConceptRow {
+                _id: id.seq,
+                state,
+                schema_ref: text(view, "schema_ref"),
+                // The source's Space-local key stays at the source (§5.3).
+                key: String::new(),
+                name: text(view, "name"),
+                canonical_id: text(view, "canonical_id"),
+                aliases: strings(view, "aliases"),
+                attributes,
+                facets,
+                structural,
+                client_key,
+                expires_at,
+                retention,
+                merged_into,
+                ..Default::default()
+            }))
+        }
         ElementKind::Proposition => {
             let subject = endpoint(view.get("subject"), mapping, "subject")?;
             let object = endpoint(view.get("object"), mapping, "object")?;
@@ -638,8 +652,17 @@ fn rewrite_ids(
     };
     items
         .iter()
-        .filter_map(Json::as_str)
-        .map(|source| resolve(mapping, source, field).map(|id| id.to_string()))
+        .map(|item| {
+            let source = reference_target(item)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    KipError::new(
+                        KipErrorCode::CapsuleValidationFailed,
+                        format!("an imported `{container}.{field}` reference must carry an `id`"),
+                    )
+                })?;
+            resolve(mapping, &source, field).map(|id| id.to_string())
+        })
         .collect()
 }
 

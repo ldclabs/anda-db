@@ -154,6 +154,22 @@ export function exportCapsule(
     if (element === null || view === null) continue
     collectSchemaRefs(view, schemaRefs)
     const { canonical_subject: _subject, canonical_object: _object, ...record } = view
+    if (typeof record.merged_into === 'string') {
+      if (record.merged_into === '') delete record.merged_into
+      else record.merged_into = { id: record.merged_into }
+    }
+    if (isJsonMap(record.lifecycle)) {
+      const normalizedLifecycle: JsonMap = { ...record.lifecycle }
+      for (const field of ['supersedes', 'superseded_by', 'corrects', 'corrected_by']) {
+        const list = normalizedLifecycle[field]
+        if (Array.isArray(list)) {
+          normalizedLifecycle[field] = list.map((item) =>
+            typeof item === 'string' && item !== '' ? { id: item } : item,
+          )
+        }
+      }
+      record.lifecycle = normalizedLifecycle
+    }
     // A computed member never leaves the read that evaluated it (§18.2).
     if (isJsonMap(record.facets)) {
       record.facets = structuredClone(record.facets)
