@@ -742,6 +742,14 @@ impl<'a> Context<'a> {
         self.views.get(&id).cloned()
     }
 
+    pub(crate) fn cached_loaded(&self, id: ElementId) -> Option<Option<&Arc<Element>>> {
+        self.loaded.get(&id).map(Option::as_ref)
+    }
+
+    pub(crate) fn cached_visibility(&self, id: ElementId) -> Option<&Visibility> {
+        self.visibility.get(&id)
+    }
+
     /// The rendered view of an element this read has admitted.
     ///
     /// `Context::admit` caches a view for every element it lets through, so

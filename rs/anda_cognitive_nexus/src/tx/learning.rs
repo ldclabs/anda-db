@@ -356,6 +356,11 @@ impl Transaction {
             for (id, staged) in pending {
                 let row = &staged.row;
                 if let Some(before) = &staged.before {
+                    let non_terminal_activity = matches!(
+                        before,
+                        Element::Activity(a)
+                            if !matches!(a.status.as_str(), "completed" | "failed" | "cancelled")
+                    );
                     for immutable_facet in [
                         "DecisionRecord",
                         "AttemptRecord",
@@ -368,6 +373,7 @@ impl Transaction {
                         let new_f = facet(row, immutable_facet);
                         if match (old_f, new_f) {
                             (None, None) => false,
+                            (None, Some(_)) if non_terminal_activity => false,
                             (Some(a), Some(b)) => !same_json(a, b),
                             _ => true,
                         } {
@@ -550,7 +556,12 @@ impl Transaction {
                         }
                     }
                 }
-                if let Ok(attempt) = record(row, "AttemptRecord") {
+                if let Ok(attempt) = record(row, "AttemptRecord")
+                    && staged
+                        .before
+                        .as_ref()
+                        .is_none_or(|old| facet(old, "AttemptRecord").is_none())
+                {
                     let (decision_row, decision) = self
                         .referenced_record(
                             attempt["decision_ref"].as_str().unwrap_or(""),
@@ -1133,23 +1144,22 @@ impl Transaction {
                     .store
                     .artifact_value(&self.cx.space, cohort_pin)
                     .await?;
-                if cohort
-                    .get("trial_ref")
-                    .and_then(Json::as_str)
-                    .is_some_and(|t| t != trial_ref)
-                    || cohort
-                        .get("cutoff")
-                        .and_then(Json::as_str)
-                        .is_some_and(|c| Some(c) != evaluation["cutoff"].as_str())
-                    || cohort
+                if cohort.get("trial_ref").and_then(Json::as_str) != Some(trial_ref)
+                    || cohort.get("cutoff").and_then(Json::as_str) != evaluation["cutoff"].as_str()
+                    || !cohort
                         .get("enrollment")
-                        .is_some_and(|e| !same_json(e, &trial["enrollment"]))
+                        .is_some_and(|e| same_json(e, &trial["enrollment"]))
                 {
                     return Err(fail(
                         "prospective cohort_artifact does not match trial, cutoff or enrollment",
                     ));
                 }
-                if let Some(cohort_attempts) = cohort.get("attempts").and_then(Json::as_array) {
+                let Some(cohort_attempts) = cohort.get("attempts").and_then(Json::as_array) else {
+                    return Err(fail(
+                        "prospective cohort_artifact requires an attempts array",
+                    ));
+                };
+                {
                     let enrolled_by_cutoff: BTreeSet<String> = activities
                         .iter()
                         .filter(|a| {

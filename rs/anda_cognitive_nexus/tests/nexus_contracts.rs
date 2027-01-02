@@ -1482,7 +1482,7 @@ async fn computed_grading_lineage_procedure_assessment_and_prospective_trials() 
                     {"attempt_ref": t3, "unit_id": "u-t3", "arm": "treatment", "status": "failure"}
                 ]
             }),
-            mat,
+            mat.clone(),
         )
         .await
         .unwrap();
@@ -1498,6 +1498,46 @@ async fn computed_grading_lineage_procedure_assessment_and_prospective_trials() 
     } else {
         "trialed"
     };
+
+    // An empty cohort_artifact cannot bypass prospective cohort completeness checks.
+    let empty_cohort_pin = s.put_artifact(DEFAULT_SPACE, json!({}), mat).await.unwrap();
+    let bad_eval = json!({
+        "trial_ref": trial_id,
+        "revision_refs": [rev_id],
+        "from_status": "trialed",
+        "to_status": to_status,
+        "rule_digest": rule_pin.content_digest,
+        "parameters_digest": param_pin.content_digest,
+        "cutoff": cutoff,
+        "attempt_refs": attempt_refs,
+        "outcome_refs": outcome_refs,
+        "excluded_samples": [],
+        "missing_attempt_refs": [c2],
+        "comparison": comp,
+        "replay_artifact": eval_replay,
+        "cohort_artifact": empty_cohort_pin
+    });
+    let rejected_empty_cohort = run(
+        &n,
+        &format!(
+            r#"MUTATE {{
+                CREATE ACTIVITY ?v {{
+                    SET FIELDS {{ activity_class: "lifecycle_verdict", status: "completed" }}
+                    SET FACET "EvaluationRecord" {bad_eval}
+                    SET STRUCTURAL {{ ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }}
+                }}
+                UPDATE :sk
+                SET ATTRIBUTES {{ status: :to }}
+                SET STRUCTURAL {{ ("current_trial", :tr) ("current_evaluation", ?v) }}
+                EXPECT VERSION :ver
+            }}"#
+        ),
+        json!({"rev": rev_id, "tr": trial_id, "sk": sk_id, "to": to_status, "ver": sk_ver2}),
+    )
+    .await;
+    assert_eq!(rejected_empty_cohort.status, TopLevelStatus::Failed);
+
+    let seq_before_settle = n.store.get_space(DEFAULT_SPACE).await.unwrap().seq;
     let settle_eval = json!({
         "trial_ref": trial_id,
         "revision_refs": [rev_id],
@@ -1532,6 +1572,62 @@ async fn computed_grading_lineage_procedure_assessment_and_prospective_trials() 
         json!({"rev": rev_id, "tr": trial_id, "sk": sk_id, "to": to_status, "ver": sk_ver2}),
     )
     .await;
+
+    // Finalizing a running Activity by attaching its terminal-only facet must succeed,
+    // while modifying that facet after completion must fail with ImmutableField.
+    let running_assess = ok(
+        &n,
+        r#"CREATE ACTIVITY ?a {
+            SET FIELDS { activity_class: "skill_validation", status: "running" }
+            SET STRUCTURAL { ("inputs", :rev) ("inputs", "E-1") }
+        }"#,
+        json!({"rev": rev_id}),
+    )
+    .await["handles"]["a"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ok(
+        &n,
+        &format!(
+            r#"MUTATE {{
+                UPDATE :act SET FACET "ProcedureAssessment" {assess_facet}
+                TRANSITION :act TO "completed"
+            }}"#
+        ),
+        json!({"act": running_assess}),
+    )
+    .await;
+    let mutate_committed = run(
+        &n,
+        r#"UPDATE :act SET FACET "ProcedureAssessment" { result: "unsatisfied" }"#,
+        json!({"act": running_assess}),
+    )
+    .await;
+    assert_eq!(mutate_committed.status, TopLevelStatus::Failed);
+
+    // Archiving a committed prospective attempt after its outcome arrived must succeed.
+    ok(&n, r#"TRANSITION :att TO "archived""#, json!({"att": t1})).await;
+
+    // Verify historical AS OF reads compute lineage and GradingState at the requested coordinate.
+    let hist_grade = ok(
+        &n,
+        &format!(
+            r#"FIND(?s.facets["GradingState"].graded_count) WHERE {{ ?s CONCEPT {{id: :sk}} }} AS OF SEQ {seq_before_settle}"#
+        ),
+        json!({"sk": sk_id}),
+    )
+    .await;
+    assert_eq!(hist_grade, json!([0]));
+    let hist_compiled = ok(
+        &n,
+        &format!(
+            r#"FIND(?e.id) WHERE {{ STRUCTURAL (:sk, "compiled_from", ?e) }} AS OF SEQ {seq_before_settle}"#
+        ),
+        json!({"sk": sk_id}),
+    )
+    .await;
+    assert_eq!(hist_compiled, json!([exp_id]));
 
     // Verify computed GradingState rebuilds identically across fresh Nexus reopen!
     let grade_before = ok(

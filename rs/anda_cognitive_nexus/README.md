@@ -192,9 +192,10 @@ Memory Interface: a Brain that serves the binding declares it with
 Recording repair (`Session::repair_recording`, §57.8) and the exposure log
 (`Session::record_exposures` / `read_exposures`, §66.8) are built, and served
 with draft promotion and quarantine as structured `control` operations (§73.2).
-`erasure_plan` is not served. The engine
-still claims `KIP-Core` only: the computed GradingState view and lineage fields
-are refused on write but not computed on read.
+`erasure_plan` is not served. The engine claims `KIP-Core` and
+`KIP-CognitiveMemory`, computing read-only `GradingState` and Profile lineage
+fields (`derived_from`, `compiled_from`, `compiled_by`, `consolidated_to`) on
+read and advertising `prospective_trials`.
 
 ## Timestamp inputs
 

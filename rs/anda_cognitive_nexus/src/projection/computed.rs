@@ -16,7 +16,7 @@ use crate::{
     term::Endpoint,
 };
 use anda_kip::{ElementKind, Json, KipError, Map};
-use std::{collections::BTreeSet, future::Future};
+use std::{collections::BTreeSet, future::Future, sync::Arc};
 
 const COMPUTED_LINEAGE_NAMES: &[&str] = &[
     "derived_from",
@@ -170,44 +170,32 @@ impl Context<'_> {
                     .compute_producing_lineage(id, matches!(type_local, "Skill" | "SkillRevision"))
                     .await?;
                 if !derived.is_empty()
-                    && let Ok(sym) = self.env.resolve_symbol(
-                        SymbolKind::StructuralField,
-                        "derived_from",
-                        Intent::Read,
-                    )
+                    && let Some(sym) =
+                        self.resolve_profile_symbol(SymbolKind::StructuralField, "derived_from")
                 {
-                    computed_structural.push((sym.to_string(), derived));
+                    computed_structural.push((sym, derived));
                 }
                 if !compiled_from.is_empty()
-                    && let Ok(sym) = self.env.resolve_symbol(
-                        SymbolKind::StructuralField,
-                        "compiled_from",
-                        Intent::Read,
-                    )
+                    && let Some(sym) =
+                        self.resolve_profile_symbol(SymbolKind::StructuralField, "compiled_from")
                 {
-                    computed_structural.push((sym.to_string(), compiled_from));
+                    computed_structural.push((sym, compiled_from));
                 }
                 if !compiled_by.is_empty()
-                    && let Ok(sym) = self.env.resolve_symbol(
-                        SymbolKind::StructuralField,
-                        "compiled_by",
-                        Intent::Read,
-                    )
+                    && let Some(sym) =
+                        self.resolve_profile_symbol(SymbolKind::StructuralField, "compiled_by")
                 {
-                    computed_structural.push((sym.to_string(), compiled_by));
+                    computed_structural.push((sym, compiled_by));
                 }
             }
 
             if matches!(type_local, "Event" | "Experience") {
                 let consolidated = self.compute_consolidated_to(id).await?;
                 if !consolidated.is_empty()
-                    && let Ok(sym) = self.env.resolve_symbol(
-                        SymbolKind::StructuralField,
-                        "consolidated_to",
-                        Intent::Read,
-                    )
+                    && let Some(sym) =
+                        self.resolve_profile_symbol(SymbolKind::StructuralField, "consolidated_to")
                 {
-                    computed_structural.push((sym.to_string(), consolidated));
+                    computed_structural.push((sym, consolidated));
                 }
             }
 
@@ -216,10 +204,8 @@ impl Context<'_> {
             }
 
             let grading_entry = grading.and_then(|val| {
-                self.env
-                    .resolve_symbol(SymbolKind::Facet, "GradingState", Intent::Read)
-                    .ok()
-                    .map(|sym| (sym.to_string(), val))
+                self.resolve_profile_symbol(SymbolKind::Facet, "GradingState")
+                    .map(|sym| (sym, val))
             });
 
             if grading_entry.is_none() && computed_structural.is_empty() {
@@ -233,6 +219,15 @@ impl Context<'_> {
         })
     }
 
+    fn resolve_profile_symbol(&self, kind: SymbolKind, local: &str) -> Option<String> {
+        let pkg = self.env.package_ref(COGNITIVE_MEMORY_ID, Intent::Read)?;
+        let qualified = format!("{pkg}/{local}");
+        self.env
+            .resolve_symbol(kind, &qualified, Intent::Read)
+            .ok()
+            .map(|sym| sym.to_string())
+    }
+
     async fn raw_element_at_coordinate(&self, id: ElementId) -> Result<Option<Element>, KipError> {
         let row = match self.as_of {
             Some(seq) => self.store.element_at(&self.space, id, seq).await?,
@@ -241,28 +236,48 @@ impl Context<'_> {
         Ok(row.filter(|el| el.space() == self.space && el.state() != state::PURGED))
     }
 
-    async fn discoverable_at_coordinate(&self, id: ElementId) -> Result<Option<Element>, KipError> {
+    /// Loads an element at this read's coordinate, reusing `self.loaded` /
+    /// `self.visibility` when already populated (e.g. historical `AS OF` scans).
+    /// Returns `(element, can_read_schema_ref, fully_readable)`.
+    async fn visible_at_coordinate(
+        &self,
+        id: ElementId,
+    ) -> Result<Option<(Arc<Element>, bool, bool)>, KipError> {
+        if let Some(cached) = self.cached_loaded(id) {
+            let Some(el) =
+                cached.filter(|el| el.space() == self.space && el.state() != state::PURGED)
+            else {
+                return Ok(None);
+            };
+            let Some(v) = self.cached_visibility(id) else {
+                return Ok(None);
+            };
+            let full = v.content && v.constraints.fields.is_empty();
+            let schema_readable =
+                full || (v.content && v.constraints.fields.iter().any(|f| f == "schema_ref"));
+            return Ok(Some((Arc::clone(el), schema_readable, full)));
+        }
         let Some(el) = self.raw_element_at_coordinate(id).await? else {
             return Ok(None);
         };
-        if self.authority.may_read(&el, self.auth).is_none() {
+        let Some(v) = self.authority.may_read(&el, self.auth) else {
             return Ok(None);
-        }
-        Ok(Some(el))
+        };
+        let full = v.content && v.constraints.fields.is_empty();
+        let schema_readable =
+            full || (v.content && v.constraints.fields.iter().any(|f| f == "schema_ref"));
+        Ok(Some((Arc::new(el), schema_readable, full)))
     }
 
-    async fn readable_at_coordinate(&self, id: ElementId) -> Result<Option<Element>, KipError> {
-        let Some(el) = self.raw_element_at_coordinate(id).await? else {
-            return Ok(None);
-        };
-        if !self
-            .authority
-            .may_read(&el, self.auth)
-            .is_some_and(|v| v.content && v.constraints.fields.is_empty())
-        {
-            return Ok(None);
-        }
-        Ok(Some(el))
+    async fn readable_at_coordinate(
+        &self,
+        id: ElementId,
+    ) -> Result<Option<Arc<Element>>, KipError> {
+        Ok(self
+            .visible_at_coordinate(id)
+            .await?
+            .filter(|(_, _, full)| *full)
+            .map(|(el, _, _)| el))
     }
 
     async fn compute_grading_state(
@@ -284,7 +299,7 @@ impl Context<'_> {
         if eval_el.state() != state::ACTIVE || !eval_el.envelope().origin["import"].is_null() {
             return Ok(None);
         }
-        let Element::Activity(eval_act) = &eval_el else {
+        let Element::Activity(eval_act) = eval_el.as_ref() else {
             return Ok(None);
         };
         if eval_act.activity_class != "lifecycle_verdict" || eval_act.status != "completed" {
@@ -306,6 +321,7 @@ impl Context<'_> {
         }
 
         let mut sampling_unit = String::from("attempt");
+        let mut is_prospective = false;
         if let Some(trial_ref) = evaluation["trial_ref"].as_str() {
             let Ok(trial_eid) = trial_ref.parse::<ElementId>() else {
                 return Ok(None);
@@ -319,6 +335,7 @@ impl Context<'_> {
             let Some(trial) = profile_facet(&trial_el, "TrialRecord") else {
                 return Ok(None);
             };
+            is_prospective = trial["baseline_mode"].as_str() == Some("prospective");
             if let Some(su) = trial["comparability"]["sampling_unit"].as_str()
                 && !su.is_empty()
             {
@@ -358,7 +375,7 @@ impl Context<'_> {
             let Some(attempt) = profile_facet(&ael, "AttemptRecord") else {
                 return Ok(None);
             };
-            if attempt["assignment"]["arm"].as_str() == Some("control") {
+            if is_prospective && attempt["assignment"]["arm"].as_str() == Some("control") {
                 continue;
             }
             if !ref_list(&attempt["applied_revisions"]).contains(rev_id) {
@@ -464,7 +481,7 @@ impl Context<'_> {
             if act_el.state() != state::ACTIVE {
                 continue;
             }
-            let Element::Activity(act) = &act_el else {
+            let Element::Activity(act) = act_el.as_ref() else {
                 continue;
             };
             if act.status != "completed"
@@ -490,14 +507,16 @@ impl Context<'_> {
                 let Ok(inp_id) = inp_str.parse::<ElementId>() else {
                     continue;
                 };
-                let Some(inp_el) = self.discoverable_at_coordinate(inp_id).await? else {
+                let Some((inp_el, schema_readable, _)) = self.visible_at_coordinate(inp_id).await?
+                else {
                     continue;
                 };
                 if derived_seen.insert(inp_id) {
                     derived.push(serde_json::json!({ "id": inp_id.to_string() }));
                 }
                 if is_compiler
-                    && let Element::Concept(inp_c) = &inp_el
+                    && schema_readable
+                    && let Element::Concept(inp_c) = inp_el.as_ref()
                     && profile_concept_type(&inp_c.schema_ref) == Some("Experience")
                     && compiled_from_seen.insert(inp_id)
                 {
@@ -525,7 +544,7 @@ impl Context<'_> {
             if act_el.state() != state::ACTIVE {
                 continue;
             }
-            let Element::Activity(act) = &act_el else {
+            let Element::Activity(act) = act_el.as_ref() else {
                 continue;
             };
             if act.status != "completed"
@@ -547,7 +566,7 @@ impl Context<'_> {
                 if out_id.kind != ElementKind::Concept {
                     continue;
                 }
-                if self.discoverable_at_coordinate(out_id).await?.is_some() && seen.insert(out_id) {
+                if self.visible_at_coordinate(out_id).await?.is_some() && seen.insert(out_id) {
                     out.push(serde_json::json!({ "id": out_id.to_string() }));
                 }
             }

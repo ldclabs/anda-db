@@ -79,9 +79,10 @@ untouched, `_system.recording_validity` shows the repair) and removes it from
 projection. `Session::record_exposures` keeps the §66.8 exposure log outside
 the cognitive store; `read_exposures` needs `read_audit`. Selection
 dependencies (`DependencyBasis.queries`) and temporal validity horizons
-(`next_invalid_at`, §57.7) are evaluated on read. The engine still
-claims `KIP-Core` and not `KIP-CognitiveMemory`: GradingState and the lineage
-fields are refused on write but not computed on read. `CognitiveNexus::set_host_capabilities`
+(`next_invalid_at`, §57.7) are evaluated on read. The engine claims `KIP-Core`
+and `KIP-CognitiveMemory` (plus `prospective_trials`): `GradingState` and the
+lineage fields (`derived_from`, `compiled_from`, `compiled_by`,
+`consolidated_to`) are refused on write and computed on read. `CognitiveNexus::set_host_capabilities`
 is how a Brain declares the Memory Interface and Brain Runtime capabilities it
 serves.
 
