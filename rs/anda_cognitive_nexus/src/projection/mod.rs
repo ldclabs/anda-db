@@ -26,6 +26,7 @@
 //! visibility, protected actor weighting, corroboration and aggregation run at
 //! one basis. Evidence quality is not automatically evaluated.
 
+pub(crate) mod computed;
 mod dependency;
 pub mod policy;
 pub(crate) mod strength;

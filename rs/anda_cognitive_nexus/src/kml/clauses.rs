@@ -772,7 +772,11 @@ async fn assertion_row(
     // The semantic actor is a reference like any other, and a merged one has
     // to resolve to the surviving identity or the actor's own claims split
     // across two Concepts the Space calls one (§11.3).
-    let asserted_by = canonicalize_reference(tx, fields.json("asserted_by")).await?;
+    let raw_actor = match fields.json("asserted_by") {
+        Json::String(s) if s.parse::<ElementId>().is_ok() => serde_json::json!({ "id": s }),
+        other => other,
+    };
+    let asserted_by = canonicalize_reference(tx, raw_actor).await?;
     // §13.3: `asserted_by` is REQUIRED. A claim whose actor cannot be resolved
     // is recorded as Evidence, not asserted — an Assertion is one actor's
     // commitment, and one with no actor commits nobody.
@@ -798,7 +802,7 @@ async fn assertion_row(
                 "id".into(),
                 Json::String(reference_text(&value).unwrap_or_default().to_string()),
             );
-            if let Some(role) = options.get("role") {
+            if let Some(role) = options.get("role").filter(|v| !v.is_null()) {
                 // §20.13 fixes the Evidence roles, and a citation whose role
                 // nobody can read is a citation whose meaning is lost:
                 // `challenge` and `support` are the difference between
@@ -810,6 +814,11 @@ async fn assertion_row(
                 })?;
                 check_registry(role, "role", EVIDENCE_ROLES)?;
                 citation.insert("role".into(), Json::String(role.to_string()));
+            } else {
+                // §13.2 / `urn:kip:2.0:schema:element` require `{id, role}` on
+                // wire Evidence citations; unannotated `("evidence", :e)`
+                // defaults to `"support"` just like `ASSERT` sugar (§55.1).
+                citation.insert("role".into(), Json::String("support".to_string()));
             }
             Ok(Json::Object(citation))
         })

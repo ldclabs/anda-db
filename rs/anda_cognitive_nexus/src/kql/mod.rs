@@ -351,6 +351,30 @@ impl<'a> Context<'a> {
                 system.insert("dependency_validity".into(), validity);
             }
         }
+        if visibility.as_ref().is_some_and(|v| v.content)
+            && let Some(computed) = self.compute_profile_views(row).await?
+            && let Some(view) = self.views.get_mut(&id)
+            && let Some(obj) = Arc::make_mut(view).as_object_mut()
+        {
+            if let Some((sym, grade_val)) = computed.grading {
+                let facets = obj
+                    .entry("facets")
+                    .or_insert_with(|| Json::Object(Map::new()));
+                if let Some(fmap) = facets.as_object_mut() {
+                    fmap.insert(sym, grade_val);
+                }
+            }
+            if !computed.structural.is_empty() {
+                let structural = obj
+                    .entry("structural")
+                    .or_insert_with(|| Json::Object(Map::new()));
+                if let Some(smap) = structural.as_object_mut() {
+                    for (sym, targets) in computed.structural {
+                        smap.insert(sym, Json::Array(targets));
+                    }
+                }
+            }
+        }
         // §43.2: a Proposition's view keeps both readings of each endpoint —
         // `subject` / `object` as stored, `canonical_subject` /
         // `canonical_object` merge-resolved at this read's coordinate.

@@ -148,6 +148,7 @@ pub fn export(
                 }
             }
             crate::projection::strength::strip(&mut rendered);
+            crate::projection::computed::strip(&mut rendered);
             if let Some(governance) = rendered["governance"].as_object_mut() {
                 let extra: Map<String, Json> = governance
                     .iter()

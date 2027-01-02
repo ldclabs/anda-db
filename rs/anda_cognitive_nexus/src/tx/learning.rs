@@ -307,9 +307,25 @@ impl Transaction {
                                 "OutcomeRecord",
                                 "TrialRecord",
                                 "EvaluationRecord",
+                                "ProcedureAssessment",
                             ]
                             .iter()
                             .any(|n| k.ends_with(&format!("/{n}")))
+                    })
+                    || s.before.as_ref().is_some_and(|old| {
+                        old.facets().keys().any(|k| {
+                            k.starts_with(PROFILE)
+                                && [
+                                    "DecisionRecord",
+                                    "AttemptRecord",
+                                    "OutcomeRecord",
+                                    "TrialRecord",
+                                    "EvaluationRecord",
+                                    "ProcedureAssessment",
+                                ]
+                                .iter()
+                                .any(|n| k.ends_with(&format!("/{n}")))
+                        })
                     })
             }) {
                 return Ok(());
@@ -339,6 +355,55 @@ impl Transaction {
             let mut universes: Option<(Vec<Element>, Vec<Element>)> = None;
             for (id, staged) in pending {
                 let row = &staged.row;
+                if let Some(before) = &staged.before {
+                    for immutable_facet in [
+                        "DecisionRecord",
+                        "AttemptRecord",
+                        "OutcomeRecord",
+                        "TrialRecord",
+                        "EvaluationRecord",
+                        "ProcedureAssessment",
+                    ] {
+                        let old_f = facet(before, immutable_facet);
+                        let new_f = facet(row, immutable_facet);
+                        if match (old_f, new_f) {
+                            (None, None) => false,
+                            (Some(a), Some(b)) => !same_json(a, b),
+                            _ => true,
+                        } {
+                            return Err(KipError::new(
+                                KipErrorCode::ImmutableField,
+                                format!("{immutable_facet} is immutable once committed"),
+                            ));
+                        }
+                    }
+                }
+                if let Ok(assessment) = record(row, "ProcedureAssessment") {
+                    if !matches!(row, Element::Activity(_)) {
+                        return Err(fail("ProcedureAssessment requires Activity carrier"));
+                    }
+                    if assessment["purpose"].as_str() != Some("applicability")
+                        || assessment["grants_standing"].as_bool() != Some(false)
+                    {
+                        return Err(fail(
+                            "ProcedureAssessment is applicability-only and never grants standing",
+                        ));
+                    }
+                    self.require_revision(assessment["revision_ref"].as_str().unwrap_or(""))
+                        .await?;
+                    self.store
+                        .artifact_value(&self.cx.space, &assessment["criterion"])
+                        .await?;
+                    let ev_refs = refs(&assessment["evidence_refs"]);
+                    if ev_refs.is_empty() {
+                        return Err(fail(
+                            "ProcedureAssessment requires at least one evidence_ref",
+                        ));
+                    }
+                    for ev_ref in ev_refs {
+                        self.final_element(ev_ref.parse()?).await?;
+                    }
+                }
                 if is_type(row, "SkillRevision") {
                     let families = edge(row, "revision_of");
                     if families.len() != 1
@@ -522,12 +587,11 @@ impl Transaction {
                     if let Some(trial_ref) = attempt["trial_ref"].as_str() {
                         let (trial_row, trial) =
                             self.referenced_record(trial_ref, "TrialRecord").await?;
-                        if !same_refs(&attempt["applied_revisions"], &trial["revision_refs"])
-                            || *trial_row.envelope().seq >= *decision_row.envelope().seq
-                                && !self
-                                    .staged
-                                    .get(&decision_row.id())
-                                    .is_some_and(|s| s.is_new)
+                        if (*trial_row.envelope().seq >= *decision_row.envelope().seq
+                            && !self
+                                .staged
+                                .get(&decision_row.id())
+                                .is_some_and(|s| s.is_new))
                             || self.staged.get(&trial_row.id()).is_some_and(|s| s.is_new)
                         {
                             return Err(fail(
@@ -538,6 +602,135 @@ impl Transaction {
                             != trial["comparability"]["environment_digest"]
                         {
                             return Err(fail("attempt environment is outside its trial"));
+                        }
+                        if trial["baseline_mode"].as_str() == Some("prospective") {
+                            let assignment = attempt
+                                .get("assignment")
+                                .filter(|v| v.is_object())
+                                .ok_or_else(|| {
+                                    fail("prospective trial attempt requires assignment")
+                                })?;
+                            if !same_json(&assignment["enrollment"], &trial["enrollment"]) {
+                                return Err(fail(
+                                    "prospective attempt assignment must pin the trial enrollment artifact",
+                                ));
+                            }
+                            let assigned_at = crate::time::normalize(
+                                assignment["assigned_at"].as_str().unwrap_or(""),
+                                "attempt assignment.assigned_at",
+                            )?;
+                            if assigned_at.as_str() < trial_row.envelope().created_at.as_str()
+                                || assigned_at.as_str() > started.as_str()
+                            {
+                                return Err(fail(
+                                    "prospective assignment must follow trial_open and precede execution",
+                                ));
+                            }
+                            let unit_id = assignment["unit_id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    fail("prospective assignment requires non-empty unit_id")
+                                })?;
+                            let arm = assignment["arm"].as_str().unwrap_or("");
+                            let trial_revs = refs(&trial["revision_refs"]);
+                            let applied_revs = refs(&attempt["applied_revisions"]);
+                            match arm {
+                                "treatment" => {
+                                    if !same_refs(
+                                        &attempt["applied_revisions"],
+                                        &trial["revision_refs"],
+                                    ) {
+                                        return Err(fail(
+                                            "prospective treatment attempt must apply the trial revision bundle",
+                                        ));
+                                    }
+                                }
+                                "control" => {
+                                    if applied_revs.iter().any(|r| trial_revs.contains(r)) {
+                                        return Err(fail(
+                                            "prospective control attempt cannot apply the candidate treatment revision",
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    return Err(fail(
+                                        "prospective assignment arm must be control or treatment",
+                                    ));
+                                }
+                            }
+                            let enrollment = self
+                                .store
+                                .artifact_value(&self.cx.space, &trial["enrollment"])
+                                .await?;
+                            if let Some(allocs) =
+                                enrollment.get("allocations").and_then(Json::as_object)
+                            {
+                                match allocs.get(unit_id).and_then(Json::as_str) {
+                                    Some(expected_arm) if expected_arm == arm => {}
+                                    Some(_) => {
+                                        return Err(fail(
+                                            "prospective attempt arm differs from predeclared enrollment allocation",
+                                        ));
+                                    }
+                                    None => {
+                                        return Err(fail(
+                                            "prospective attempt unit_id is not in predeclared enrollment allocations",
+                                        ));
+                                    }
+                                }
+                            }
+                            let existing_attempts = self
+                                .learning_records(ElementKind::Activity, &["AttemptRecord"])
+                                .await?;
+                            for other in &existing_attempts {
+                                if other.id() == *id {
+                                    continue;
+                                }
+                                if let Ok(oa) = record(other, "AttemptRecord")
+                                    && oa["trial_ref"].as_str() == Some(trial_ref)
+                                    && oa["assignment"]["unit_id"].as_str() == Some(unit_id)
+                                {
+                                    let other_arm = oa["assignment"]["arm"].as_str().unwrap_or("");
+                                    let is_paired = trial["comparability"]["method"].as_str()
+                                        == Some("paired")
+                                        && enrollment
+                                            .get("allocations")
+                                            .and_then(Json::as_object)
+                                            .is_none();
+                                    if other_arm == arm || !is_paired {
+                                        return Err(fail(
+                                            "duplicate or switched-arm prospective unit enrollment",
+                                        ));
+                                    }
+                                }
+                            }
+                            let existing_outcomes = self
+                                .learning_records(ElementKind::Evidence, &["OutcomeRecord"])
+                                .await?;
+                            for out_el in &existing_outcomes {
+                                let already_committed =
+                                    !self.staged.get(&out_el.id()).is_some_and(|s| s.is_new);
+                                if let Element::Evidence(ev) = out_el
+                                    && let Ok(orec) = record(out_el, "OutcomeRecord")
+                                    && (orec["attempt_ref"].as_str()
+                                        == Some(id.to_string().as_str())
+                                        || orec["observation_key"]
+                                            .as_str()
+                                            .is_some_and(|k| k == format!("unit:{unit_id}")))
+                                    && (already_committed
+                                        || ev.observed_at.as_str() <= assigned_at.as_str())
+                                {
+                                    return Err(fail(
+                                        "post-outcome prospective assignment is forbidden",
+                                    ));
+                                }
+                            }
+                        } else if !same_refs(&attempt["applied_revisions"], &trial["revision_refs"])
+                        {
+                            return Err(fail(
+                                "trial must precede the decision; attempts cannot be enrolled retrospectively",
+                            ));
                         }
                     }
                 }
@@ -555,6 +748,9 @@ impl Transaction {
                         return Err(fail("OutcomeRecord needs Evidence"));
                     };
                     if evidence.observed_at.as_str() < attempt["started_at"].as_str().unwrap_or("")
+                        || attempt["assignment"]["assigned_at"]
+                            .as_str()
+                            .is_some_and(|at| evidence.observed_at.as_str() < at)
                     {
                         return Err(fail("observation cannot predate its attempt"));
                     }
@@ -753,6 +949,26 @@ impl Transaction {
                     );
                 }
             }
+            if trial["baseline_mode"].as_str() == Some("prospective") {
+                if !refs(&trial["baseline_attempt_refs"]).is_empty()
+                    || !refs(&trial["baseline_outcome_refs"]).is_empty()
+                {
+                    return Err(fail(
+                        "prospective trial cannot freeze pre-existing baseline refs",
+                    ));
+                }
+                let enrollment = self
+                    .store
+                    .artifact_value(&self.cx.space, &trial["enrollment"])
+                    .await?;
+                if let Some(rep_enr) = replay.get("enrollment")
+                    && !same_json(rep_enr, &enrollment)
+                {
+                    return Err(fail(
+                        "prospective trial replay must retain exact enrollment artifact",
+                    ));
+                }
+            }
             if !same_json(
                 &replay["baseline_attempts"],
                 &Json::Object(baseline_attempts),
@@ -903,6 +1119,100 @@ impl Transaction {
             if trial["quota"].as_u64().unwrap_or(0) < current.minimum_independent_attempts {
                 return Err(fail("trial is below the current policy minimum"));
             }
+            let is_prospective = trial["baseline_mode"].as_str() == Some("prospective");
+            let prospective_enrollment = if is_prospective {
+                let enrollment = self
+                    .store
+                    .artifact_value(&self.cx.space, &trial["enrollment"])
+                    .await?;
+                let cohort_pin = evaluation
+                    .get("cohort_artifact")
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| fail("prospective evaluation requires cohort_artifact"))?;
+                let cohort = self
+                    .store
+                    .artifact_value(&self.cx.space, cohort_pin)
+                    .await?;
+                if cohort
+                    .get("trial_ref")
+                    .and_then(Json::as_str)
+                    .is_some_and(|t| t != trial_ref)
+                    || cohort
+                        .get("cutoff")
+                        .and_then(Json::as_str)
+                        .is_some_and(|c| Some(c) != evaluation["cutoff"].as_str())
+                    || cohort
+                        .get("enrollment")
+                        .is_some_and(|e| !same_json(e, &trial["enrollment"]))
+                {
+                    return Err(fail(
+                        "prospective cohort_artifact does not match trial, cutoff or enrollment",
+                    ));
+                }
+                if let Some(cohort_attempts) = cohort.get("attempts").and_then(Json::as_array) {
+                    let enrolled_by_cutoff: BTreeSet<String> = activities
+                        .iter()
+                        .filter(|a| {
+                            record(a, "AttemptRecord").is_ok_and(|ar| {
+                                ar["trial_ref"].as_str() == Some(trial_ref)
+                                    && ar["started_at"].as_str().unwrap_or("")
+                                        <= evaluation["cutoff"].as_str().unwrap_or("")
+                            })
+                        })
+                        .map(|a| a.id().to_string())
+                        .collect();
+                    let mut frozen_refs = BTreeSet::new();
+                    for item in cohort_attempts {
+                        let Some(aref) = item["attempt_ref"].as_str() else {
+                            return Err(fail("cohort_artifact attempt entry missing attempt_ref"));
+                        };
+                        if !frozen_refs.insert(aref.to_string()) {
+                            return Err(fail("cohort_artifact duplicates enrolled attempt"));
+                        }
+                        let (_, actual) = self.referenced_record(aref, "AttemptRecord").await?;
+                        if item["arm"] != actual["assignment"]["arm"]
+                            || item["unit_id"] != actual["assignment"]["unit_id"]
+                        {
+                            return Err(fail(
+                                "cohort_artifact switched arm or unit_id of enrolled attempt",
+                            ));
+                        }
+                    }
+                    if frozen_refs != enrolled_by_cutoff {
+                        return Err(fail(
+                            "cohort_artifact omitted enrolled units or included out-of-cohort attempts",
+                        ));
+                    }
+                }
+                if let Some(allocs) = enrollment.get("allocations").and_then(Json::as_object)
+                    && promotion
+                {
+                    let enrolled_units: BTreeSet<String> = activities
+                        .iter()
+                        .filter_map(|a| {
+                            let ar = record(a, "AttemptRecord").ok()?;
+                            (ar["trial_ref"].as_str() == Some(trial_ref)
+                                && ar["started_at"].as_str().unwrap_or("")
+                                    <= evaluation["cutoff"].as_str().unwrap_or(""))
+                            .then(|| {
+                                ar["assignment"]["unit_id"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string()
+                            })
+                        })
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    if allocs.keys().any(|u| !enrolled_units.contains(u)) {
+                        return Err(fail(
+                            "prospective promotion cannot omit predeclared enrolled units",
+                        ));
+                    }
+                }
+                Some(enrollment)
+            } else {
+                None
+            };
             let selected = refs(&evaluation["attempt_refs"]);
             let outcomes = refs(&evaluation["outcome_refs"]);
             if selected.iter().collect::<BTreeSet<_>>().len() != selected.len() {
@@ -931,18 +1241,69 @@ impl Transaction {
             let mut replay_attempts = Map::new();
             let mut replay_outcomes = Map::new();
             let missing = refs(&evaluation["missing_attempt_refs"]);
+            let mut treatment_selected_count = 0usize;
             for reference in &all_attempts {
                 let (attempt_row, attempt) =
                     self.referenced_record(reference, "AttemptRecord").await?;
-                let treatment = selected.contains(reference);
-                if treatment
-                    && (attempt["trial_ref"] != trial_ref
-                        || !same_refs(&attempt["applied_revisions"], &trial["revision_refs"]))
-                {
-                    return Err(fail(
-                        "treatment belongs to another trial or revision bundle",
-                    ));
-                }
+                let treatment = if is_prospective {
+                    if attempt["trial_ref"] != trial_ref {
+                        return Err(fail("prospective attempt belongs to another trial"));
+                    }
+                    let assignment = attempt
+                        .get("assignment")
+                        .filter(|v| v.is_object())
+                        .ok_or_else(|| fail("prospective attempt missing assignment"))?;
+                    if !same_json(&assignment["enrollment"], &trial["enrollment"]) {
+                        return Err(fail("prospective attempt enrollment mismatch"));
+                    }
+                    let arm = assignment["arm"].as_str().unwrap_or("");
+                    let unit_id = assignment["unit_id"].as_str().unwrap_or("");
+                    if let Some(allocs) = prospective_enrollment
+                        .as_ref()
+                        .and_then(|e| e.get("allocations"))
+                        .and_then(Json::as_object)
+                        && allocs.get(unit_id).and_then(Json::as_str) != Some(arm)
+                    {
+                        return Err(fail("prospective attempt arm differs from enrollment"));
+                    }
+                    match arm {
+                        "treatment" => {
+                            if !same_refs(&attempt["applied_revisions"], &trial["revision_refs"]) {
+                                return Err(fail(
+                                    "prospective treatment attempt must apply trial revision bundle",
+                                ));
+                            }
+                            treatment_selected_count += 1;
+                            true
+                        }
+                        "control" => {
+                            let trial_revs = refs(&trial["revision_refs"]);
+                            if refs(&attempt["applied_revisions"])
+                                .iter()
+                                .any(|r| trial_revs.contains(r))
+                            {
+                                return Err(fail(
+                                    "prospective control attempt cannot apply treatment revision",
+                                ));
+                            }
+                            false
+                        }
+                        _ => return Err(fail("invalid prospective assignment arm")),
+                    }
+                } else {
+                    let is_treat = selected.contains(reference);
+                    if is_treat {
+                        if attempt["trial_ref"] != trial_ref
+                            || !same_refs(&attempt["applied_revisions"], &trial["revision_refs"])
+                        {
+                            return Err(fail(
+                                "treatment belongs to another trial or revision bundle",
+                            ));
+                        }
+                        treatment_selected_count += 1;
+                    }
+                    is_treat
+                };
                 if attempt["environment_digest"] != trial["comparability"]["environment_digest"]
                     || attempt["preconditions_satisfied"] != "yes"
                     || attempt["started_at"].as_str().unwrap_or("")
@@ -955,7 +1316,9 @@ impl Transaction {
                 let unit_name = trial["comparability"]["sampling_unit"]
                     .as_str()
                     .unwrap_or("");
-                let unit = if unit_name == "attempt" {
+                let unit = if is_prospective {
+                    attempt["assignment"]["unit_id"].as_str().unwrap_or("")
+                } else if unit_name == "attempt" {
                     attempt["attempt_id"].as_str().unwrap_or("")
                 } else {
                     attempt["context"][unit_name].as_str().unwrap_or("")
@@ -1022,7 +1385,10 @@ impl Transaction {
                         }),
                     );
                 }
-                if treatment && measured.is_none() && !missing.contains(reference) {
+                if (treatment || is_prospective)
+                    && measured.is_none()
+                    && !missing.contains(reference)
+                {
                     return Err(fail("missing attempts must be accounted for explicitly"));
                 }
                 if measured.is_some() && missing.contains(reference) {
@@ -1151,7 +1517,8 @@ impl Transaction {
                 samples,
                 minimum_independent_attempts: quota,
             })?;
-            if selected.len() < (quota as usize) && comparison["status"] != "insufficient" {
+            if treatment_selected_count < (quota as usize) && comparison["status"] != "insufficient"
+            {
                 return Err(fail(
                     "evaluation rule must report insufficient below the independent-attempt quota",
                 ));

@@ -657,8 +657,10 @@ function assertionRow(
       }
       checkRegistry(opts.role, 'role', EVIDENCE_ROLES)
       citation.role = opts.role
+    } else {
+      citation.role = 'support'
     }
-    return citation as unknown as { id: string; role?: string }
+    return citation as unknown as { id: string; role: string }
   })
   const givenContext = fields.value('context_refs')
   if (givenContext !== null && !Array.isArray(givenContext))

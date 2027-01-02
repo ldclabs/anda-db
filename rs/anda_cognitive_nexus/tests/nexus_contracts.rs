@@ -839,3 +839,720 @@ async fn a_dispatch_is_judged_with_the_claims_its_decision_admitted() {
         }
     }
 }
+
+#[tokio::test]
+async fn computed_grading_lineage_procedure_assessment_and_prospective_trials() {
+    let (n, db) = fresh("computed_and_prospective").await;
+    ok(&n, SETUP, Json::Null).await;
+    let s = n.system_session();
+    let observer_digest = contracts::digest(&json!({"observer": "ci-1"})).unwrap();
+    n.governance()
+        .ensure_principal(anda_cognitive_nexus::governance::store::PrincipalDraft {
+            principal_id: "kip:principal:obs-1".into(),
+            principal_class: "service_identity".into(),
+            display_name: "obs-1".into(),
+            auth_provider: "test".into(),
+            auth_subject: "obs-1".into(),
+        })
+        .await
+        .unwrap();
+    s.create_grant(
+        DEFAULT_SPACE,
+        anda_cognitive_nexus::governance::store::GrantDraft {
+            space_id: DEFAULT_SPACE.into(),
+            grantee_principal: "kip:principal:obs-1".into(),
+            grantee_group: String::new(),
+            actions: vec![
+                "create".into(),
+                "read".into(),
+                "discover".into(),
+                "derive".into(),
+                "record_outcome".into(),
+            ],
+            scope: Default::default(),
+            conditions: Default::default(),
+            constraints: Default::default(),
+            delegation_allowed: false,
+        },
+    )
+    .await
+    .unwrap();
+    let obs = n.session(anda_cognitive_nexus::governance::AuthContext::principal(
+        "kip:principal:obs-1",
+    ));
+
+    // 1. Compile Skill + SkillRevision from Experience via skill_compilation Activity
+    // and consolidate Insight from Experience via semantic_consolidation Activity.
+    ok(
+        &n,
+        r#"CREATE CONCEPT ?exp {
+            TYPE "Experience"
+            NAME "exp-drain"
+            SET ATTRIBUTES { goal: "cutover", outcome_status: "success", summary: "drained cleanly" }
+        }"#,
+        Json::Null,
+    )
+    .await;
+    let exp_id = ok(
+        &n,
+        r#"FIND(?c.id) WHERE { ?c CONCEPT {name: "exp-drain"} }"#,
+        Json::Null,
+    )
+    .await[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let basis = ok(&n, BELIEF, Json::Null).await[0]["basis"].clone();
+    let rev_digest =
+        contracts::digest(&json!({"task_family": "deploy", "procedure": "drain then flip"}))
+            .unwrap();
+    let dep_basis = json!({
+        "basis_seq": basis["snapshot_seq"],
+        "groups": [{ "role": "all_of", "pins": [{ "id": "E-1", "version": 1 }, { "id": exp_id, "version": 1 }] }],
+        "policy_basis": basis
+    });
+    ok(
+        &n,
+        &format!(
+            r#"MUTATE {{
+                CREATE CONCEPT ?ins {{
+                    TYPE "Insight"
+                    NAME "ins-drain"
+                    SET ATTRIBUTES {{ summary: "Drain before alias flip" }}
+                }}
+                CREATE CONCEPT ?rev {{
+                    TYPE "SkillRevision"
+                    NAME "skill-drain-r1"
+                    SET ATTRIBUTES {{
+                        task_family: "deploy",
+                        procedure: "drain then flip",
+                        behavior_digest: :rev_digest
+                    }}
+                    SET STRUCTURAL {{ ("revision_of", ?sk) }}
+                }}
+                CREATE CONCEPT ?sk {{
+                    TYPE "Skill"
+                    NAME "skill-drain"
+                    SET ATTRIBUTES {{ skill_class: "workflow", summary: "drain then flip", status: "proposed" }}
+                    SET STRUCTURAL {{ ("current_revision", ?rev) }}
+                }}
+                CREATE ACTIVITY ?cons {{
+                    SET FIELDS {{ activity_class: "semantic_consolidation", status: "completed" }}
+                    SET FACET "DependencyBasis" {dep_basis}
+                    SET STRUCTURAL {{ ("inputs", :exp) ("inputs", "E-1") ("outputs", ?ins) }}
+                }}
+                CREATE ACTIVITY ?comp {{
+                    SET FIELDS {{ activity_class: "skill_compilation", status: "completed" }}
+                    SET FACET "DependencyBasis" {dep_basis}
+                    SET STRUCTURAL {{ ("inputs", :exp) ("inputs", "E-1") ("outputs", ?sk) ("outputs", ?rev) }}
+                }}
+            }}"#
+        ),
+        json!({
+            "rev_digest": rev_digest,
+            "exp": exp_id,
+        }),
+    )
+    .await;
+    let ins_id = ok(
+        &n,
+        r#"FIND(?c.id) WHERE { ?c CONCEPT {name: "ins-drain"} }"#,
+        Json::Null,
+    )
+    .await[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rev_id = ok(
+        &n,
+        r#"FIND(?c.id) WHERE { ?c CONCEPT {name: "skill-drain-r1"} }"#,
+        Json::Null,
+    )
+    .await[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sk_id = ok(
+        &n,
+        r#"FIND(?c.id) WHERE { ?c CONCEPT {name: "skill-drain"} }"#,
+        Json::Null,
+    )
+    .await[0]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Verify computed lineage fields (`derived_from`, `compiled_from`, `compiled_by`, `consolidated_to`).
+    let comp_from = ok(
+        &n,
+        r#"FIND(?e.id) WHERE { STRUCTURAL (:sk, "compiled_from", ?e) }"#,
+        json!({"sk": sk_id}),
+    )
+    .await;
+    assert_eq!(comp_from, json!([exp_id]));
+    let comp_by = ok(
+        &n,
+        r#"FIND(?x.activity_class) WHERE { STRUCTURAL (:sk, "compiled_by", ?x) }"#,
+        json!({"sk": sk_id}),
+    )
+    .await;
+    assert_eq!(comp_by, json!(["skill_compilation"]));
+    let cons_to = ok(
+        &n,
+        r#"FIND(?t.id) WHERE { STRUCTURAL (:exp, "consolidated_to", ?t) } ORDER BY ?t.id"#,
+        json!({"exp": exp_id}),
+    )
+    .await;
+    assert!(cons_to.as_array().unwrap().contains(&json!(ins_id)));
+    assert!(cons_to.as_array().unwrap().contains(&json!(sk_id)));
+
+    // 2. ProcedureAssessment records applicability without promoting or creating GradingState.
+    let crit_pin = s
+        .put_artifact(
+            DEFAULT_SPACE,
+            json!({"criterion": "staging dry-run checklist"}),
+            vec!["E-1".into()],
+        )
+        .await
+        .unwrap();
+    let assess_facet = json!({
+        "revision_ref": rev_id,
+        "basis": basis,
+        "criterion": crit_pin,
+        "evidence_refs": ["E-1"],
+        "result": "satisfied",
+        "purpose": "applicability",
+        "grants_standing": false
+    });
+    ok(
+        &n,
+        &format!(
+            r#"CREATE ACTIVITY ?assess {{
+                SET FIELDS {{ activity_class: "skill_validation", status: "completed" }}
+                SET FACET "ProcedureAssessment" {assess_facet}
+                SET STRUCTURAL {{ ("inputs", :rev) ("inputs", "E-1") }}
+            }}"#
+        ),
+        json!({"rev": rev_id}),
+    )
+    .await;
+    let pre_grade = ok(
+        &n,
+        r#"FIND(?s.attributes.status, ?s.facets["GradingState"]) WHERE { ?s CONCEPT {id: :sk} }"#,
+        json!({"sk": sk_id}),
+    )
+    .await;
+    assert_eq!(pre_grade, json!([["proposed", null]]));
+
+    // 3. Prospective trial (`baseline_mode: "prospective"`): pre-assign future controls & treatments,
+    // deliver outcomes out of order, omit one control result, reject switched arms, freeze cohort & evaluate.
+    let rule = json!({"engine": "kip:binary-stratified-v1"});
+    let parameters = json!({"alpha": 0.5});
+    let rule_pin = s
+        .put_artifact(DEFAULT_SPACE, rule.clone(), vec![])
+        .await
+        .unwrap();
+    let param_pin = s
+        .put_artifact(DEFAULT_SPACE, parameters.clone(), vec![])
+        .await
+        .unwrap();
+    let observers = vec![anda_kip::cognitive::ObserverControl {
+        principal_id: "kip:principal:obs-1".into(),
+        configuration_digest: observer_digest.clone(),
+        control_domain: "ci".into(),
+    }];
+    let observer_control_digest =
+        contracts::digest(&serde_json::to_value(&observers).unwrap()).unwrap();
+    let policy_row = s
+        .set_evaluation_policy(
+            DEFAULT_SPACE,
+            0,
+            anda_kip::cognitive::EvaluationPolicy {
+                id: "prospective-policy".into(),
+                version: "1".into(),
+                allowed_rules: vec![rule_pin.content_digest.clone()],
+                allowed_parameters: vec![param_pin.content_digest.clone()],
+                observers,
+                observer_control_digest: observer_control_digest.clone(),
+                minimum_independent_attempts: 2,
+                allow_same_principal_observer: false,
+                retain_adoption_on_insufficient: true,
+            },
+        )
+        .await
+        .unwrap();
+    let env_digest = contracts::digest(&json!({"env": "prod-sim"})).unwrap();
+    let enrollment_doc = json!({
+        "population": "deploy-cutover",
+        "allocations": {
+            "u-c1": "control",
+            "u-c2": "control",
+            "u-t1": "treatment",
+            "u-t2": "treatment",
+            "u-t3": "treatment"
+        }
+    });
+    let enrollment_pin = s
+        .put_artifact(DEFAULT_SPACE, enrollment_doc.clone(), vec![rev_id.clone()])
+        .await
+        .unwrap();
+    let basis_trial = ok(&n, BELIEF, Json::Null).await[0]["basis"].clone();
+    let trial_replay = s
+        .put_artifact(
+            DEFAULT_SPACE,
+            json!({
+                "rule": rule,
+                "parameters": parameters,
+                "basis": basis_trial,
+                "enrollment": enrollment_doc,
+                "baseline_attempts": {},
+                "baseline_outcomes": {}
+            }),
+            vec![rev_id.clone()],
+        )
+        .await
+        .unwrap();
+    let trial_rec = json!({
+        "revision_refs": [rev_id],
+        "basis": basis_trial,
+        "rule": rule_pin,
+        "parameters": param_pin,
+        "baseline_mode": "prospective",
+        "enrollment": enrollment_pin,
+        "baseline_attempt_refs": [],
+        "baseline_outcome_refs": [],
+        "comparability": {
+            "method": "randomized",
+            "environment_digest": env_digest,
+            "strata_weights": {"all": 1.0},
+            "metric": "success",
+            "minimum_effect": 0.0,
+            "uncertainty_rule": "hoeffding",
+            "missingness_policy": "count_as_failure",
+            "observer_control_digest": observer_control_digest,
+            "sampling_unit": "attempt",
+            "correlation_policy": "independent"
+        },
+        "quota": 2,
+        "observation_window": "one_action",
+        "replay_artifact": trial_replay,
+        "evaluation_policy": {
+            "id": "prospective-policy",
+            "version": "1",
+            "content_digest": contracts::digest(&policy_row.value).unwrap()
+        }
+    });
+    let trial_res = ok(
+        &n,
+        &format!(
+            r#"CREATE ACTIVITY ?t {{
+                SET FIELDS {{ activity_class: "trial_open", status: "completed" }}
+                SET FACET "TrialRecord" {trial_rec}
+                SET STRUCTURAL {{ ("inputs", :rev) }}
+            }}"#
+        ),
+        json!({"rev": rev_id}),
+    )
+    .await;
+    let trial_id = trial_res["handles"]["t"].as_str().unwrap().to_string();
+
+    // Activate proposed -> trialed.
+    let sk_ver = n
+        .store
+        .get_element(sk_id.parse().unwrap())
+        .await
+        .unwrap()
+        .version();
+    let act_cutoff = anda_cognitive_nexus::time::now();
+    let act_replay = s
+        .put_artifact(
+            DEFAULT_SPACE,
+            json!({
+                "rule": rule,
+                "parameters": parameters,
+                "trial_record": trial_rec,
+                "attempts": {},
+                "outcomes": {}
+            }),
+            vec![rev_id.clone(), trial_id.clone()],
+        )
+        .await
+        .unwrap();
+    let act_cohort = s
+        .put_artifact(
+            DEFAULT_SPACE,
+            json!({
+                "trial_ref": trial_id,
+                "enrollment": enrollment_pin,
+                "cutoff": act_cutoff,
+                "attempts": []
+            }),
+            vec![trial_id.clone()],
+        )
+        .await
+        .unwrap();
+    let act_eval = json!({
+        "trial_ref": trial_id,
+        "revision_refs": [rev_id],
+        "from_status": "proposed",
+        "to_status": "trialed",
+        "rule_digest": rule_pin.content_digest,
+        "parameters_digest": param_pin.content_digest,
+        "cutoff": act_cutoff,
+        "attempt_refs": [],
+        "outcome_refs": [],
+        "excluded_samples": [],
+        "missing_attempt_refs": [],
+        "comparison": {"status": "insufficient", "effect": null, "uncertainty": {"method": "hoeffding", "alpha": 0.5}},
+        "replay_artifact": act_replay,
+        "cohort_artifact": act_cohort
+    });
+    ok(
+        &n,
+        &format!(
+            r#"MUTATE {{
+                CREATE ACTIVITY ?v {{
+                    SET FIELDS {{ activity_class: "lifecycle_verdict", status: "completed" }}
+                    SET FACET "EvaluationRecord" {act_eval}
+                    SET STRUCTURAL {{ ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }}
+                }}
+                UPDATE :sk
+                SET ATTRIBUTES {{ status: "trialed" }}
+                SET STRUCTURAL {{ ("current_trial", :tr) ("current_evaluation", ?v) }}
+                EXPECT VERSION :ver
+            }}"#
+        ),
+        json!({"rev": rev_id, "tr": trial_id, "sk": sk_id, "ver": sk_ver}),
+    )
+    .await;
+
+    let sel_pin = s
+        .put_artifact(DEFAULT_SPACE, json!({"policy": "prospective"}), vec![])
+        .await
+        .unwrap();
+    let enroll_unit = |unit_id: &str, arm: &str, revs: Vec<String>| {
+        let n = n.clone();
+        let basis = basis_trial.clone();
+        let sel_pin = sel_pin.clone();
+        let env_digest = env_digest.clone();
+        let enrollment_pin = enrollment_pin.clone();
+        let trial_id = trial_id.clone();
+        let unit = unit_id.to_string();
+        let arm_s = arm.to_string();
+        async move {
+            let inputs: Vec<String> = std::iter::once("E-1".to_string())
+                .chain(revs.iter().cloned())
+                .collect();
+            let dec = json!({
+                "decision": "act",
+                "retrieved_refs": inputs,
+                "used_refs": inputs,
+                "applied_revisions": revs,
+                "basis": basis
+            });
+            let mut kml = format!(
+                "MUTATE {{ CREATE ACTIVITY ?d {{ SET FIELDS {{ activity_class: \"action_gate\", status: \"completed\" }} SET FACET \"DecisionRecord\" {dec} SET STRUCTURAL {{ "
+            );
+            for inp in &inputs {
+                kml.push_str(&format!("(\"inputs\", {inp:?}) "));
+            }
+            kml.push_str("} } }");
+            let dres = run(&n, &kml, Json::Null).await;
+            assert_eq!(dres.status, TopLevelStatus::Succeeded, "{dres:?}");
+            let did = dres.first_result().unwrap()["handles"]["d"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let now = anda_cognitive_nexus::time::now();
+            let att = json!({
+                "attempt_id": format!("att-{unit}-{arm_s}"),
+                "decision_ref": did,
+                "applied_revisions": dec["applied_revisions"],
+                "trial_ref": trial_id,
+                "context": {"stratum": "all"},
+                "environment_digest": env_digest,
+                "tool_versions": {"runner": "1"},
+                "selection_policy": sel_pin,
+                "preconditions_satisfied": "yes",
+                "started_at": now,
+                "assignment": {
+                    "enrollment": enrollment_pin,
+                    "unit_id": unit,
+                    "arm": arm_s,
+                    "assigned_at": now
+                }
+            });
+            run(
+                &n,
+                &format!(
+                    r#"CREATE ACTIVITY ?a {{
+                        SET FIELDS {{ activity_class: "action_attempt", status: "completed" }}
+                        SET FACET "AttemptRecord" {att}
+                        SET STRUCTURAL {{ ("inputs", :did) }}
+                    }}"#
+                ),
+                json!({"did": did}),
+            )
+            .await
+        }
+    };
+
+    // Switched arm (`u-c1` enrolled as treatment instead of predeclared control) is rejected.
+    let switched = enroll_unit("u-c1", "treatment", vec![rev_id.clone()]).await;
+    assert_eq!(switched.status, TopLevelStatus::Failed);
+
+    let c1 = enroll_unit("u-c1", "control", vec![])
+        .await
+        .first_result()
+        .unwrap()["handles"]["a"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c2 = enroll_unit("u-c2", "control", vec![])
+        .await
+        .first_result()
+        .unwrap()["handles"]["a"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t1 = enroll_unit("u-t1", "treatment", vec![rev_id.clone()])
+        .await
+        .first_result()
+        .unwrap()["handles"]["a"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t2 = enroll_unit("u-t2", "treatment", vec![rev_id.clone()])
+        .await
+        .first_result()
+        .unwrap()["handles"]["a"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t3 = enroll_unit("u-t3", "treatment", vec![rev_id.clone()])
+        .await
+        .first_result()
+        .unwrap()["handles"]["a"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Deliver outcomes out of order (t2, t1, c1, t3), intentionally omitting c2!
+    let record_obs = |att_id: &str, status: &str, key: &str| {
+        let obs = obs.clone();
+        let n_ref = n.clone();
+        let att_s = att_id.to_string();
+        let st = status.to_string();
+        let k = key.to_string();
+        let od = observer_digest.clone();
+        async move {
+            let did = ok(
+                &n_ref,
+                r#"FIND(?x.facets["AttemptRecord"].decision_ref) WHERE { ?x ACTIVITY {id: :id} }"#,
+                json!({"id": att_s}),
+            )
+            .await[0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let now = anda_cognitive_nexus::time::now();
+            let orec = json!({
+                "task_family": "deploy",
+                "attempt_ref": att_s,
+                "metric": "success",
+                "window": "one_action",
+                "terminal": true,
+                "observation_key": k,
+                "observer_config_digest": od,
+                "outcome_status": st
+            });
+            let req = anda_kip::Request {
+                parameters: Some(
+                    json!({
+                        "att": att_s,
+                        "did": did,
+                        "now": now,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                ..anda_kip::Request::single(format!(
+                    r#"MUTATE {{
+                        CREATE EVIDENCE ?o {{
+                            SET FIELDS {{ evidence_class: "outcome", payload: "ci", observed_at: :now }}
+                            SET FACET "OutcomeRecord" {orec}
+                        }}
+                        CREATE ACTIVITY ?obs {{
+                            SET FIELDS {{ activity_class: "outcome_observation", status: "completed" }}
+                            SET STRUCTURAL {{ ("inputs", :att) ("inputs", :did) ("outputs", ?o) }}
+                        }}
+                    }}"#
+                ))
+            };
+            let res = anda_kip::execute_request(&obs, &req).await;
+            assert_eq!(res.status, TopLevelStatus::Succeeded, "{res:?}");
+            res.first_result().unwrap()["handles"]["o"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let o_t2 = record_obs(&t2, "success", "obs-t2").await;
+    let o_t1 = record_obs(&t1, "success", "obs-t1").await;
+    let o_c1 = record_obs(&c1, "failure", "obs-c1").await;
+    let o_t3 = record_obs(&t3, "failure", "obs-t3").await;
+
+    let cutoff = anda_cognitive_nexus::time::now();
+    let attempt_refs = vec![c1.clone(), c2.clone(), t1.clone(), t2.clone(), t3.clone()];
+    let outcome_refs = vec![o_t2.clone(), o_t1.clone(), o_c1.clone(), o_t3.clone()];
+
+    let mut replay_attempts = serde_json::Map::new();
+    for aref in &attempt_refs {
+        let el = n.store.get_element(aref.parse().unwrap()).await.unwrap();
+        let anda_cognitive_nexus::store::Element::Activity(act) = &el else {
+            panic!()
+        };
+        let ar = act.facets["kip://profiles/cognitive-memory@2.0.0/AttemptRecord"].clone();
+        replay_attempts.insert(
+            aref.clone(),
+            json!({"record": ar, "principal_id": "kip:principal:system"}),
+        );
+    }
+    let mut replay_outcomes = serde_json::Map::new();
+    for oref in &outcome_refs {
+        let el = n.store.get_element(oref.parse().unwrap()).await.unwrap();
+        let anda_cognitive_nexus::store::Element::Evidence(ev) = &el else {
+            panic!()
+        };
+        let or = ev.facets["kip://profiles/cognitive-memory@2.0.0/OutcomeRecord"].clone();
+        replay_outcomes.insert(
+            oref.clone(),
+            json!({
+                "record": or,
+                "status": ev.status,
+                "corrected_by": ev.corrected_by,
+                "principal_id": "kip:principal:obs-1",
+                "observed_at": ev.observed_at
+            }),
+        );
+    }
+    let samples = anda_kip::cognitive::EvaluationSamples {
+        treatment: std::collections::BTreeMap::from([("all".into(), vec![1.0, 1.0, 0.0])]),
+        baseline: std::collections::BTreeMap::from([("all".into(), vec![0.0, 0.0])]),
+    };
+    let comp = anda_kip::cognitive::evaluate_binary_rule(
+        &rule,
+        &parameters,
+        &trial_rec["comparability"],
+        &samples,
+    )
+    .unwrap();
+    let mut mat = attempt_refs.clone();
+    mat.extend(outcome_refs.clone());
+    mat.push(rev_id.clone());
+    mat.push(trial_id.clone());
+    let eval_replay = s
+        .put_artifact(
+            DEFAULT_SPACE,
+            json!({
+                "rule": rule,
+                "parameters": parameters,
+                "trial_record": trial_rec,
+                "attempts": replay_attempts,
+                "outcomes": replay_outcomes
+            }),
+            mat.clone(),
+        )
+        .await
+        .unwrap();
+    let cohort_pin = s
+        .put_artifact(
+            DEFAULT_SPACE,
+            json!({
+                "trial_ref": trial_id,
+                "enrollment": enrollment_pin,
+                "cutoff": cutoff,
+                "attempts": [
+                    {"attempt_ref": c1, "unit_id": "u-c1", "arm": "control", "status": "failure"},
+                    {"attempt_ref": c2, "unit_id": "u-c2", "arm": "control", "status": "missing"},
+                    {"attempt_ref": t1, "unit_id": "u-t1", "arm": "treatment", "status": "success"},
+                    {"attempt_ref": t2, "unit_id": "u-t2", "arm": "treatment", "status": "success"},
+                    {"attempt_ref": t3, "unit_id": "u-t3", "arm": "treatment", "status": "failure"}
+                ]
+            }),
+            mat,
+        )
+        .await
+        .unwrap();
+
+    let sk_ver2 = n
+        .store
+        .get_element(sk_id.parse().unwrap())
+        .await
+        .unwrap()
+        .version();
+    let to_status = if comp["status"] == "improved" {
+        "adopted"
+    } else {
+        "trialed"
+    };
+    let settle_eval = json!({
+        "trial_ref": trial_id,
+        "revision_refs": [rev_id],
+        "from_status": "trialed",
+        "to_status": to_status,
+        "rule_digest": rule_pin.content_digest,
+        "parameters_digest": param_pin.content_digest,
+        "cutoff": cutoff,
+        "attempt_refs": attempt_refs,
+        "outcome_refs": outcome_refs,
+        "excluded_samples": [],
+        "missing_attempt_refs": [c2],
+        "comparison": comp,
+        "replay_artifact": eval_replay,
+        "cohort_artifact": cohort_pin
+    });
+    ok(
+        &n,
+        &format!(
+            r#"MUTATE {{
+                CREATE ACTIVITY ?v {{
+                    SET FIELDS {{ activity_class: "lifecycle_verdict", status: "completed" }}
+                    SET FACET "EvaluationRecord" {settle_eval}
+                    SET STRUCTURAL {{ ("inputs", :rev) ("inputs", :tr) ("outputs", :sk) }}
+                }}
+                UPDATE :sk
+                SET ATTRIBUTES {{ status: :to }}
+                SET STRUCTURAL {{ ("current_trial", :tr) ("current_evaluation", ?v) }}
+                EXPECT VERSION :ver
+            }}"#
+        ),
+        json!({"rev": rev_id, "tr": trial_id, "sk": sk_id, "to": to_status, "ver": sk_ver2}),
+    )
+    .await;
+
+    // Verify computed GradingState rebuilds identically across fresh Nexus reopen!
+    let grade_before = ok(
+        &n,
+        r#"FIND(?s.facets["GradingState"]) WHERE { ?s CONCEPT {id: :sk} }"#,
+        json!({"sk": sk_id}),
+    )
+    .await[0]
+        .clone();
+    assert_eq!(grade_before["graded_count"], 3);
+    assert_eq!(grade_before["success_count"], 2);
+    assert_eq!(grade_before["failure_count"], 1);
+    assert_eq!(grade_before["revision_ref"], rev_id);
+
+    let reopened = CognitiveNexus::connect(db).await.unwrap();
+    let grade_after = ok(
+        &reopened,
+        r#"FIND(?s.facets["GradingState"]) WHERE { ?s CONCEPT {id: :sk} }"#,
+        json!({"sk": sk_id}),
+    )
+    .await[0]
+        .clone();
+    assert_eq!(grade_before, grade_after);
+}

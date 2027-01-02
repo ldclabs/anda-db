@@ -286,7 +286,12 @@ fn assertion(row: &AssertionRow) -> Json {
         // (§8.1, §13.2): a string can spell a local id and nothing else, and a
         // reader cannot tell one that was resolved from one that was guessed.
         proposition: serde_json::json!({ "id": row.proposition_id }),
-        asserted_by: row.asserted_by.clone(),
+        asserted_by: match &row.asserted_by {
+            Json::String(s) if s.parse::<crate::id::ElementId>().is_ok() => {
+                serde_json::json!({ "id": s })
+            }
+            other => other.clone(),
+        },
         stance: match row.stance.as_str() {
             "support" => Some(Stance::Support),
             "reject" => Some(Stance::Reject),
@@ -326,7 +331,13 @@ fn assertion(row: &AssertionRow) -> Json {
                     .and_then(Json::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                role: value.get("role").and_then(Json::as_str).map(str::to_string),
+                role: Some(
+                    value
+                        .get("role")
+                        .and_then(Json::as_str)
+                        .unwrap_or("support")
+                        .to_string(),
+                ),
             })
             .collect(),
         context_refs: row.context_refs.clone(),

@@ -673,10 +673,15 @@ fn unsupported_prose() -> Json {
 /// in one transaction is the `atomic_batch` capability, not a level
 /// requirement.
 ///
-/// `KIP-CognitiveMemory` is not claimed: GradingState and the lineage fields
-/// are refused on write but not computed on read.
-pub const CONFORMANCE_PROFILES: &[anda_kip::ConformanceProfile] =
-    &[anda_kip::ConformanceProfile::Core];
+/// `KIP-CognitiveMemory` is claimed alongside `KIP-Core`: the standard Profile
+/// package, dependency validity, computed `MnemonicState.effective_strength`,
+/// recording repair, computed `GradingState`, and computed lineage structural
+/// fields (`derived_from`, `compiled_from`, `compiled_by`, `consolidated_to`)
+/// are all enforced and computed on read.
+pub const CONFORMANCE_PROFILES: &[anda_kip::ConformanceProfile] = &[
+    anda_kip::ConformanceProfile::Core,
+    anda_kip::ConformanceProfile::CognitiveMemory,
+];
 
 /// What the calling Principal may request, in at least some scope (§67.2).
 ///
@@ -791,7 +796,7 @@ const REGISTRY: &[(&str, bool, Option<&str>)] = &[
     ("memory_interface", false, None),
     ("durable_brain_runtime", false, None),
     ("receiver_fencing", false, None),
-    ("prospective_trials", false, None),
+    ("prospective_trials", true, None),
 ];
 
 /// The registry as `DESCRIBE CAPABILITIES` reports it (§67.4), with the

@@ -1083,3 +1083,55 @@ async fn a_writer_without_a_client_name_can_be_exported() {
         json!({"principal_id": "kip:principal:writer", "channel": "unspecified"})
     );
 }
+
+#[tokio::test]
+async fn create_assertion_unannotated_evidence_defaults_to_support_and_exports_cleanly() {
+    let define = r#"DEFINE PREDICATE "codename" {description: "Project release codename."}"#;
+    let source = fresh("unannotated_ev_src", true).await;
+    ok(&source, define).await;
+    ok(
+        &source,
+        r#"MUTATE {
+            CREATE CONCEPT ?nora { TYPE "Person" NAME "Nora" }
+            ENSURE PROPOSITION ?p (?nora, "codename", "KESTREL-77")
+            CREATE EVIDENCE ?ev {
+                SET FIELDS {
+                    evidence_class: "user_statement",
+                    payload: "Release codename is KESTREL-77.",
+                    observed_at: "2026-01-01T09:05:00.000Z"
+                }
+            }
+            CREATE ASSERTION ?a {
+                SET FIELDS {
+                    proposition: ?p,
+                    asserted_by: "C-1",
+                    stance: "support",
+                    mode: "stated",
+                    asserted_at: "2026-01-01T09:05:00.000Z"
+                }
+                SET STRUCTURAL { ("evidence", ?ev) }
+            }
+        }"#,
+    )
+    .await;
+
+    let artifact = export(
+        &source,
+        r#"EXPORT CAPSULE ?x WHERE {
+            ?x CONCEPT {}
+            UNION { ?x PROPOSITION (?s, ?pred, ?o) }
+            UNION { ?x ASSERTION {} }
+            UNION { ?x EVIDENCE {} }
+        } WITH { closure: "closed" }"#,
+    )
+    .await;
+    assert!(artifact.payload.external_refs.is_empty());
+    let exported_assertion = artifact
+        .payload
+        .records
+        .0
+        .iter()
+        .find(|r| r["kind"] == "assertion")
+        .expect("assertion must pass urn:kip:2.0:schema:element validation and export");
+    assert_eq!(exported_assertion["evidence"][0]["role"], "support");
+}

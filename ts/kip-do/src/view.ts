@@ -146,7 +146,10 @@ function assertion(id: ElementId, row: AssertionRow): JsonMap {
         from: validEndpoint(row.valid_from),
         until: validEndpoint(row.valid_until),
       }),
-      evidence: row.evidence_refs as unknown as Json,
+      evidence: row.evidence_refs.map((ref) => ({
+        id: ref.id,
+        role: ref.role ?? 'support',
+      })) as unknown as Json,
       context_refs: row.context_refs,
       lifecycle: present({
         status: row.status,

@@ -1166,7 +1166,11 @@ impl Context<'_> {
                         .into_iter()
                         .filter(|id| !plane.exclusive || id.kind == plane.holder)
                         .collect(),
-                    None if !self.is_historical() => {
+                    None if !self.is_historical()
+                        && !crate::projection::computed::is_computed_lineage_field(
+                            &plane.field,
+                        ) =>
+                    {
                         let targets = match &target {
                             EndpointSlot::Fixed(Endpoint::Local(id)) => Some(vec![*id]),
                             EndpointSlot::Bind(name) => bound_elements(known, name),
