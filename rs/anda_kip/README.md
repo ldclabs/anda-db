@@ -131,7 +131,7 @@ refuse `atomic` with `UnsupportedCapability` rather than faking it.
 
 | Feature             | Effect                                                                                      |
 | ------------------- | ------------------------------------------------------------------------------------------- |
-| `schema-validation` | JSON Schema validation of Memory Interface shapes and `schema_validator` (`jsonschema` 0.61) |
+| `schema-validation` | JSON Schema validation of Memory Interface shapes and `schema_validator` (`jsonschema` 0.68) |
 
 The feature is off by default so the parser's WASM build stays small.
 `schema_validator` returns a `jsonschema::Validator`. Callers that name this

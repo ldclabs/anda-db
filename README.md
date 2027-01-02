@@ -26,15 +26,14 @@ Rust crates are independently versioned. See each crate's `Cargo.toml` for its v
 
 | Package                                                                     | Version |
 | --------------------------------------------------------------------------- | ------- |
-| `anda_cognitive_nexus`                                                      | 0.18.0  |
-| `anda_kip`                                                                  | 0.17.0  |
-| `@ldclabs/kip-do` (npm)                                                     | 0.16.0  |
-| `anda_db`, `anda_db_schema`, `anda_db_derive`                               | 0.15.0  |
-| `anda_db_btree`, `anda_db_tfs`, `anda_db_hnsw`, `anda_object_store`         | 0.15.0  |
-| `anda_db_server`                                                            | 0.15.0  |
-| `anda_cognitive_nexus_server`                                               | 0.16.0  |
-| `anda_kip_wasm`                                                             | 0.15.0  |
-| `anda_db_shard_proxy`                                                       | 0.14.2  |
+| `anda_cognitive_nexus`                                                      | 0.18.1  |
+| `anda_kip`                                                                  | 0.17.1  |
+| `@ldclabs/kip-do` (npm)                                                     | 0.16.1  |
+| `anda_cognitive_nexus_server`                                               | 0.16.1  |
+| `anda_db`, `anda_db_tfs`, `anda_db_server`                                  | 0.15.1  |
+| `anda_db_schema`, `anda_db_derive`                                          | 0.15.0  |
+| `anda_db_btree`, `anda_db_hnsw`, `anda_object_store`, `anda_kip_wasm`       | 0.15.0  |
+| `anda_db_shard_proxy`                                                       | 0.14.3  |
 | `anda_db_utils`                                                             | 0.14.0  |
 | `cf-tokenizer` (standalone service, own versioning)                         | 1.0.1   |
 

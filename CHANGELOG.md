@@ -2,6 +2,75 @@
 
 All notable changes to this workspace are documented in this file.
 
+## [anda_cognitive_nexus 0.18.1 / anda_kip 0.17.1 / kip-do 0.16.1 / anda_db 0.15.1] — 2027-01-02
+
+Patch and dependency upgrade release adding `KIP-CognitiveMemory` computed views
+and native prospective trials in `anda_cognitive_nexus`, defaulting unannotated
+Evidence citation roles to `"support"` across both KIP engines, and upgrading
+`frostem`, `jsonschema`, and `mimalloc`. No storage-format or bundled Schema
+Package changes.
+
+| Package                       | Version |
+| ----------------------------- | ------- |
+| `anda_cognitive_nexus`        | 0.18.1  |
+| `anda_kip`                    | 0.17.1  |
+| `@ldclabs/kip-do`             | 0.16.1  |
+| `anda_cognitive_nexus_server` | 0.16.1  |
+| `anda_db`, `anda_db_tfs`      | 0.15.1  |
+| `anda_db_server`              | 0.15.1  |
+| `anda_db_shard_proxy`         | 0.14.3  |
+
+`anda_db_schema`, `anda_db_derive`, `anda_db_btree`, `anda_db_hnsw`,
+`anda_object_store`, `anda_kip_wasm`, `anda_db_utils`, and `cf-tokenizer` are
+unaffected and keep their versions.
+
+### Both KIP engines
+
+- Unannotated `("evidence", :e)` citations on Assertions default `role` to
+  `"support"` to match `urn:kip:2.0:schema:element` and `ASSERT` sugar (§55.1).
+  `@ldclabs/kip-do` (`0.16.1`) also defaults legacy rows missing `role` to
+  `"support"` on read.
+
+### `anda_cognitive_nexus` (0.18.1)
+
+- Compute read-only `GradingState` and Profile lineage fields (`derived_from`,
+  `compiled_from`, `compiled_by`, `consolidated_to`) with `AS OF` coordinate
+  handling, visibility filtering, unbound `STRUCTURAL` matching, and stripping
+  on Capsule export; advertise `KIP-CognitiveMemory` and `prospective_trials`
+  in `DESCRIBE CAPABILITIES`.
+- Implement native `baseline_mode: "prospective"` trial enrollment,
+  switched-arm and paired-unit guards, backdated post-outcome assignment
+  rejection, cohort completeness checks, `ProcedureAssessment` applicability
+  and referential validation, and immutability enforcement for committed
+  learning facets (`DecisionRecord`, `AttemptRecord`, `OutcomeRecord`,
+  `TrialRecord`, `EvaluationRecord`, `ProcedureAssessment`).
+- Normalize bare Element ID strings in `asserted_by` to `{id}` before
+  merge-survivor canonicalization so canonical actor references are preserved.
+- Upgraded `jsonschema` 0.66 → 0.68 and raised internal requirements to
+  `anda_kip` 0.17.1, `anda_db` 0.15.1, and `anda_db_tfs` 0.15.1.
+
+### `anda_kip` (0.17.1)
+
+- Upgraded optional `jsonschema` (`schema-validation` feature) 0.66 → 0.68.
+  `anda_kip::memory::schema_validator` returns `jsonschema::Validator`, so
+  callers naming that type directly and `anda_cognitive_nexus` 0.18.1 require
+  `anda_kip` 0.17.1; publish `anda_kip` before `anda_cognitive_nexus`.
+
+### `anda_db_tfs` and `anda_db` (0.15.1)
+
+- `anda_db_tfs` (0.15.1): upgraded `frostem` `~3.20261220` → `~3.20261223`.
+  English stemmer token digests are unchanged, so existing BM25 indexes remain
+  compatible without rebuild.
+- `anda_db` (0.15.1): raised `anda_db_tfs` requirement to `0.15.1`; publish
+  `anda_db_tfs` before `anda_db`.
+
+### Servers and proxy
+
+- `anda_cognitive_nexus_server` (0.16.1), `anda_db_server` (0.15.1), and
+  `anda_db_shard_proxy` (0.14.3): upgraded `mimalloc` 0.1.52 → 3.7.3, updated
+  internal server crate requirements, and refreshed the tracked
+  `anda_cognitive_nexus_server/Cargo.lock`.
+
 ## [anda_kip 0.17.0 / anda_cognitive_nexus 0.18.0 / kip-do 0.16.0] — 2026-12-30
 
 Both KIP engines follow KIP `3907db7`: preferences partitioned by kind, belief

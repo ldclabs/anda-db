@@ -2,7 +2,7 @@
 
 [中文版](anda_db.zh.md)
 
-Version: 0.15.0
+Version: 0.15.1
 
 ## Overview
 
